@@ -3,12 +3,10 @@ package proxy
 import (
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +37,7 @@ func redisStateTestConfig(t *testing.T) *pconf.Main {
 	cfg.FlagSpecVersion = "1.2"
 	cfg.Storage.Redis.Enabled = true
 	cfg.Storage.Redis.RetentionHours = 168
+	cfg.Storage.Redis.LeaseTtlMs = 6000
 	cfg.Storage.Redis.WriteMaxAttempts = 3
 	cfg.Storage.Redis.WriteBackoffMaxMs = 1000
 	cfg.Storage.Redis.MaxPendingChanges = 1000
@@ -262,12 +261,89 @@ func TestValidateRedisStateSettingsPoolSizeAndDb(t *testing.T) {
 	}
 }
 
+func TestLeaseTtlValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		ttl     int64
+		wantErr bool
+		msg     string
+	}{
+		{name: "default", ttl: 15000},
+		{name: "lower bound", ttl: 6000},
+		{name: "upper bound", ttl: 3600000},
+		{name: "below lower bound", ttl: 5999, wantErr: true, msg: "6000"},
+		{name: "zero", ttl: 0, wantErr: true},
+		{name: "negative", ttl: -1, wantErr: true},
+		{name: "above upper bound", ttl: 3600001, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := redisStateTestConfig(t)
+			cfg.Storage.Redis.LeaseTtlMs = tc.ttl
+
+			err := validateRedisStateSettings(&cfg.Storage.Redis)
+			if !tc.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			assertInitError(t, err, common.ExitInvalidConfiguration)
+			if tc.msg != "" {
+				assert.ErrorContains(t, err, tc.msg)
+			}
+		})
+	}
+}
+
+func TestOfflineRedisConfigValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(cfg *pconf.Main)
+		wantErr bool
+	}{
+		{name: "offline with namespace and fingerprint", setup: func(cfg *pconf.Main) {
+			cfg.Offline = true
+			cfg.Storage.Redis.Namespace = "env-a"
+			cfg.Storage.Redis.OfflineFingerprint = "fp"
+		}},
+		{name: "offline without namespace", setup: func(cfg *pconf.Main) {
+			cfg.Offline = true
+			cfg.Storage.Redis.OfflineFingerprint = "fp"
+		}, wantErr: true},
+		{name: "offline without fingerprint", setup: func(cfg *pconf.Main) {
+			cfg.Offline = true
+			cfg.Storage.Redis.Namespace = "env-a"
+		}, wantErr: true},
+		{name: "offline with redis disabled", setup: func(cfg *pconf.Main) {
+			cfg.Offline = true
+			cfg.Storage.Redis.Enabled = false
+		}},
+		{name: "online without fingerprint", setup: func(cfg *pconf.Main) {
+			cfg.Offline = false
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := redisStateTestConfig(t)
+			tc.setup(cfg)
+
+			err := validateOfflineRedisSettings(cfg)
+			if tc.wantErr {
+				assertInitError(t, err, common.ExitInvalidConfiguration)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestStopRedisStateLogsDrainWait(t *testing.T) {
 	keys, err := redisstate.NewKeys("prefix", "apikey", "ns")
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := redisstate.NewWriter(resyncCountingClient{}, keys, "fingerprint", redisstate.DefaultOptions(), logging.NewLogger(nil))
+	w, err := redisstate.NewWriter(resyncCountingClient{}, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,20 +458,23 @@ func TestSetupRedisStateStartFailureIsInitError(t *testing.T) {
 		}
 	})
 
-	t.Run("start probe failure is returned unwrapped", func(t *testing.T) {
+	t.Run("lease failure from a server that refuses the scripts does not fail setup", func(t *testing.T) {
 		logger, splits, rbs, segments := newRedisStateTestStorages(t)
 		cfg := redisStateTestConfig(t)
 		cfg.Storage.Redis.Connection.Host = "127.0.0.1"
 		cfg.Storage.Redis.Connection.Port = fakeRedisProbeFailureServer(t)
 
-		writer, err := setupRedisState(cfg, logger, splits, rbs, segments, nil)
-		assert.True(t, writer == nil)
-		initErr, ok := err.(*common.InitializationError)
-		if !assert.True(t, ok, "start failure must be returned unwrapped, got %T: %v", err, err) {
-			return
+		// The role loop runs asynchronously, so the lease error is reported through Status, not as a setup error.
+		sup, err := setupRedisState(cfg, logger, splits, rbs, segments, nil)
+		if err != nil {
+			t.Fatalf("a lease failure must not be returned from setup, got %v", err)
 		}
-		assert.Equal(t, common.ExitRedisInitializationFailed, initErr.ExitCode())
-		assert.Contains(t, err.Error(), "requires Redis 5.0 or later")
+		t.Cleanup(sup.Stop)
+		waitForCondition(t, "the lease error to be reported", func() bool {
+			return strings.HasPrefix(sup.Status().LastError, "not writer: ")
+		})
+		assert.Nil(t, sup.Writer())
+		assert.False(t, sup.Status().Healthy)
 	})
 }
 
@@ -450,15 +529,13 @@ func TestSetupRedisStateWiresStorages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sup == nil || sup.Writer() == nil {
-		t.Fatal("expected a redis state writer when enabled")
-	}
+	waitForRedisWriter(t, sup)
 	writer := sup.Writer()
 	t.Cleanup(func() {
-		sup.Stop()
 		if err := writer.Reset(); err != nil {
 			t.Errorf("error cleaning up redis state: %v", err)
 		}
+		sup.Stop()
 	})
 
 	splits.Update([]dtos.SplitDTO{{Name: "wired_flag"}}, nil, 10)
@@ -496,8 +573,11 @@ func TestSetupRedisStateWiresStorages(t *testing.T) {
 	}
 }
 
-func TestStartRejectsRedisStateInOfflineMode(t *testing.T) {
+func TestStartOfflineRedisStateNeedsNamespaceAndFingerprint(t *testing.T) {
+	// Offline redis state is allowed now (D5). Without the namespace and offline fingerprint the start is rejected
+	// before any redis call.
 	cfg := redisStateTestConfig(t)
+	cfg.Apikey = ""
 	cfg.Offline = true
 
 	err := Start(logging.NewLogger(nil), cfg)
@@ -519,21 +599,20 @@ func TestSetupRedisStateStopOnShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sup == nil || sup.Writer() == nil {
-		t.Fatal("expected a redis state writer when enabled")
-	}
-	writer := sup.Writer()
-	t.Cleanup(func() {
-		if err := writer.Reset(); err != nil {
-			t.Errorf("error cleaning up redis state: %v", err)
-		}
-	})
-
+	waitForRedisWriter(t, sup)
 	assert.True(t, stopRedisState(sup, logger, 10*time.Second))
 
 	// A second stop must return immediately and not hang on the already-closed worker.
 	assert.True(t, stopRedisState(sup, logger, 10*time.Second))
 	assert.True(t, stopRedisState(nil, logger, time.Second))
+}
+
+// testWriterOptions returns writer options for a writer that holds the lease with token 1.
+func testWriterOptions() redisstate.Options {
+	opts := redisstate.DefaultOptions()
+	opts.Owner = "test-owner"
+	opts.Token = 1
+	return opts
 }
 
 // stuckClient blocks HGetAll, so the writer worker never gets past the startup resync
@@ -594,7 +673,7 @@ func TestStopRedisStateTimeout(t *testing.T) {
 	logger := &warnLogger{LoggerInterface: logging.NewLogger(nil)}
 	keys, err := redisstate.NewKeys("", "apikey-test", "")
 	assert.NoError(t, err)
-	writer, err := redisstate.NewWriter(client, keys, "fp-test", redisstate.DefaultOptions(), logger)
+	writer, err := redisstate.NewWriter(client, keys, "fp-test", testWriterOptions(), logger)
 	assert.NoError(t, err)
 	writer.Start(emptyRedisStateSource{})
 	select {
@@ -691,7 +770,7 @@ func TestStopNotBlockedByHungEval(t *testing.T) {
 	logger := &warnLogger{LoggerInterface: logging.NewLogger(nil)}
 	keys, err := redisstate.NewKeys("", "apikey-test", "")
 	assert.NoError(t, err)
-	writer, err := redisstate.NewWriter(client, keys, "fp-test", redisstate.DefaultOptions(), logger)
+	writer, err := redisstate.NewWriter(client, keys, "fp-test", testWriterOptions(), logger)
 	assert.NoError(t, err)
 	assert.NoError(t, writer.Start(emptyRedisStateSource{}))
 	client.armed.Store(true)
@@ -747,6 +826,30 @@ func TestSetupRedisStateRejectsInvalidNamespaceBeforeConnecting(t *testing.T) {
 	assert.False(t, connected, "invalid namespace must be rejected before the Redis client is created")
 }
 
+// TestSetupRedisStateRejectsInvalidPrefixBeforeConnecting covers PR review comment 3: a prefix with glob characters or
+// the reserved SPLITIO. prefix fails startup with ExitInvalidConfiguration and never reaches the role loop.
+func TestSetupRedisStateRejectsInvalidPrefixBeforeConnecting(t *testing.T) {
+	for _, prefix := range []string{"pre*fix", "pre?fix", "pre[fix", "SPLITIO", "SPLITIO.x"} {
+		t.Run(prefix, func(t *testing.T) {
+			original := newRedisStateClient
+			t.Cleanup(func() { newRedisStateClient = original })
+			connected := false
+			newRedisStateClient = func(*commonconf.RedisConfig, logging.LoggerInterface) (*redis.PrefixedRedisClient, error) {
+				connected = true
+				return nil, errors.New("client must not be created for an invalid prefix")
+			}
+
+			logger, splits, rbs, segments := newRedisStateTestStorages(t)
+			cfg := redisStateTestConfig(t)
+			cfg.Storage.Redis.Connection.Prefix = prefix
+			writer, err := setupRedisState(cfg, logger, splits, rbs, segments, nil)
+			assert.True(t, writer == nil)
+			assertInitError(t, err, common.ExitInvalidConfiguration)
+			assert.False(t, connected, "invalid prefix must be rejected before the Redis client is created")
+		})
+	}
+}
+
 // replaceRedisStateClient swaps the client factory for the duration of the test.
 func replaceRedisStateClient(t *testing.T, factory func(*commonconf.RedisConfig, logging.LoggerInterface) (*redis.PrefixedRedisClient, error)) {
 	t.Helper()
@@ -777,13 +880,6 @@ func fakeRedisReachabilityFactory(t *testing.T, initiallyReachable bool) *fakeRe
 	return f
 }
 
-func withFastRedisStateRetry(t *testing.T) {
-	t.Helper()
-	original := redisStateRetryDelay
-	redisStateRetryDelay = func(time.Duration) time.Duration { return time.Millisecond }
-	t.Cleanup(func() { redisStateRetryDelay = original })
-}
-
 func waitForCondition(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -793,6 +889,13 @@ func waitForCondition(t *testing.T, what string, cond func() bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// waitForRedisWriter polls until the role loop holds the lease and publishes the writer.
+func waitForRedisWriter(t *testing.T, sup *redisStateSupervisor) *redisstate.Writer {
+	t.Helper()
+	waitForCondition(t, "the redis state writer", func() bool { return sup.Writer() != nil })
+	return sup.Writer()
 }
 
 func redisFlagDataExists(t *testing.T, cfg *pconf.Main, logger logging.LoggerInterface) int64 {
@@ -818,7 +921,6 @@ func redisFlagDataExists(t *testing.T, cfg *pconf.Main, logger logging.LoggerInt
 }
 
 func TestRedisStateConnectionFailureThenSuccessAttachesAndStartsWriter(t *testing.T) {
-	withFastRedisStateRetry(t)
 	fake := fakeRedisReachabilityFactory(t, false)
 	logger, splits, rbs, segments := newRedisStateTestStorages(t)
 	cfg := redisStateTestConfig(t)
@@ -839,7 +941,7 @@ func TestRedisStateConnectionFailureThenSuccessAttachesAndStartsWriter(t *testin
 	waitForCondition(t, "retries while Redis is down", func() bool { return fake.calls.Load() >= 3 })
 	st := sup.Status()
 	assert.False(t, st.Healthy)
-	assert.Contains(t, st.LastError, "waiting for Redis")
+	assert.Contains(t, st.LastError, "not writer")
 	assert.Nil(t, sup.Writer())
 
 	fake.reachable.Store(true)
@@ -852,7 +954,6 @@ func TestRedisStateConnectionFailureThenSuccessAttachesAndStartsWriter(t *testin
 }
 
 func TestRedisStateConfigErrorStaysFatal(t *testing.T) {
-	withFastRedisStateRetry(t)
 	calls := 0
 	replaceRedisStateClient(t, func(*commonconf.RedisConfig, logging.LoggerInterface) (*redis.PrefixedRedisClient, error) {
 		calls++
@@ -868,7 +969,6 @@ func TestRedisStateConfigErrorStaysFatal(t *testing.T) {
 }
 
 func TestRedisStateStopWhileRetrying(t *testing.T) {
-	withFastRedisStateRetry(t)
 	fake := fakeRedisReachabilityFactory(t, false)
 	logger, splits, rbs, segments := newRedisStateTestStorages(t)
 	cfg := redisStateTestConfig(t)
@@ -897,7 +997,6 @@ func TestRedisStateStopWhileRetrying(t *testing.T) {
 }
 
 func TestRedisStateForceFreshResetOnlyAfterConnect(t *testing.T) {
-	withFastRedisStateRetry(t)
 	fake := fakeRedisReachabilityFactory(t, true)
 	logger, splits, rbs, segments := newRedisStateTestStorages(t)
 	cfg := redisStateTestConfig(t)
@@ -907,8 +1006,9 @@ func TestRedisStateForceFreshResetOnlyAfterConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	previousWriter := waitForRedisWriter(t, previous)
 	splits.Update([]dtos.SplitDTO{{Name: "previous_run_flag"}}, nil, 10)
-	waitForRedisStateFlush(t, previous.Writer())
+	waitForRedisStateFlush(t, previousWriter)
 	previous.Stop()
 	assert.Greater(t, redisFlagDataExists(t, cfg, logger), int64(0))
 
@@ -939,21 +1039,22 @@ func TestRedisStateForceFreshResetOnlyAfterConnect(t *testing.T) {
 }
 
 func TestRedisStateStatusWhileWaiting(t *testing.T) {
-	withFastRedisStateRetry(t)
 	fakeRedisReachabilityFactory(t, false)
 	logger, splits, rbs, segments := newRedisStateTestStorages(t)
 	cfg := redisStateTestConfig(t)
 
-	sup, err := setupRedisState(cfg, logger, splits, rbs, segments, nil)
+	// A closed gate keeps the role loop before the lease, so the status is deterministic.
+	sup, err := setupRedisState(cfg, logger, splits, rbs, segments, newSourceGate(false))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(sup.Stop)
-	assert.Equal(t, redisstate.Status{LastError: "redis state writer waiting for Redis"}, sup.Status())
+	waitForCondition(t, "the role loop to report its state", func() bool { return sup.Status().LastError != "" })
+	assert.Equal(t, redisstate.Status{LastError: "not writer: waiting for first cloud sync"}, sup.Status())
+	assert.Nil(t, sup.Writer())
 }
 
 func TestRedisStateAttachVersusPut(t *testing.T) {
-	withFastRedisStateRetry(t)
 	fake := fakeRedisReachabilityFactory(t, false)
 	logger, splits, rbs, segments := newRedisStateTestStorages(t)
 	cfg := redisStateTestConfig(t)
@@ -994,80 +1095,6 @@ func TestRedisStateAttachVersusPut(t *testing.T) {
 
 	waitForRedisStateFlush(t, sup.Writer())
 	assert.True(t, sup.Status().Healthy)
-}
-
-// dropAfterConnectFactory returns a client that connects through a local forwarder which is shut down right after
-// the client is built, so the first call after the connect finds Redis gone. Later calls reach the real Redis.
-func dropAfterConnectFactory(t *testing.T) *atomic.Int32 {
-	t.Helper()
-	var calls atomic.Int32
-	original := newRedisStateClient
-	replaceRedisStateClient(t, func(opts *commonconf.RedisConfig, logger logging.LoggerInterface) (*redis.PrefixedRedisClient, error) {
-		if calls.Add(1) > 1 {
-			return original(opts, logger)
-		}
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
-		}
-		var mtx sync.Mutex
-		var conns []net.Conn
-		go func() {
-			for {
-				in, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				out, err := net.Dial("tcp", net.JoinHostPort(opts.Host, strconv.Itoa(opts.Port)))
-				if err != nil {
-					in.Close()
-					continue
-				}
-				mtx.Lock()
-				conns = append(conns, in, out)
-				mtx.Unlock()
-				go func() { _, _ = io.Copy(out, in) }()
-				go func() { _, _ = io.Copy(in, out) }()
-			}
-		}()
-		viaProxy := *opts
-		viaProxy.Host = "127.0.0.1"
-		viaProxy.Port = ln.Addr().(*net.TCPAddr).Port
-		client, err := original(&viaProxy, logger)
-		ln.Close()
-		mtx.Lock()
-		for _, c := range conns {
-			c.Close()
-		}
-		mtx.Unlock()
-		return client, err
-	})
-	return &calls
-}
-
-func TestRedisStateDropAfterConnectFallsBackToRetry(t *testing.T) {
-	withFastRedisStateRetry(t)
-	calls := dropAfterConnectFactory(t)
-	logger, splits, rbs, segments := newRedisStateTestStorages(t)
-	cfg := redisStateTestConfig(t)
-	cfg.Initialization.ForceFreshStartup = true
-	cfg.Storage.Redis.Connection.MaxRetries = 0
-
-	sup, err := setupRedisState(cfg, logger, splits, rbs, segments, nil)
-	if err != nil {
-		t.Fatalf("a Redis drop between connect and start must not end the proxy: %v", err)
-	}
-	t.Cleanup(func() {
-		sup.Stop()
-		if w := sup.Writer(); w != nil {
-			if err := w.Reset(); err != nil {
-				t.Errorf("error cleaning up redis state: %v", err)
-			}
-		}
-	})
-
-	waitForCondition(t, "the writer to attach after the retry", func() bool { return sup.Writer() != nil })
-	assert.GreaterOrEqual(t, calls.Load(), int32(2))
 }
 
 func TestIsRedisUnavailableSentinelsUnreachable(t *testing.T) {
