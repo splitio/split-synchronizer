@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -41,8 +42,27 @@ import (
 
 // Start initialize in proxy mode
 func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
+	return start(logger, cfg)
+}
+
+// afterRestoreHook is a test seam, nil in production. It is called after the Redis cursors are applied and before
+// the Redis state writer is set up.
+var afterRestoreHook func(*storage.ProxySplitStorageImpl)
+
+// redisClusterRequested mirrors the choice made by common.ParseRedisOptions: Sentinel wins over cluster mode, and the
+// cluster nodes setting is ignored unless cluster mode is on.
+func redisClusterRequested(cfg *pconf.Main) bool {
+	conn := cfg.Storage.Redis.Connection
+	return conn.ClusterMode && !conn.SentinelReplication
+}
+
+func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if cfg.Offline && cfg.Storage.Redis.Enabled {
 		return common.NewInitError(errors.New("redis state is not supported in offline mode"), common.ExitInvalidConfiguration)
+	}
+
+	if cfg.Storage.Redis.Enabled && redisClusterRequested(cfg) {
+		return common.NewInitError(errors.New("redis state does not support Redis Cluster in this version; use a standalone or Sentinel Redis (clear the redis cluster nodes setting)"), common.ExitInvalidConfiguration)
 	}
 
 	if cfg.Initialization.OverridesFile != "" && !cfg.Offline {
@@ -64,10 +84,71 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	// Initialization of DB
 	var dbpath = persistent.BoltInMemoryMode
-	// haveLocalState is true when the Bolt storages start with a complete snapshot. It is the one fact the Redis
-	// writer gate, the unlimited sync retries and the second resync all depend on, so they cannot disagree.
+	// haveLocalState is true when the storages start with a complete snapshot (a Bolt snapshot file, or a Redis restore
+	// with no skipped segment). The Redis writer gate, the preload and the second resync depend on it. The retry of a
+	// failed first cloud sync uses firstSyncMayRetry, which also accepts a Redis restore with skipped segments.
 	var haveLocalState = false
-	if snapFile := cfg.Initialization.Snapshot; snapFile != "" {
+	var bootAdminServer *bootAdmin
+	if cfg.Storage.Redis.Enabled && !cfg.Initialization.ForceFreshStartup {
+		// Validate before binding so a bad setting is reported without a port conflict masking it. The check runs
+		// again inside resolveRedisBootInto on purpose: it is cheap and that path is also exercised directly.
+		if err = validateRedisStateSettings(&cfg.Storage.Redis); err != nil {
+			return err
+		}
+		// Hold the admin address from before the redis read until the full admin server takes over.
+		bootAdminServer, err = startBootAdmin(cfg, logger)
+		if err != nil {
+			return err
+		}
+		defer bootAdminServer.stop()
+	}
+	// With redis enabled the in-memory db and the storages exist before the read, so the reader restores each segment
+	// into them as it goes instead of holding every segment in memory. They are thrown away unless redis wins.
+	var dbInstance *persistent.BoltDBWrapper
+	var splitStorage *storage.ProxySplitStorageImpl
+	var ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl
+	var segmentStorage *storage.ProxySegmentStorageImpl
+	var sink redisstate.RestoreSink
+	if bootAdminServer != nil {
+		dbInstance, err = persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		if err != nil {
+			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
+		}
+		splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, false)
+		sink = storage.NewRedisRestoreSink(splitStorage, ruleBasedStorage, segmentStorage)
+	}
+	discardBootDB := func() {
+		if dbInstance == nil {
+			return
+		}
+		if derr := dbInstance.Discard(); derr != nil {
+			logger.Warning(fmt.Sprintf("error discarding the temporary boot database: %v", derr))
+		}
+		dbInstance, splitStorage, ruleBasedStorage, segmentStorage = nil, nil, nil, nil
+	}
+	keepBootDB := false
+	defer func() {
+		if !keepBootDB {
+			discardBootDB()
+		}
+	}()
+
+	boot, err := resolveRedisBootInto(cfg, logger, newBootReadClient, sink)
+	if err != nil {
+		return err
+	}
+	summary := boot.Summary()
+	bootAdminServer.setSummary(summary)
+	logBootSummary(logger, cfg, summary)
+	if boot.Source != BootSourceRedis {
+		discardBootDB()
+	}
+	bootAdminServer.setPhase(bootPhaseInitialSync)
+	if boot.Source == BootSourceRedis {
+		// Valid Redis state wins; the snapshot file is not parsed, so a bad file cannot abort the boot.
+		haveLocalState = redisBootIsLocalState(boot)
+	}
+	if snapFile := cfg.Initialization.Snapshot; snapFile != "" && boot.Source != BootSourceRedis {
 		snap, err := snapshot.DecodeFromFile(snapFile)
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error parsing snapshot file: %w", err), common.ExitInvalidConfiguration)
@@ -94,9 +175,11 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		}
 	}
 
-	dbInstance, err := persistent.NewBoltWrapper(dbpath, nil)
-	if err != nil {
-		return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
+	if dbInstance == nil {
+		dbInstance, err = persistent.NewBoltWrapper(dbpath, nil)
+		if err != nil {
+			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
+		}
 	}
 
 	// Set up the http proxy caching.
@@ -118,9 +201,17 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	splitAPI := api.NewSplitAPI(cfg.Apikey, *advanced, logger, metadata)
 
 	// Proxy storages already implement the observable interface, so no need to wrap them
-	splitStorage := storage.NewProxySplitStorage(dbInstance, logger, flagsets.NewFlagSetFilter(cfg.FlagSetsFilter), haveLocalState)
-	ruleBasedStorage := storage.NewProxyRuleBasedSegmentsStorage(dbInstance, logger, haveLocalState)
-	segmentStorage := storage.NewProxySegmentStorage(dbInstance, logger, haveLocalState)
+	// Redis boots set splitStorage earlier (sink setup) and restore into it, so this branch runs only for non-Redis boots.
+	if splitStorage == nil {
+		preloadFromDisk := haveLocalState
+		splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, preloadFromDisk)
+	}
+	if err := applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage); err != nil {
+		return err
+	}
+	if afterRestoreHook != nil {
+		afterRestoreHook(splitStorage)
+	}
 	// on a cold boot the writer sees an empty source until the first sync completes (see sourceGate)
 	redisGate := newSourceGate(haveLocalState)
 	redisWriter, err := setupRedisState(cfg, logger, splitStorage, ruleBasedStorage, segmentStorage, redisGate)
@@ -216,6 +307,13 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
 	}
+	// An error return after the sync tasks start must stop them before the deferred boot db discard runs (defers run
+	// last in first out), otherwise they keep writing into a closed db. Stop is a no-op if the manager never ran.
+	defer func() {
+		if !keepBootDB {
+			syncManager.Stop()
+		}
+	}()
 
 	// Try to start bg sync in BG with unlimited retries (when a valid snapshot is provided),
 	// the passed function is invoked upon initialization completion
@@ -223,7 +321,8 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// health monitors are only started after successful init (otherwise they'll fail if the app doesn't sync correctly within the
 	/// specified refresh period)
 	before := time.Now()
-	err = startBGSync(syncManager, mstatus, haveLocalState, func() {
+	err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
 		logger.Info("Synchronizer tasks started")
 		// The writer's startup resync ran against an empty source on a cold boot, so repair it once sync has populated the storages.
 		redisGate.open()
@@ -303,8 +402,6 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
 	}
-	go adminServer.Start()
-
 	tlsConfig, err := util.TLSConfigForServer(&cfg.Server.TLS)
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error setting up proxy TLS config: %w", err), common.ExitTLSError)
@@ -346,10 +443,19 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		proxyOptions.ImpressionListener.Start()
 	}
 
+	bootAdminServer.stop()
+	go func() {
+		if err := adminServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error(fmt.Sprintf("admin server stopped: %v", err))
+		}
+	}()
+
 	proxyAPI := New(proxyOptions)
 	go proxyAPI.Start()
 
 	rtm.RegisterShutdownHandler()
+	// Past this point the process serves until shutdown, so the restored boot DB is kept.
+	keepBootDB = true
 	rtm.Block()
 	return nil
 }
@@ -401,6 +507,22 @@ func requestRedisResync(w resyncTarget) {
 
 // secondResyncWait bounds how long the cold boot repair waits for the writer queue to drain before it asks for the resync
 const secondResyncWait = 2 * time.Minute
+
+// redisBootIsLocalState reports whether a boot decision gives the proxy a complete local state: a valid Redis restore
+// with no skipped segment. It gates the writer source gate, the preload and the second resync (R8). A skipped segment is
+// missing data, not a removal, so the writer must not treat it as complete. It does not decide the retry of a failed
+// first cloud sync; firstSyncMayRetry does.
+func redisBootIsLocalState(boot BootDecision) bool {
+	return boot.Source == BootSourceRedis && boot.State != nil && len(boot.State.SkippedSegments) == 0
+}
+
+// firstSyncMayRetry reports whether a failed first cloud sync is retried in the background instead of exiting. It is
+// true for any local state, and also for a valid Redis restore with skipped segments: the first sync fetches the
+// skipped segments, so the proxy can serve the restored state while it retries. It is deliberately not
+// redisBootIsLocalState, because the writer gate and the second resync need a complete state.
+func firstSyncMayRetry(haveLocalState bool, boot BootDecision) bool {
+	return haveLocalState || (boot.Source == BootSourceRedis && boot.State != nil)
+}
 
 // secondResyncPoll is how often the wait looks at the writer queue
 const secondResyncPoll = 100 * time.Millisecond
