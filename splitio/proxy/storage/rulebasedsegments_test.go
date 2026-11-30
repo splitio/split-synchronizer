@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"sync/atomic"
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -181,3 +182,140 @@ func TestRBSnapshotFromDiskWithOtherError(t *testing.T) {
 	assert.Equal(t, int64(10), rbsStorage.oldestKnownCN)
 }
 
+type recordingRBWriter struct {
+	calls    int
+	toAdd    []dtos.RuleBasedSegmentDTO
+	toRemove []dtos.RuleBasedSegmentDTO
+	cn       int64
+}
+
+func (r *recordingRBWriter) PutRuleBasedSegments(toAdd, toRemove []dtos.RuleBasedSegmentDTO, cn int64) {
+	r.calls++
+	r.toAdd = append(r.toAdd, toAdd...)
+	r.toRemove = append(r.toRemove, toRemove...)
+	r.cn = cn
+}
+
+func TestRBSStorageForwardsToRedisWriter(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+
+	w := &recordingRBWriter{}
+	rbs.WithRedisWriter(w)
+
+	toAdd := []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 5, Status: "ACTIVE"}}
+	toRemove := []dtos.RuleBasedSegmentDTO{{Name: "rb2", ChangeNumber: 5, Status: "ARCHIVED"}}
+	assert.Nil(t, rbs.Update(toAdd, toRemove, 5))
+
+	assert.Equal(t, 1, w.calls)
+	assert.Equal(t, toAdd, w.toAdd)
+	assert.Equal(t, toRemove, w.toRemove)
+	assert.Equal(t, int64(5), w.cn)
+}
+
+func TestRBSStorageEmptyUpdateDoesNotForward(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+
+	w := &recordingRBWriter{}
+	rbs.WithRedisWriter(w)
+	assert.Nil(t, rbs.Update(nil, nil, 6))
+
+	assert.Equal(t, 0, w.calls)
+}
+
+func TestRBSStorageWithoutWriterUnchanged(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 7, Status: "ACTIVE"}}, nil, 7))
+
+	assert.Nil(t, rbs.redis)
+	cn, err := rbs.ChangeNumber()
+	assert.Nil(t, err)
+	assert.Equal(t, int64(7), cn)
+	names, err := rbs.RuleBasedSegmentNames()
+	assert.Nil(t, err)
+	assert.Equal(t, []string{"rb1"}, names)
+}
+
+// The writer forward does not depend on the local store write; a failing local store does not stop the change from reaching the writer
+func TestRBSStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	logger := logging.NewLogger(nil)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logger, false)
+	rbs.db = persistent.NewRBChangesCollection(boltDownDBWrapper{dbw}, logger)
+
+	w := &recordingRBWriter{}
+	rbs.WithRedisWriter(w)
+
+	toAdd := []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 5, Status: "ACTIVE"}}
+	assert.Nil(t, rbs.Update(toAdd, nil, 5))
+
+	assert.Equal(t, 1, w.calls, "writer receives the change although the local store fails")
+	assert.Equal(t, toAdd, w.toAdd)
+	cn, err := rbs.ChangeNumber()
+	assert.Nil(t, err)
+	assert.Equal(t, int64(5), cn, "the in-memory snapshot is updated as before")
+}
+
+// lockProbeRBSWriter records whether the storage mutex is free when the sink is invoked
+type lockProbeRBSWriter struct {
+	p         *ProxyRuleBasedSegmentsStorageImpl
+	mutexFree []bool
+	cns       []int64
+}
+
+func (r *lockProbeRBSWriter) PutRuleBasedSegments(toAdd, toRemove []dtos.RuleBasedSegmentDTO, cn int64) {
+	free := r.p.mtx.TryLock()
+	if free {
+		r.p.mtx.Unlock()
+	}
+	r.mutexFree = append(r.mutexFree, free)
+	r.cns = append(r.cns, cn)
+}
+
+func TestProxyRuleBasedSegmentsRedisWriterCalledAfterUnlock(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	p := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+	w := &lockProbeRBSWriter{p: p}
+	p.WithRedisWriter(w)
+
+	assert.NoError(t, p.Update([]dtos.RuleBasedSegmentDTO{{Name: "r1", ChangeNumber: 7, Status: "ACTIVE"}}, nil, 7))
+	assert.NoError(t, p.Update(nil, []dtos.RuleBasedSegmentDTO{{Name: "r1", ChangeNumber: 8, Status: "ARCHIVED"}}, 8))
+
+	assert.Equal(t, []bool{true, true}, w.mutexFree)
+	assert.Equal(t, []int64{7, 8}, w.cns)
+}
+
+type countingRBWriter struct{ calls atomic.Int64 }
+
+func (c *countingRBWriter) PutRuleBasedSegments(_, _ []dtos.RuleBasedSegmentDTO, _ int64) {
+	c.calls.Add(1)
+}
+
+// The writer can be attached while the sync is already calling Update (Redis came back after startup).
+func TestRBSWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+	w := &countingRBWriter{}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for cn := int64(1); cn <= 200; cn++ {
+			assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: cn, Status: "ACTIVE"}}, nil, cn))
+		}
+	}()
+	rbs.WithRedisWriter(w)
+	<-done
+
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 201, Status: "ACTIVE"}}, nil, 201))
+	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
+}

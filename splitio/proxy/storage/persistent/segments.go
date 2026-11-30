@@ -3,6 +3,7 @@ package persistent
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -78,9 +79,17 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	// Error is most likely that the segment isn't yet cached.
-	// In the worst case, the update will fail later in the method
-	segmentItem, _ := c.fetch(name)
+	segmentItem, err := c.fetch(name)
+	if err != nil && !errors.Is(err, ErrorKeyNotFound) && !errors.Is(err, ErrorBucketNotFound) {
+		// The record cannot be read and applying a delta on top of it is not possible. Drop it and forget the change
+		// number so the next fetch starts from -1 and rebuilds the segment from a full snapshot. This update is not applied.
+		c.logger.Error(fmt.Sprintf("segment %s is unreadable, dropping it so it is rebuilt from a full snapshot: %s", name, err))
+		if delErr := c.collection.Delete([]byte(name)); delErr != nil {
+			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v)", name, delErr, err)
+		}
+		delete(c.segmentsTill, name)
+		return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w", name, err)
+	}
 	if segmentItem == nil {
 		segmentItem = &SegmentChangesItem{}
 		segmentItem.Name = name
@@ -90,7 +99,7 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 	for _, removedKey := range toRemove.List() {
 		strKey, ok := removedKey.(string)
 		if !ok {
-			c.logger.Error(fmt.Sprintf("skipping non-string key when updating segment %s: %+v", name, strKey))
+			c.logger.Error(fmt.Sprintf("skipping non-string key when updating segment %s: %T::%+v", name, removedKey, removedKey))
 			continue
 		}
 		c.logger.Debug("Removing", strKey, "from", name)
@@ -105,7 +114,7 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 	for _, addedKey := range toAdd.List() {
 		strKey, ok := addedKey.(string)
 		if !ok {
-			c.logger.Error(fmt.Sprintf("skipping non-string key when updating segment %s: %+v", name, strKey))
+			c.logger.Error(fmt.Sprintf("skipping non-string key when updating segment %s: %T::%+v", name, addedKey, addedKey))
 			continue
 		}
 		c.logger.Debug("Adding", strKey, "in", name)
@@ -116,7 +125,7 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 		}
 	}
 
-	err := c.collection.SaveAs([]byte(name), segmentItem)
+	err = c.collection.SaveAs([]byte(name), segmentItem)
 	if err != nil {
 		return fmt.Errorf("error saving segment changes to bolt: %w", err)
 	}
@@ -127,16 +136,25 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 // Fetch return a SegmentChangesItem
 func (c *SegmentChangesCollectionImpl) Fetch(name string) (*SegmentChangesItem, error) {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	return c.fetch(name)
+	item, err := c.collection.FetchBy([]byte(name))
+	c.mutex.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	return decodeSegmentItem(name, item)
 }
 
+// fetch must be called with c.mutex held (read or write)
 func (c *SegmentChangesCollectionImpl) fetch(name string) (*SegmentChangesItem, error) {
 	item, err := c.collection.FetchBy([]byte(name))
 	if err != nil {
 		return nil, err
 	}
+	return decodeSegmentItem(name, item)
+}
 
+// decodeSegmentItem decodes gob bytes returned by FetchBy. It does not touch shared state.
+func decodeSegmentItem(name string, item []byte) (*SegmentChangesItem, error) {
 	var decodeBuffer bytes.Buffer
 	decodeBuffer.Write(item)
 	dec := gob.NewDecoder(&decodeBuffer)
@@ -144,7 +162,7 @@ func (c *SegmentChangesCollectionImpl) fetch(name string) (*SegmentChangesItem, 
 	var q SegmentChangesItem
 	errq := dec.Decode(&q)
 	if errq != nil {
-		c.collection.Logger().Error("decode error:", errq)
+		return nil, fmt.Errorf("decoding segment %s: %w", name, errq)
 	}
 	return &q, nil
 }
@@ -195,6 +213,17 @@ func (c *SegmentChangesCollectionImpl) SetChangeNumber(segment string, cn int64)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	c.segmentsTill[segment] = cn
+}
+
+// Names returns a snapshot copy of the segment names currently stored
+func (c *SegmentChangesCollectionImpl) Names() []string {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	names := make([]string, 0, len(c.segmentsTill))
+	for name := range c.segmentsTill {
+		names = append(names, name)
+	}
+	return names
 }
 
 var _ SegmentChangesCollection = (*SegmentChangesCollectionImpl)(nil)

@@ -23,6 +23,7 @@ import (
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	pTasks "github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
@@ -40,6 +41,10 @@ import (
 
 // Start initialize in proxy mode
 func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
+	if cfg.Offline && cfg.Storage.Redis.Enabled {
+		return common.NewInitError(errors.New("redis state is not supported in offline mode"), common.ExitInvalidConfiguration)
+	}
+
 	if cfg.Initialization.OverridesFile != "" && !cfg.Offline {
 		return common.NewInitError(errors.New("treatment overrides require offline mode in this version"), common.ExitInvalidConfiguration)
 	}
@@ -59,7 +64,9 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	// Initialization of DB
 	var dbpath = persistent.BoltInMemoryMode
-	var snapshotValid = false
+	// haveLocalState is true when the Bolt storages start with a complete snapshot. It is the one fact the Redis
+	// writer gate, the unlimited sync retries and the second resync all depend on, so they cannot disagree.
+	var haveLocalState = false
 	if snapFile := cfg.Initialization.Snapshot; snapFile != "" {
 		snap, err := snapshot.DecodeFromFile(snapFile)
 		if err != nil {
@@ -82,7 +89,7 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 			if err != nil {
 				return fmt.Errorf("error writing temporary snapshot file: %w", err)
 			}
-			snapshotValid = true
+			haveLocalState = true
 			logger.Debug("Database created from snapshot at", dbpath)
 		}
 	}
@@ -111,9 +118,21 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	splitAPI := api.NewSplitAPI(cfg.Apikey, *advanced, logger, metadata)
 
 	// Proxy storages already implement the observable interface, so no need to wrap them
-	splitStorage := storage.NewProxySplitStorage(dbInstance, logger, flagsets.NewFlagSetFilter(cfg.FlagSetsFilter), snapshotValid)
-	ruleBasedStorage := storage.NewProxyRuleBasedSegmentsStorage(dbInstance, logger, snapshotValid)
-	segmentStorage := storage.NewProxySegmentStorage(dbInstance, logger, snapshotValid)
+	splitStorage := storage.NewProxySplitStorage(dbInstance, logger, flagsets.NewFlagSetFilter(cfg.FlagSetsFilter), haveLocalState)
+	ruleBasedStorage := storage.NewProxyRuleBasedSegmentsStorage(dbInstance, logger, haveLocalState)
+	segmentStorage := storage.NewProxySegmentStorage(dbInstance, logger, haveLocalState)
+	// on a cold boot the writer sees an empty source until the first sync completes (see sourceGate)
+	redisGate := newSourceGate(haveLocalState)
+	redisWriter, err := setupRedisState(cfg, logger, splitStorage, ruleBasedStorage, segmentStorage, redisGate)
+	if err != nil {
+		return err
+	}
+	if redisWriter != nil {
+		defer stopRedisState(redisWriter, logger, stopWaitBound(cfg.Storage.Redis, cfg.Storage.Redis.Connection))
+	}
+	// Declared after the writer defer so it runs first at shutdown and ends the second resync wait.
+	secondResyncStop := make(chan struct{})
+	defer close(secondResyncStop)
 	largeSegmentStorage := inmemory.NewLargeSegmentsStorage()
 
 	// Local telemetry
@@ -204,8 +223,13 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// health monitors are only started after successful init (otherwise they'll fail if the app doesn't sync correctly within the
 	/// specified refresh period)
 	before := time.Now()
-	err = startBGSync(syncManager, mstatus, snapshotValid, func() {
+	err = startBGSync(syncManager, mstatus, haveLocalState, func() {
 		logger.Info("Synchronizer tasks started")
+		// The writer's startup resync ran against an empty source on a cold boot, so repair it once sync has populated the storages.
+		redisGate.open()
+		if redisWriter != nil {
+			go requestSecondResync(redisWriter, haveLocalState, secondResyncWait, secondResyncStop, logger)
+		}
 		appMonitor.Start()
 		servicesMonitor.Start()
 		flagSetsAfterSanitize, _ := flagsets.SanitizeMany(cfg.FlagSetsFilter)
@@ -242,12 +266,15 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		LargeSegmentStorage:      largeSegmentStorage,
 		RuleBasedSegmentsStorage: ruleBasedStorage,
 	}
+	if redisWriter != nil {
+		storages.RedisState = redisWriter
+	}
 
 	// --------------------------- ADMIN DASHBOARD ------------------------------
 	cfgForAdmin := *cfg
 	hash := util.HashAPIKey(cfgForAdmin.Apikey + cfg.FlagSpecVersion + strings.Join(cfg.FlagSetsFilter, "::"))
 	cfgForAdmin.Apikey = logging.ObfuscateAPIKey(cfgForAdmin.Apikey)
-	maskRedisStateSecrets(&cfgForAdmin)
+	maskAdminConfigSecrets(&cfgForAdmin)
 
 	adminTLSConfig, err := util.TLSConfigForServer(&cfg.Admin.TLS)
 	if err != nil {
@@ -335,19 +362,86 @@ var (
 // maskedSecret replaces non-empty credentials in the config served by the admin API.
 const maskedSecret = "********"
 
-// maskRedisStateSecrets masks the Redis state connection credentials (username, password,
-// TLS client key). It mutates only the struct it is given, so callers pass a value copy
-// of the config and the live config keeps its secrets.
-func maskRedisStateSecrets(cfg *pconf.Main) {
+// maskAdminConfigSecrets masks the credentials in the config served by the admin API: the Redis
+// state connection credentials (username, password, TLS client key), the admin password, the Slack webhook
+// (its URL carries a secret token) and the client apikeys. It mutates only the struct it is given, so callers pass a value copy of the
+// config. The apikeys slice is replaced rather than edited, because the copy shares its backing
+// array with the live config.
+func maskAdminConfigSecrets(cfg *pconf.Main) {
 	conn := &cfg.Storage.Redis.Connection
-	for _, secret := range []*string{&conn.Username, &conn.Pass, &conn.TLSClientKey} {
+	for _, secret := range []*string{&conn.Username, &conn.Pass, &conn.TLSClientKey, &cfg.Admin.Password, &cfg.Integrations.Slack.Webhook} {
 		if *secret != "" {
 			*secret = maskedSecret
 		}
 	}
+	if cfg.Server.ClientApikeys != nil {
+		masked := make([]string, len(cfg.Server.ClientApikeys))
+		for i, key := range cfg.Server.ClientApikeys {
+			masked[i] = key
+			if key != "" {
+				masked[i] = maskedSecret
+			}
+		}
+		cfg.Server.ClientApikeys = masked
+	}
 }
 
-func startBGSync(m synchronizer.Manager, mstatus chan int, haveSnapshot bool, onReady func()) error {
+// resyncTarget is the part of the Redis state writer, or of its supervisor, that the cold boot repair uses.
+type resyncTarget interface {
+	RequestResync()
+	Status() redisstate.Status
+}
+
+// requestRedisResync asks a non-nil Redis writer for a full resync. A nil writer (feature disabled) is a no-op.
+func requestRedisResync(w resyncTarget) {
+	if w != nil {
+		w.RequestResync()
+	}
+}
+
+// secondResyncWait bounds how long the cold boot repair waits for the writer queue to drain before it asks for the resync
+const secondResyncWait = 2 * time.Minute
+
+// secondResyncPoll is how often the wait looks at the writer queue
+const secondResyncPoll = 100 * time.Millisecond
+
+// requestSecondResync requests the post-sync repair resync only on a cold boot: with local state the writer's startup resync already ran with full data.
+// It first waits, up to bound, for the changes queued during the sync to be written, so the resync finds most of the
+// state in place instead of rewriting it twice. When the bound expires it logs and requests the resync anyway: the
+// source is complete by now, so the resync is safe at any point. It blocks, so call it in its own goroutine.
+// It returns without requesting when stop is closed, so a shutdown does not leave the wait running.
+func requestSecondResync(w resyncTarget, haveLocalState bool, bound time.Duration, stop <-chan struct{}, logger logging.LoggerInterface) {
+	if w == nil {
+		return
+	}
+	requestSecondResyncWith(w, haveLocalState, bound, stop, logger, func() bool { return w.Status().PendingChanges == 0 })
+}
+
+func requestSecondResyncWith(w resyncTarget, haveLocalState bool, bound time.Duration, stop <-chan struct{}, logger logging.LoggerInterface, drained func() bool) {
+	if haveLocalState || w == nil {
+		return
+	}
+	deadline := time.Now().Add(bound)
+	for !drained() {
+		if time.Now().After(deadline) {
+			logger.Warning(fmt.Sprintf("redis state: the writer queue did not drain within %s after the first sync, requesting the repair resync anyway", bound))
+			break
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(secondResyncPoll):
+		}
+	}
+	select {
+	case <-stop:
+		return
+	default:
+	}
+	requestRedisResync(w)
+}
+
+func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) error {
 	attemptInit := func() bool {
 		go m.Start()
 		status := <-mstatus
@@ -365,7 +459,7 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveSnapshot bool, on
 		return nil
 	}
 
-	if !haveSnapshot {
+	if !haveLocalState {
 		return errUnrecoverable
 	}
 

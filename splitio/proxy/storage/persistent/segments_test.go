@@ -1,6 +1,11 @@
 package persistent
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
@@ -181,5 +186,246 @@ func TestInitializeMultipleSegments(t *testing.T) {
 		if cn := segmentC2.ChangeNumber(name); cn != expectedCN {
 			t.Errorf("Segment %s should have change number %d, got %d", name, expectedCN, cn)
 		}
+	}
+}
+
+func TestSegmentChangesCollectionNames(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Error("error creating bolt wrapper: ", err)
+	}
+
+	logger := logging.NewLogger(nil)
+	segmentC := NewSegmentChangesCollection(dbw, logger)
+	segmentC.Update("s1", set.NewSet("k1"), set.NewSet(), 1)
+	segmentC.Update("s2", set.NewSet("k2"), set.NewSet(), 2)
+	segmentC.Update("s3", set.NewSet("k3"), set.NewSet(), 3)
+
+	names := segmentC.Names()
+	expected := map[string]bool{"s1": true, "s2": true, "s3": true}
+	if len(names) != len(expected) {
+		t.Fatalf("expected %d names, got %d: %v", len(expected), len(names), names)
+	}
+	for _, name := range names {
+		if !expected[name] {
+			t.Errorf("unexpected name %q", name)
+		}
+		delete(expected, name)
+	}
+	if len(expected) != 0 {
+		t.Errorf("missing names: %v", expected)
+	}
+
+	for i := range names {
+		names[i] = "mutated"
+	}
+	after := segmentC.Names()
+	for _, name := range after {
+		if name == "mutated" {
+			t.Errorf("mutating returned slice affected the collection")
+		}
+	}
+	if len(after) != 3 {
+		t.Errorf("expected 3 names after mutation, got %d", len(after))
+	}
+}
+
+type fetchByCollection struct {
+	CollectionWrapper
+	data   []byte
+	logger logging.LoggerInterface
+}
+
+func (f *fetchByCollection) FetchBy(key []byte) ([]byte, error) { return f.data, nil }
+
+func (f *fetchByCollection) Logger() logging.LoggerInterface { return f.logger }
+
+func TestSegmentChangesCollectionFetchDecodeErrorIsReturned(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	c := &SegmentChangesCollectionImpl{
+		collection:   &fetchByCollection{data: []byte("not gob"), logger: logger},
+		segmentsTill: make(map[string]int64),
+		logger:       logger,
+	}
+	item, err := c.Fetch("seg")
+	if err == nil {
+		t.Fatal("expected a decode error")
+	}
+	if item != nil {
+		t.Errorf("expected no item on decode error, got %+v", item)
+	}
+}
+
+func TestSegmentChangesCollectionUpdateDropsCorruptRecordAndRecovers(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if err := c.Update("seg", set.NewSet("a"), set.NewSet(), 3); err != nil {
+		t.Fatal(err)
+	}
+	// a gob value of another type cannot be decoded into a SegmentChangesItem
+	if err := c.collection.SaveAs([]byte("seg"), "corrupt"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = c.Update("seg", set.NewSet("b"), set.NewSet(), 4)
+	if err == nil || !strings.Contains(err.Error(), "decoding segment seg") {
+		t.Fatalf("expected the decode error, got %v", err)
+	}
+	if cn := c.ChangeNumber("seg"); cn != -1 {
+		t.Errorf("change number must reset to -1 so the next fetch asks for a full snapshot, got %d", cn)
+	}
+	if _, err := c.Fetch("seg"); !errors.Is(err, ErrorKeyNotFound) {
+		t.Errorf("the unreadable record must be deleted, got %v", err)
+	}
+
+	// the next sync starts from -1 and delivers a full snapshot
+	if err := c.Update("seg", set.NewSet("a", "b"), set.NewSet(), 4); err != nil {
+		t.Fatalf("Update after recovery failed: %v", err)
+	}
+	item, err := c.Fetch("seg")
+	if err != nil || len(item.Keys) != 2 {
+		t.Fatalf("unexpected item %+v err %v", item, err)
+	}
+	if cn := c.ChangeNumber("seg"); cn != 4 {
+		t.Errorf("expected change number 4, got %d", cn)
+	}
+}
+
+func TestSegmentChangesCollectionUpdateCreatesSegmentWhenMissing(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if err := c.Update("fresh", set.NewSet("a"), set.NewSet(), 5); err != nil {
+		t.Fatalf("Update on a missing segment must succeed: %v", err)
+	}
+	item, err := c.Fetch("fresh")
+	if err != nil || item == nil || len(item.Keys) != 1 {
+		t.Fatalf("unexpected item %+v err %v", item, err)
+	}
+}
+
+type signalingCollection struct {
+	CollectionWrapper
+	fetched chan struct{}
+	once    sync.Once
+}
+
+func (s *signalingCollection) FetchBy(key []byte) ([]byte, error) {
+	data, err := s.CollectionWrapper.FetchBy(key)
+	s.once.Do(func() { close(s.fetched) })
+	return data, err
+}
+
+func TestSegmentChangesCollectionFetchDoesNotHoldLockWhileDecoding(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal("error creating bolt wrapper: ", err)
+	}
+	logger := logging.NewLogger(nil)
+	segmentC := NewSegmentChangesCollection(dbw, logger)
+
+	keys := set.NewSet()
+	for i := 0; i < 200000; i++ {
+		keys.Add(fmt.Sprintf("key-%d", i))
+	}
+	if err := segmentC.Update("big", keys, set.NewSet(), 1); err != nil {
+		t.Fatal("error seeding segment: ", err)
+	}
+
+	signaling := &signalingCollection{CollectionWrapper: segmentC.collection, fetched: make(chan struct{})}
+	segmentC.collection = signaling
+
+	type result struct {
+		item *SegmentChangesItem
+		err  error
+	}
+	fetchDone := make(chan result, 1)
+	go func() {
+		item, err := segmentC.Fetch("big")
+		fetchDone <- result{item, err}
+	}()
+
+	<-signaling.fetched
+	segmentC.SetChangeNumber("big", 2)
+
+	select {
+	case <-fetchDone:
+		t.Fatal("SetChangeNumber acquired the lock only after Fetch finished decoding: decode ran while the RLock was held")
+	default:
+	}
+
+	res := <-fetchDone
+	if res.err != nil {
+		t.Fatal("unexpected fetch error: ", res.err)
+	}
+	if res.item == nil || len(res.item.Keys) != 200000 {
+		t.Fatalf("expected 200000 keys in fetched item, got %v", res.item)
+	}
+}
+
+func TestSegmentUpdateAddWinsInBolt(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Error("error creating bolt wrapper: ", err)
+	}
+
+	logger := logging.NewLogger(nil)
+	segmentC := NewSegmentChangesCollection(dbw, logger)
+	segmentC.Update("s1", set.NewSet("k1"), set.NewSet("k1"), 1)
+
+	forS1, err := segmentC.Fetch("s1")
+	if err != nil {
+		t.Error("err shoud be nil: ", err)
+	}
+	if forS1 == nil {
+		t.Fatal("s1 should exist")
+	}
+	k1, ok := forS1.Keys["k1"]
+	if !ok {
+		t.Fatal("k1 should be present")
+	}
+	if k1.Removed {
+		t.Error("k1 should stay active when present in both lists (add wins)")
+	}
+}
+
+func TestUpdateSkipsNonStringKeysAndLogsOffendingValue(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal("error creating bolt wrapper: ", err)
+	}
+
+	var errBuf bytes.Buffer
+	logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &errBuf})
+	segmentC := NewSegmentChangesCollection(dbw, logger)
+
+	// Non-string elements must not panic and must be skipped; valid keys must still be stored.
+	segmentC.Update("s1", set.NewSet("k1", 42), set.NewSet("k2", 7), 1)
+
+	forS1, err := segmentC.Fetch("s1")
+	if err != nil {
+		t.Fatal("err should be nil: ", err)
+	}
+	if len(forS1.Keys) != 2 {
+		t.Fatalf("expected 2 valid keys stored, got %d", len(forS1.Keys))
+	}
+	if forS1.Keys["k1"].Removed {
+		t.Error("k1 should not be removed")
+	}
+	if !forS1.Keys["k2"].Removed {
+		t.Error("k2 should be removed")
+	}
+
+	logged := errBuf.String()
+	if !strings.Contains(logged, "42") {
+		t.Errorf("expected error log to contain offending added value 42, got: %s", logged)
+	}
+	if !strings.Contains(logged, "7") {
+		t.Errorf("expected error log to contain offending removed value 7, got: %s", logged)
 	}
 }

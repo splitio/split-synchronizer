@@ -51,6 +51,7 @@ type wtClient struct {
 	checks     []wtCall
 	checkFail  func() error
 	meta       map[string]string
+	metaErr    error
 	fail       func(n int, c wtCall) error
 	scans      int
 	deleted    []string
@@ -134,6 +135,9 @@ func (c *wtClient) HGetAll(key string) (map[string]string, error) {
 	// only the meta hash has content in this fake; the data hashes read by resync are empty
 	if !strings.HasSuffix(key, ".meta") {
 		return out, nil
+	}
+	if c.metaErr != nil {
+		return nil, c.metaErr
 	}
 	for k, v := range c.meta {
 		out[k] = v
@@ -261,11 +265,12 @@ func (c *wtClient) purgeEvals() []wtCall {
 
 // wtLogger counts Error lines and Info lines
 type wtLogger struct {
-	mu       sync.Mutex
-	errors   []string
-	warns    []string
-	infos    int
-	infoMsgs []string
+	mu        sync.Mutex
+	errors    []string
+	warns     []string
+	infos     int
+	infoMsgs  []string
+	debugMsgs []string
 }
 
 func (l *wtLogger) Error(msg ...interface{}) {
@@ -294,8 +299,27 @@ func (l *wtLogger) infoText() string {
 	return strings.Join(l.infoMsgs, "\n")
 }
 
-func (l *wtLogger) Debug(msg ...interface{})   {}
+func (l *wtLogger) Debug(msg ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.debugMsgs = append(l.debugMsgs, fmt.Sprint(msg...))
+}
+
 func (l *wtLogger) Verbose(msg ...interface{}) {}
+
+// debugText returns every Debug message logged so far, joined by newlines
+func (l *wtLogger) debugText() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.debugMsgs, "\n")
+}
+
+// warnText returns every Warning message logged so far, joined by newlines
+func (l *wtLogger) warnText() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.warns, "\n")
+}
 
 func (l *wtLogger) errorCount() int {
 	l.mu.Lock()
@@ -666,6 +690,35 @@ func TestWriterDefaultOptions(t *testing.T) {
 			assert.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
+}
+
+func TestWarnIfNamespaceInUseLogsReadErrors(t *testing.T) {
+	t.Run("hgetall error is debug logged", func(t *testing.T) {
+		e := newWtEnv(t, wtOptions())
+		e.client.metaErr = errors.New("connection refused")
+		e.w.warnIfNamespaceInUse()
+		assert.Contains(t, e.log.debugText(), "could not read the meta hash to check the namespace: connection refused")
+		assert.Empty(t, e.log.warnText())
+		e.stop()
+	})
+
+	t.Run("unparseable updatedAtMs is debug logged without the raw value", func(t *testing.T) {
+		e := newWtEnv(t, wtOptions())
+		e.client.meta = map[string]string{UpdatedAtField: "abc"}
+		e.w.warnIfNamespaceInUse()
+		assert.Contains(t, e.log.debugText(), "unreadable meta updatedAtMs, skipping the shared namespace check")
+		assert.NotContains(t, e.log.debugText(), "abc")
+		assert.Empty(t, e.log.warnText())
+		e.stop()
+	})
+
+	t.Run("missing field logs nothing", func(t *testing.T) {
+		e := newWtEnv(t, wtOptions())
+		e.w.warnIfNamespaceInUse()
+		assert.Empty(t, e.log.debugText())
+		assert.Empty(t, e.log.warnText())
+		e.stop()
+	})
 }
 
 func TestWriterSuccess(t *testing.T) {
@@ -1803,7 +1856,7 @@ func TestPutRuleBasedSegmentsRemovalListOverridesActiveStatus(t *testing.T) {
 	assert.Equal(t, "0", byName["added"], "an ACTIVE entity from the add list is written active")
 }
 
-// F27: 50 goroutines call the Put* methods while the worker drains; run under -race, every call returns and Stop returns.
+// 50 goroutines call the Put* methods while the worker drains; run under -race, every call returns and Stop returns.
 func TestConcurrentPutsReturnUnderRace(t *testing.T) {
 	e := newWtEnv(t, wtOptions())
 	if err := e.w.Start(nil); err != nil {
@@ -2782,7 +2835,7 @@ func TestMirrorOnlyRestartAcceptedGap(t *testing.T) {
 
 	calls := e.client.evals()
 	require.Len(t, calls, 3)
-	assert.Equal(t, int64(7), wtFlagCursor(calls[2].args), "accepted limitation (OI23): the freeze is lost on a mirror-only restart, so the first write advances the cursor past the skipped entity")
+	assert.Equal(t, int64(7), wtFlagCursor(calls[2].args), "accepted limitation: the freeze is lost on a mirror-only restart, so the first write advances the cursor past the skipped entity")
 }
 
 func TestPurgeLoopHonorsStop(t *testing.T) {
@@ -4574,4 +4627,27 @@ func TestWriterWrongTypeKeyIsPermanentAndBounded(t *testing.T) {
 	joined := strings.Join(errLines, "\n")
 	assert.Contains(t, joined, DataWrongTypeMarker)
 	_ = cfg
+}
+
+func TestStartWarnsWhenAnotherWriterMayShareTheNamespace(t *testing.T) {
+	warnsOf := func(updatedAt func(now time.Time) string) []string {
+		e := newWtEnv(t, wtOptions())
+		if v := updatedAt(e.clock.Now()); v != "" {
+			e.client.meta = map[string]string{UpdatedAtField: v}
+		}
+		require.NoError(t, e.w.Start(nil))
+		e.stop()
+		e.log.mu.Lock()
+		defer e.log.mu.Unlock()
+		return append([]string(nil), e.log.warns...)
+	}
+	ms := func(tm time.Time) string { return strconv.FormatInt(tm.UnixMilli(), 10) }
+
+	recent := warnsOf(func(now time.Time) string { return ms(now.Add(-5 * time.Second)) })
+	require.Len(t, recent, 1)
+	assert.Contains(t, recent[0], "another writer")
+
+	assert.Empty(t, warnsOf(func(now time.Time) string { return ms(now.Add(-time.Hour)) }), "an old updatedAtMs is a restart, not a second writer")
+	assert.Empty(t, warnsOf(func(time.Time) string { return "" }), "an absent updatedAtMs is a fresh namespace")
+	assert.Empty(t, warnsOf(func(time.Time) string { return "not-a-number" }), "an unparsable updatedAtMs is ignored")
 }

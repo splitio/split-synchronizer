@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/optimized"
@@ -11,8 +13,19 @@ import (
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-toolkit/v5/logging"
 
+	bolt "go.etcd.io/bbolt"
+
 	"github.com/stretchr/testify/assert"
 )
+
+// boltDownDBWrapper makes every local store write fail; reads go to the real in-memory wrapper
+type boltDownDBWrapper struct {
+	persistent.DBWrapper
+}
+
+func (boltDownDBWrapper) Update(func(*bolt.Tx) error) error {
+	return errors.New("local store write fails")
+}
 
 func TestSplitStorage(t *testing.T) {
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
@@ -401,4 +414,146 @@ func TestSplitSnapshotFromDiskWithSuccess(t *testing.T) {
 
 	assert.ElementsMatch(t, splits, splitStorage.All())
 	assert.Equal(t, int64(10), splitStorage.oldestKnownCN)
+}
+
+type recordingFlagWriter struct {
+	calls    int
+	toAdd    []dtos.SplitDTO
+	toRemove []dtos.SplitDTO
+	cn       int64
+}
+
+func (r *recordingFlagWriter) PutFlags(toAdd, toRemove []dtos.SplitDTO, cn int64) {
+	r.calls++
+	r.toAdd = append(r.toAdd, toAdd...)
+	r.toRemove = append(r.toRemove, toRemove...)
+	r.cn = cn
+}
+
+func TestProxySplitStorageForwardsToRedisWriter(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+
+	w := &recordingFlagWriter{}
+	pss.WithRedisWriter(w)
+
+	toAdd := []dtos.SplitDTO{{Name: "f1", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "ttt"}}
+	toRemove := []dtos.SplitDTO{{Name: "f2", ChangeNumber: 5, Status: "ARCHIVED", TrafficTypeName: "ttt"}}
+	pss.Update(toAdd, toRemove, 5)
+
+	assert.Equal(t, 1, w.calls)
+	assert.Equal(t, toAdd, w.toAdd)
+	assert.Equal(t, toRemove, w.toRemove)
+	assert.Equal(t, int64(5), w.cn)
+}
+
+// lockProbeFlagWriter records whether the storage mutex is free when the sink is invoked
+type lockProbeFlagWriter struct {
+	pss       *ProxySplitStorageImpl
+	mutexFree []bool
+	calls     []probeCall
+}
+
+type probeCall struct {
+	cn      int64
+	added   int
+	removed int
+}
+
+func (r *lockProbeFlagWriter) PutFlags(toAdd, toRemove []dtos.SplitDTO, cn int64) {
+	free := r.pss.mtx.TryLock()
+	if free {
+		r.pss.mtx.Unlock()
+	}
+	r.mutexFree = append(r.mutexFree, free)
+	r.calls = append(r.calls, probeCall{cn: cn, added: len(toAdd), removed: len(toRemove)})
+}
+
+func TestProxySplitStorageRedisWriterCalledAfterUnlock(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+
+	w := &lockProbeFlagWriter{pss: pss}
+	pss.WithRedisWriter(w)
+
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 7, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 7)
+	pss.Update(nil, []dtos.SplitDTO{{Name: "f1", ChangeNumber: 8, Status: "ARCHIVED", TrafficTypeName: "ttt"}}, 8)
+
+	// sink must run with p.mtx released, and calls must arrive in Update order
+	assert.Equal(t, []bool{true, true}, w.mutexFree)
+	assert.Equal(t, []probeCall{{cn: 7, added: 1, removed: 0}, {cn: 8, added: 0, removed: 1}}, w.calls)
+}
+
+func TestProxySplitStorageEmptyUpdateDoesNotForward(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+
+	w := &recordingFlagWriter{}
+	pss.WithRedisWriter(w)
+	pss.Update(nil, nil, 6)
+
+	assert.Equal(t, 0, w.calls)
+}
+
+func TestProxySplitStorageWithoutWriterUnchanged(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 7, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 7)
+
+	assert.Nil(t, pss.redis)
+	cn, err := pss.ChangeNumber()
+	assert.Nil(t, err)
+	assert.Equal(t, int64(7), cn)
+	assert.Equal(t, []string{"f1"}, pss.SplitNames())
+}
+
+// The writer forward does not depend on the local store write; a failing local store does not stop the change from reaching the writer
+func TestProxySplitStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	logger := logging.NewLogger(nil)
+	pss := NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), false)
+	pss.db = persistent.NewSplitChangesCollection(boltDownDBWrapper{dbw}, logger)
+
+	w := &recordingFlagWriter{}
+	pss.WithRedisWriter(w)
+
+	toAdd := []dtos.SplitDTO{{Name: "f1", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "ttt"}}
+	pss.Update(toAdd, nil, 5)
+
+	assert.Equal(t, 1, w.calls, "writer receives the change although the local store fails")
+	assert.Equal(t, toAdd, w.toAdd)
+	cn, err := pss.ChangeNumber()
+	assert.Nil(t, err)
+	assert.Equal(t, int64(5), cn, "the in-memory snapshot is updated as before")
+}
+
+type countingFlagWriter struct{ calls atomic.Int64 }
+
+func (c *countingFlagWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64) { c.calls.Add(1) }
+
+// The writer can be attached while the sync is already calling Update (Redis came back after startup).
+func TestFlagWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+	w := &countingFlagWriter{}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for cn := int64(1); cn <= 200; cn++ {
+			pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: cn, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, cn)
+		}
+	}()
+	pss.WithRedisWriter(w)
+	<-done
+
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 201, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 201)
+	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
 }

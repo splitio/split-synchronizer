@@ -3,10 +3,12 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/optimized"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/storage"
@@ -31,6 +33,17 @@ type ProxySegmentStorageImpl struct {
 	nameCountCache *observability.ActiveSegmentTracker
 	db             persistent.SegmentChangesCollection
 	mysegments     optimized.MySegmentsCache
+	redis          atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
+}
+
+// WithRedisWriter sets the writer that mirrors segment key changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
+func (s *ProxySegmentStorageImpl) WithRedisWriter(w redisstate.SegmentWriter) *ProxySegmentStorageImpl {
+	if w == nil {
+		s.redis.Store(nil)
+	} else {
+		s.redis.Store(&w)
+	}
+	return s
 }
 
 // NewProxySegmentStorage for proxy
@@ -143,6 +156,15 @@ func (s *ProxySegmentStorageImpl) SegmentContainsKey(segmentName string, key str
 func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
 	errCache := s.mysegments.Update(name, toAdd, toRemove)
 	errDB := s.db.Update(name, toAdd, toRemove, changeNumber)
+	if redis := s.redis.Load(); redis != nil {
+		// Equal change numbers: if two separate calls carry the same cn for one segment (not reachable in practice,
+		// the fetcher advances cn on every change), Bolt and mySegments keep the last arrival while Redis keeps the
+		// state it already holds.
+		// The Redis enqueue is deliberately independent of errCache and errDB: a Bolt or cache failure does not
+		// stop the Redis mirror, so Redis can be one change number ahead of a failed Bolt write. This is harmless
+		// because the fetcher retries the change, and the Bolt file is not reused as a source of truth for Redis.
+		(*redis).PutSegment(name, stringsFrom(toAdd), stringsFrom(toRemove), changeNumber)
+	}
 	if errCache == nil && errDB == nil {
 		s.nameCountCache.Update(name, toAdd.Size(), toRemove.Size())
 		return nil
@@ -163,6 +185,8 @@ func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet
 }
 
 // CountRemovedKeys method
+// It has no production caller since the admin dashboard ActiveKeys count excludes tombstones (removed keys).
+// It is kept for the storage interface and tests; remove it with the Bolt replacement.
 func (s *ProxySegmentStorageImpl) CountRemovedKeys(segmentName string) int {
 	segment, err := s.db.Fetch(segmentName)
 	if err != nil {
@@ -218,6 +242,21 @@ func populateCachesFromDisk(
 		dst.Update(all[idx].Name, s, set.NewSet())
 		names.Update(all[idx].Name, count, 0)
 	}
+}
+
+// stringsFrom returns the string members of the set, skipping any non-string member
+func stringsFrom(s *set.ThreadUnsafeSet) []string {
+	if s == nil {
+		return nil
+	}
+	out := make([]string, 0, s.Size())
+	s.Each(func(item interface{}) bool {
+		if str, ok := item.(string); ok {
+			out = append(out, str)
+		}
+		return true
+	})
+	return out
 }
 
 var _ storage.SegmentStorage = (*ProxySegmentStorageImpl)(nil)
