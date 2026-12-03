@@ -172,7 +172,7 @@ func setupRedisState(cfg *pconf.Main, logger logging.LoggerInterface, splits *st
 		clock:     realClock{},
 		lease:     lease,
 		newClient: func() (*redis.PrefixedRedisClient, error) { return newRedisStateClient(opts, logger) },
-		newWriter: productionWriterFactory(logger),
+		newWriter: productionWriterFactory(logger, lease),
 	})
 
 	// The go-toolkit PrefixedRedisClient has no Close, so on a later setup failure this client is not closed; process exit releases it.
@@ -250,7 +250,7 @@ type redisStateSupervisor struct {
 	redisClient  *redis.PrefixedRedisClient
 	resetPending bool
 	newTerm      bool
-	lastRenew    time.Time
+	lastRenew    time.Duration // roleClock.Elapsed reading of the last successful renew (monotonic)
 
 	writer atomic.Pointer[writerHolder]
 

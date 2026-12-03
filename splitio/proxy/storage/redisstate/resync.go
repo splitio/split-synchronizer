@@ -170,23 +170,40 @@ func (w *Writer) clearOverflowIfUnchanged(epoch uint64) {
 	}
 }
 
-// readMeta reads the meta hash once per resync. Errors are retried like a failed script call.
+// readMeta reads the meta hash once per resync. Errors are retried like a failed script call. A WRONGTYPE reply means
+// a foreign key sits at the meta name: it is permanent, so it is not retried, but it counts as a failed round and
+// LastError names it, so the stopped mirror is visible in Status and not only in the log.
 func (w *Writer) readMeta() (map[string]string, error) {
-	return w.readHash(w.keys.MetaUnprefixed())
+	fields, raw, err := w.readHashRaw(w.keys.MetaUnprefixed())
+	if err != nil && raw != nil && errHead(raw.Error()) == "WRONGTYPE" {
+		w.recordMetaWrongType(raw)
+	}
+	return fields, err
 }
 
 // readHash reads a whole hash by its unprefixed name. Errors are retried like a failed script call.
 func (w *Writer) readHash(key string) (map[string]string, error) {
+	fields, _, err := w.readHashRaw(key)
+	return fields, err
+}
+
+// readHashRaw is readHash that also returns the last Redis error unwrapped, so a caller can look at the reply text.
+func (w *Writer) readHashRaw(key string) (map[string]string, error, error) {
+	if err := w.readOnlyGate("redis hash read"); err != nil {
+		return nil, nil, err
+	}
 	var fields map[string]string
+	var raw error
 	err := w.retry("redis hash read", func() error {
 		f, e := w.client.HGetAll(key)
+		raw = e
 		if e == nil {
 			fields = f
 			w.recordSuccess()
 		}
 		return e
 	})
-	return fields, err
+	return fields, raw, err
 }
 
 // withRemovals appends the entities the source does not list and marks them removed, so the script tombstones them
@@ -319,7 +336,7 @@ func (w *Writer) dropUnlistedSegments(fields map[string]string, listed map[strin
 			continue
 		}
 		err := w.retry("segment drop", func() error {
-			return w.client.Eval(SegmentDropScript, append(w.keys.SegmentKeys(name), w.keys.Lease()), w.fingerprint, name, w.opts.Owner, w.opts.Token)
+			return w.writeEval(SegmentDropScript, append(w.keys.SegmentKeys(name), w.keys.Lease()), w.fingerprint, name, w.opts.Owner, w.opts.Token)
 		})
 		if err != nil {
 			return fmt.Errorf("deleting segment %q (%d segments dropped before): %w", name, dropped, err)
@@ -457,11 +474,11 @@ func (w *Writer) purge(fields map[string]string) error {
 				return errStopped
 			}
 			if iter > maxPurgeIterations {
-				w.logger.Warning(fmt.Sprintf("redis state: expiry purge still had rows after %d batches, stopping until the next start", maxPurgeIterations))
+				w.logger.Warning(fmt.Sprintf("redis state: expiry purge still had rows after %d batches, stopping until the next purge or start", maxPurgeIterations))
 				break
 			}
 			err := w.retry("expiry purge", func() error {
-				return w.client.Eval(PurgeScript, slices.Concat(t.keys, []string{w.keys.PurgeLast(), w.keys.Lease()}), w.fingerprint, retention, batch, t.hasData, w.opts.Owner, w.opts.Token)
+				return w.writeEval(PurgeScript, slices.Concat(t.keys, []string{w.keys.PurgeLast(), w.keys.Lease()}), w.fingerprint, retention, batch, t.hasData, w.opts.Owner, w.opts.Token)
 			})
 			if err != nil {
 				return err
@@ -478,12 +495,15 @@ func (w *Writer) purge(fields map[string]string) error {
 	return nil
 }
 
-// startupPurge is the expiry pass at writer start: meta gives the fingerprint check and the segment names, then purge.
-// A purge that fails is logged and reruns at the next start. It returns errStopped so the worker exits.
+// startupPurge is the expiry pass at writer start and every purgeInterval: meta gives the fingerprint check and the segment names, then purge.
+// A purge that fails is logged and reruns at the next purge or start. It returns errStopped so the worker exits.
 func (w *Writer) startupPurge() error {
 	fields, err := w.readMeta()
 	if err != nil {
-		w.logger.Error(fmt.Sprintf("redis state: reading meta for the startup expiry purge failed, it reruns at the next start: %v", err))
+		// READONLY is already logged by enterReadOnly, as in the purge branch below
+		if !errors.Is(err, errReadOnly) {
+			w.logger.Error(fmt.Sprintf("redis state: reading meta for the expiry purge failed, it reruns at the next purge or start: %v", err))
+		}
 		return nil
 	}
 	if fp, ok := fields[FingerprintField]; ok && fp != w.fingerprint {
@@ -493,10 +513,10 @@ func (w *Writer) startupPurge() error {
 	err = w.purge(fields)
 	switch {
 	case errors.Is(err, errStopped):
-		w.logger.Info("redis state: startup expiry purge cut short by Stop, it reruns at the next start")
+		w.logger.Info("redis state: expiry purge cut short by Stop, it reruns at the next purge or start")
 		return err
-	case err != nil && !errors.Is(err, ErrFenced):
-		w.logger.Error(fmt.Sprintf("redis state: the startup expiry purge stopped early, it reruns at the next start: %v", err))
+	case err != nil && !errors.Is(err, ErrFenced) && !errors.Is(err, errReadOnly):
+		w.logger.Error(fmt.Sprintf("redis state: the expiry purge stopped early, it reruns at the next purge or start: %v", err))
 	}
 	return nil
 }

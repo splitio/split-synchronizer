@@ -401,6 +401,9 @@ func TestSegmentChangesCollectionUpdateDropsCorruptRecordAndRecovers(t *testing.
 	if err == nil || !strings.Contains(err.Error(), "decoding segment seg") {
 		t.Fatalf("expected the decode error, got %v", err)
 	}
+	if !errors.Is(err, ErrSegmentUnreadable) {
+		t.Errorf("the error must carry ErrSegmentUnreadable so callers do not log it again, got %v", err)
+	}
 	if cn := c.ChangeNumber("seg"); cn != -1 {
 		t.Errorf("change number must reset to -1 so the next fetch asks for a full snapshot, got %d", cn)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -52,18 +53,35 @@ func eventually(t *testing.T, cond func() bool, msg string) {
 type fakeClock struct {
 	mu     sync.Mutex
 	now    time.Time
+	origin time.Time     // Elapsed counts from here
+	skew   time.Duration // wall clock offset added by JumpWall; it never moves Elapsed or the timers
 	seq    uint64
 	timers []*fakeTimer
 }
 
 func newFakeClock() *fakeClock {
-	return &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	start := time.Unix(1_700_000_000, 0)
+	return &fakeClock{now: start, origin: start}
 }
 
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return c.now.Add(c.skew)
+}
+
+// Elapsed is the monotonic reading: it moves with Advance only.
+func (c *fakeClock) Elapsed() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now.Sub(c.origin)
+}
+
+// JumpWall moves the wall clock by d (negative goes back) without moving the monotonic clock or any timer.
+func (c *fakeClock) JumpWall(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.skew += d
 }
 
 func (c *fakeClock) NewTimer(d time.Duration) roleTimer {
@@ -572,6 +590,37 @@ func (h *roleHarness) logCount(msg string) int {
 	return n
 }
 
+// The self-fence deadline is monotonic: a wall clock that jumps back one minute must not delay the abort.
+func TestWriterRoleSelfFenceIgnoresWallClockJump(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	w := h.writerAt(0)
+	hung := h.lease.blockNextRenew()
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+	h.clock.JumpWall(-time.Minute)
+	h.clock.Advance(2 * time.Second) // T0+4 on the monotonic clock, the acquire deadline
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort on time after the wall clock went back")
+
+	hung.open()
+	eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step down after renew returns")
+}
+
+// The renew schedule is monotonic too: a wall clock that jumps back while a renew is in flight must not push the next renew later.
+func TestWriterRoleRenewIgnoresWallClockJump(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	slow := h.lease.blockNextRenew()
+	h.clock.Advance(2 * time.Second) // TTL/3: the first renew is sent and hangs
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+	h.clock.JumpWall(-time.Minute)
+	slow.open()
+	settle()
+	h.clock.Advance(2 * time.Second) // the next renew is due TTL/3 after the first was sent
+	eventually(t, func() bool { return h.lease.renewCount() == 2 }, "second renew on schedule after the wall clock went back")
+	assert.Empty(t, h.lease.releaseCalls())
+}
+
 func TestWriterRoleSelfFencesOnRenewFailure(t *testing.T) {
 	t.Run("one failed renew is retried and keeps the writer", func(t *testing.T) {
 		h := newRoleHarness(t, false, true)
@@ -693,6 +742,51 @@ func TestWriterRoleNonWriterLogs(t *testing.T) {
 	assert.Equal(t, 0, h.writerCount(), "no writer is built while the lease is held elsewhere")
 	assert.Equal(t, 1, h.logCount("redis state: not writer"), "the not-writer line is logged once")
 }
+
+func TestWriterRoleReadOnlyAcquireRetriesSlowly(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	readOnly := fmt.Errorf("%w: READONLY You can't write against a read only replica", redisstate.ErrLeaseReadOnly)
+	h.lease.failAcquire(readOnly, readOnly)
+	eventually(t, func() bool { return h.lease.acquireCount() == 1 }, "first acquire")
+	eventually(t, func() bool { return strings.Contains(h.sup.Status().LastError, "read only replica") }, "configuration error in Status")
+	assert.Contains(t, h.sup.Status().LastError, "configuration error")
+
+	h.clock.Advance(4*time.Minute + 59*time.Second)
+	settle()
+	assert.Equal(t, 1, h.lease.acquireCount(), "no fast retry while the endpoint is read only")
+
+	h.clock.Advance(time.Second)
+	eventually(t, func() bool { return h.lease.acquireCount() == 2 }, "slow probe after 5m")
+	h.clock.Advance(readOnlyAcquireInterval)
+	h.awaitStarted(1)
+	assert.Equal(t, 3, h.lease.acquireCount(), "the endpoint is fixed: the next probe takes the lease")
+}
+
+// A nil reader leaves the writer client as it is; a reader is reachable through the wrapped client.
+func TestWithConfigReader(t *testing.T) {
+	base := &fakeConfigBase{}
+	assert.Same(t, base, withConfigReader(base, nil))
+
+	wrapped := withConfigReader(base, fakePolicy("allkeys-lru"))
+	reader, ok := wrapped.(redisstate.ConfigReader)
+	require.True(t, ok)
+	v, err := reader.ConfigGet("maxmemory-policy")
+	require.NoError(t, err)
+	assert.Equal(t, "allkeys-lru", v)
+	assert.Equal(t, "p.", wrapped.Prefix(), "the Client methods still reach the base client")
+}
+
+type fakeConfigBase struct{}
+
+func (*fakeConfigBase) Eval(string, []string, ...interface{}) error { return nil }
+func (*fakeConfigBase) HGetAll(string) (map[string]string, error)   { return nil, nil }
+func (*fakeConfigBase) Prefix() string                              { return "p." }
+func (*fakeConfigBase) Del(...string) (int64, error)                { return 0, nil }
+func (*fakeConfigBase) Get(string) (string, error)                  { return "", nil }
+
+type fakePolicy string
+
+func (p fakePolicy) ConfigGet(string) (string, error) { return string(p), nil }
 
 func TestWriterRoleResetPending(t *testing.T) {
 	t.Run("forced fresh startup carries forceFresh until Reset succeeds", func(t *testing.T) {
@@ -954,7 +1048,7 @@ func newTwoSupervisorNode(t *testing.T, cfg *pconf.Main) *twoSupervisorNode {
 	require.NoError(t, err)
 
 	n := &twoSupervisorNode{}
-	factory := productionWriterFactory(logger)
+	factory := productionWriterFactory(logger, lease)
 	n.sup = newRedisStateSupervisor(cfg, logger, splits, rbs, segments, newSourceGate(true), roleDeps{
 		clock:     realClock{},
 		lease:     lease,
@@ -974,6 +1068,33 @@ func newTwoSupervisorNode(t *testing.T, cfg *pconf.Main) *twoSupervisorNode {
 	go n.sup.run()
 	t.Cleanup(n.sup.Stop)
 	return n
+}
+
+// The production factory reads maxmemory-policy from the real Redis through the lease client: the live writer gets the
+// policy in Status although the go-toolkit client has no CONFIG GET.
+func TestProductionWriterReadsMaxmemoryPolicy(t *testing.T) {
+	startRequireRedis(t)
+	cfg := redisStateTestConfig(t)
+	cfg.Storage.Redis.Connection.Prefix = "t-policy-" + strings.ReplaceAll(t.Name(), "/", "-")
+	opts, err := common.ParseRedisOptions(&cfg.Storage.Redis.Connection)
+	require.NoError(t, err)
+	lease, err := redisstate.NewLeaseClient(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lease.Close() })
+	client, err := newRedisStateClient(opts, logging.NewLogger(nil))
+	require.NoError(t, err)
+	keys, err := redisstate.NewKeys(client.Prefix(), cfg.Apikey, cfg.Storage.Redis.Namespace)
+	require.NoError(t, err)
+	wopts := redisstate.DefaultOptions()
+	wopts.Owner, wopts.Token = "policy-owner", 1
+
+	w, err := productionWriterFactory(logging.NewLogger(nil), lease)(client, keys, "fp", wopts)
+	require.NoError(t, err)
+	require.NoError(t, w.Start(nil))
+	t.Cleanup(w.Stop)
+
+	st := w.(*redisstate.Writer).Status()
+	assert.NotEmpty(t, st.MaxmemoryPolicy, "the policy of the test Redis is known")
 }
 
 // TestTwoSupervisorsOneRedisSingleWriter is the in-process stand-in for two proxies on one Redis: two supervisors with

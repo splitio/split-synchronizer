@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -418,10 +420,13 @@ func TestSplitSnapshotFromDiskWithSuccess(t *testing.T) {
 
 type recordingFlagWriter struct {
 	calls    int
+	resyncs  int
 	toAdd    []dtos.SplitDTO
 	toRemove []dtos.SplitDTO
 	cn       int64
 }
+
+func (r *recordingFlagWriter) RequestResync() { r.resyncs++ }
 
 func (r *recordingFlagWriter) PutFlags(toAdd, toRemove []dtos.SplitDTO, cn int64) {
 	r.calls++
@@ -513,7 +518,8 @@ func TestProxySplitStorageWithoutWriterUnchanged(t *testing.T) {
 }
 
 // The writer forward does not depend on the local store write; a failing local store does not stop the change from reaching the writer
-func TestProxySplitStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
+// A failed Bolt write does not block Redis: Bolt is planned for removal and Redis becomes the durable copy.
+func TestSplitUpdateQueuesRedisOnBoltFailure(t *testing.T) {
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	assert.Nil(t, err)
 	logger := logging.NewLogger(nil)
@@ -526,11 +532,50 @@ func TestProxySplitStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
 	toAdd := []dtos.SplitDTO{{Name: "f1", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "ttt"}}
 	pss.Update(toAdd, nil, 5)
 
-	assert.Equal(t, 1, w.calls, "writer receives the change although the local store fails")
-	assert.Equal(t, toAdd, w.toAdd)
+	assert.Equal(t, 1, w.calls, "the change is still enqueued when the local store write fails")
+	assert.Equal(t, 0, w.resyncs, "no Bolt-based resync is requested, it would rewrite the old Bolt state")
 	cn, err := pss.ChangeNumber()
 	assert.Nil(t, err)
 	assert.Equal(t, int64(5), cn, "the in-memory snapshot is updated as before")
+}
+
+// The Bolt failure log says the change was queued for Redis only when a writer is attached.
+func TestSplitUpdateBoltFailureLogMentionsQueueOnlyWithWriter(t *testing.T) {
+	for _, attached := range []bool{false, true} {
+		var buf bytes.Buffer
+		logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &buf, LogLevel: logging.LevelError})
+		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		assert.Nil(t, err)
+		pss := NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), false)
+		pss.db = persistent.NewSplitChangesCollection(boltDownDBWrapper{dbw}, logger)
+		if attached {
+			pss.WithRedisWriter(&recordingFlagWriter{})
+		}
+		pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 5)
+		assert.Contains(t, buf.String(), "error persisting feature flags at change number 5")
+		assert.Equal(t, attached, strings.Contains(buf.String(), "queued for Redis"), "writer attached: %v", attached)
+	}
+}
+
+// An older result that arrives last (overlapping fetches) must not replace the newer state.
+func TestSplitUpdateIgnoresOlderChangeNumber(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+	w := &recordingFlagWriter{}
+	pss.WithRedisWriter(w)
+
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 25, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 25)
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 20, Status: "ACTIVE", TrafficTypeName: "old"}}, nil, 20)
+
+	cn, err := pss.ChangeNumber()
+	assert.Nil(t, err)
+	assert.Equal(t, int64(25), cn)
+	assert.Equal(t, "ttt", pss.Split("f1").TrafficTypeName, "the older flag body was not applied")
+	assert.Equal(t, 1, w.calls, "the older change is not queued for Redis")
+
+	pss.Update([]dtos.SplitDTO{{Name: "f2", ChangeNumber: 25, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 25)
+	assert.Equal(t, 2, w.calls, "an equal change number is still applied")
 }
 
 type countingFlagWriter struct{ calls atomic.Int64 }

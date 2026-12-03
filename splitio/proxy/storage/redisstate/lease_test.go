@@ -2,6 +2,7 @@ package redisstate
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -286,4 +287,36 @@ func TestNewLeaseClientOptions(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidReadConfig)
 	_, err = leaseOptions(nil)
 	assert.ErrorIs(t, err, ErrInvalidReadConfig)
+}
+
+func TestAcquireErrorClassesReadOnly(t *testing.T) {
+	readOnly := wtRedisReply("READONLY You can't write against a read only replica")
+	err := acquireError(readOnly)
+	assert.ErrorIs(t, err, ErrLeaseReadOnly)
+	assert.ErrorIs(t, err, readOnly, "the Redis reply stays in the chain")
+
+	wrapped := acquireError(wtRedisReply("ERR user_script:1: READONLY You can't write against a read only replica. script: abc, on @user_script:1."))
+	assert.ErrorIs(t, wrapped, ErrLeaseReadOnly, "a READONLY inside the Lua wrapper counts too")
+
+	other := acquireError(errors.New("connection refused"))
+	assert.NotErrorIs(t, other, ErrLeaseReadOnly)
+	assert.Contains(t, other.Error(), "lease acquire")
+
+	assert.ErrorIs(t, acquireError(errors.New(EnvMismatchMarker)), ErrEnvironmentMismatch)
+}
+
+func TestLeaseConfigGet(t *testing.T) {
+	lc, _ := newLeaseTestEnv(t)
+
+	policy, err := lc.ConfigGet("maxmemory-policy")
+	require.NoError(t, err)
+	assert.NotEmpty(t, policy, "Redis reports a maxmemory-policy")
+
+	unknown, err := lc.ConfigGet("no-such-parameter")
+	require.NoError(t, err)
+	assert.Empty(t, unknown)
+
+	require.NoError(t, lc.Close())
+	_, err = lc.ConfigGet("maxmemory-policy")
+	assert.Error(t, err, "a failed call is reported so the writer treats the policy as unknown")
 }

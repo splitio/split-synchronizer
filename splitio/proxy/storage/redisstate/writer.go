@@ -77,6 +77,13 @@ const (
 	maxConsecutiveRefusals = 5
 	// maxResyncDrops bounds the automatic resync retries after consecutive resyncs dropped on transient errors
 	maxResyncDrops = 10
+	// slowResyncInterval is the pause between resync attempts once the writer stopped retrying (maxResyncDrops) or Redis
+	// answered READONLY, so a healed Redis converges without a live change
+	slowResyncInterval = 5 * time.Minute
+	// purgeInterval is the pause between tombstone purges while the writer runs
+	purgeInterval = time.Hour
+	// maintenanceTick is how often the worker checks the slow resync and purge deadlines while it is idle
+	maintenanceTick = 30 * time.Second
 )
 
 // errClass is the class of a Redis error
@@ -88,6 +95,8 @@ const (
 	errFenced
 	errPermanent
 	errUnknown
+	// errConfig is a reply that no retry can fix because the configuration is wrong (READONLY: the endpoint is a replica)
+	errConfig
 )
 
 // String returns the class name used in log and error text
@@ -101,6 +110,8 @@ func (c errClass) String() string {
 		return "fenced"
 	case errPermanent:
 		return "permanent"
+	case errConfig:
+		return "configuration"
 	default:
 		return "unknown"
 	}
@@ -109,13 +120,15 @@ func (c errClass) String() string {
 // Marker lists. A marker counts only as the first word of the error text, after an optional "ERR " prefix and the
 // Lua wrapper (see errHead), so a marker echoed inside an entity name does not change the class.
 var (
-	transientHeads = []string{"READONLY", "LOADING", "OOM", "TRYAGAIN", "CLUSTERDOWN", "MASTERDOWN", "MISCONF", "BUSY", "MOVED", "ASK", "NOREPLICAS", "EXECABORT", "NOAUTH", "PROXY_META_WRONGTYPE"}
+	transientHeads = []string{"LOADING", "OOM", "TRYAGAIN", "CLUSTERDOWN", "MASTERDOWN", "MISCONF", "BUSY", "MOVED", "ASK", "NOREPLICAS", "EXECABORT", "NOAUTH", "PROXY_META_WRONGTYPE"}
 	// transientTexts are matched by their exact full text (the go-redis texts include the "redis: " prefix)
 	transientTexts = []string{"ERR max number of clients reached", "redis: connection pool timeout", "redis: client is closed"}
+	// configHeads are replies that mean the writer is configured against the wrong endpoint
+	configHeads    = []string{"READONLY"}
 	permanentHeads = []string{"PROXY_BAD_ARGS", "PROXY_DATA_WRONGTYPE", "WRONGTYPE", "CROSSSLOT", "NOPERM"}
 )
 
-// classify maps a Redis or client error to its class. The order is the table: transient first (even inside a Lua
+// classify maps a Redis or client error to its class. The order is the table: configuration (READONLY) and transient first (even inside a Lua
 // wrapper), then the environment mismatch and fenced markers, then permanent (a permanent marker or a Lua runtime error), and
 // anything else is unknown.
 func classify(err error) errClass {
@@ -123,6 +136,8 @@ func classify(err error) errClass {
 	head := errHead(msg)
 	var netErr net.Error
 	switch {
+	case slices.Contains(configHeads, head):
+		return errConfig
 	case slices.Contains(transientHeads, head), slices.Contains(transientTexts, msg), errors.As(err, &netErr),
 		errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.EPIPE):
 		return errTransient
@@ -175,9 +190,21 @@ type Client interface {
 
 var _ Client = (*redis.PrefixedRedisClient)(nil)
 
+// ConfigReader is implemented by a Client that can run CONFIG GET. It is optional: the writer reads maxmemory-policy
+// at Start only when the client has it. ConfigGet returns the value of one parameter.
+type ConfigReader interface {
+	ConfigGet(parameter string) (string, error)
+}
+
 // FlagWriter receives feature flag changes
 type FlagWriter interface {
 	PutFlags(toAdd, toRemove []dtos.SplitDTO, cn int64)
+}
+
+// ResyncRequester is implemented by a writer that can rewrite Redis from the local state. A storage asks for it when it
+// lost a change that nothing will fetch again. It is optional so the Put* interfaces stay small.
+type ResyncRequester interface {
+	RequestResync()
 }
 
 // RuleBasedSegmentWriter receives rule-based segment changes
@@ -199,6 +226,7 @@ var (
 	_ FlagWriter             = (*Writer)(nil)
 	_ RuleBasedSegmentWriter = (*Writer)(nil)
 	_ SegmentWriter          = (*Writer)(nil)
+	_ ResyncRequester        = (*Writer)(nil)
 	_ StatusReporter         = (*Writer)(nil)
 )
 
@@ -218,6 +246,9 @@ type Status struct {
 	RefusedChanges      int64  `json:"refusedChanges"`
 	RejectedChanges     int64  `json:"rejectedChanges"`
 	DroppedChanges      int64  `json:"droppedChanges"`
+	// MaxmemoryPolicy is the maxmemory-policy Redis reported at writer start. Empty means unknown: the probe was not
+	// possible (CONFIG blocked, as on ElastiCache) or the client cannot run it. Anything but noeviction can evict the mirror.
+	MaxmemoryPolicy string `json:"maxmemoryPolicy"`
 }
 
 // Options configures a Writer
@@ -304,6 +335,7 @@ type entity struct {
 
 type job struct {
 	resync bool
+	purge  bool
 	change *change
 }
 
@@ -366,6 +398,18 @@ type Writer struct {
 	stopRefusedLogged bool
 	woken             bool
 	stats             Status
+
+	// readOnlyMsg is the configuration error shown in Status.LastError while Redis answers READONLY; empty when it does not.
+	// While it is set and now is before probeAt, Redis calls are skipped. Both are guarded by mtx.
+	readOnlyMsg string
+	probeAt     time.Time
+
+	// tick is the maintenance tick the worker reads in next(). Nil means run creates a ticker; a test sets a channel before Start.
+	tick <-chan time.Time
+	// slowResyncAt, purgeAt and purgeDue are owned by the worker goroutine. A zero time means not armed.
+	slowResyncAt time.Time
+	purgeAt      time.Time
+	purgeDue     bool
 }
 
 // NewWriter validates opts (all > 0, else an error wrapping ErrInvalidOptions) and builds a Writer. It does not touch Redis.
@@ -438,6 +482,7 @@ func (w *Writer) Start(source Source) error {
 	if err := w.probe(); err != nil {
 		return err
 	}
+	w.probeMaxmemoryPolicy()
 	w.mtx.Lock()
 	if w.started {
 		w.mtx.Unlock()
@@ -457,6 +502,27 @@ func (w *Writer) Start(source Source) error {
 	w.mtx.Unlock()
 	go w.run(source)
 	return nil
+}
+
+// probeMaxmemoryPolicy reads maxmemory-policy once and records it in Status. An error or a client without CONFIG GET
+// leaves it unknown (empty) and logs nothing above Debug: managed Redis often blocks CONFIG. A policy other than
+// noeviction logs one Warning, because Redis can then evict mirror keys. It never fails Start.
+func (w *Writer) probeMaxmemoryPolicy() {
+	reader, ok := w.client.(ConfigReader)
+	if !ok {
+		return
+	}
+	policy, err := reader.ConfigGet("maxmemory-policy")
+	if err != nil {
+		w.logger.Debug(fmt.Sprintf("redis state: could not read maxmemory-policy, the eviction policy is unknown: %v", err))
+		return
+	}
+	w.mtx.Lock()
+	w.stats.MaxmemoryPolicy = policy
+	w.mtx.Unlock()
+	if policy != "" && policy != "noeviction" {
+		w.logger.Warning(fmt.Sprintf("redis state: maxmemory-policy is %q, not noeviction: Redis can evict mirror keys when it runs out of memory, which leaves the stored state incomplete", policy))
+	}
 }
 
 // sharedNamespaceWindow is how recent meta.updatedAtMs must be for Start to log that the namespace was just written
@@ -498,7 +564,7 @@ func (w *Writer) probe() error {
 		return nil
 	}
 	var reply interface{ RedisError() }
-	if errors.As(err, &reply) && classify(err) != errTransient {
+	if class := classify(err); errors.As(err, &reply) && class != errTransient && class != errConfig {
 		if isScriptUnsupportedReply(err) {
 			return common.NewInitError(fmt.Errorf("redis state writer requires Redis 5.0 or later (scripts call TIME then write): %w", err), common.ExitRedisInitializationFailed)
 		}
@@ -755,7 +821,7 @@ func (w *Writer) deleteSegmentKeys(name string) error {
 	}
 	field := w.keys.SegmentCursorField(name)
 	err := w.retry("segment key delete", func() error {
-		return w.client.Eval(SegmentRepairScript, append(w.keys.SegmentKeys(name), w.keys.Lease()), w.fingerprint, field, w.opts.Owner, w.opts.Token)
+		return w.writeEval(SegmentRepairScript, append(w.keys.SegmentKeys(name), w.keys.Lease()), w.fingerprint, field, w.opts.Owner, w.opts.Token)
 	})
 	if err == nil {
 		// the stored cursor is -1 now, so the last cursor this process sent no longer describes Redis
@@ -843,6 +909,10 @@ func (w *Writer) Status() Status {
 		if s.LastError == "" {
 			s.LastError = w.degradedReason
 		}
+	}
+	if w.readOnlyMsg != "" && !w.mismatch {
+		s.Healthy = false
+		s.LastError = w.readOnlyMsg
 	}
 	s.EnvironmentMismatch = w.mismatch
 	s.PendingChanges = len(w.queue)
@@ -1331,10 +1401,16 @@ func (w *Writer) run(source Source) {
 	// the startup purge runs after the first resync completes, or at once when there is no Source
 	purgePending := true
 	if source == nil {
-		// a purge cut short by Stop is left to the next start; the queue is still drained
-		// the purge logs its own outcome; a Stop cut is left to the next start and a mismatch is already recorded
+		// a purge cut short by Stop is left to the next purge or start; the queue is still drained
+		// the purge logs its own outcome; a Stop cut is left to the next purge or start and a mismatch is already recorded
 		_ = w.startupPurge()
 		purgePending = false
+		w.purgeAt = w.now().Add(purgeInterval)
+	}
+	if w.tick == nil {
+		ticker := time.NewTicker(maintenanceTick)
+		defer ticker.Stop()
+		w.tick = ticker.C
 	}
 	// dropBo paces the resync requests while a resync keeps dropping, so an outage is not hammered
 	dropBo := backoff.New(2, w.opts.BackoffMaxWait)
@@ -1343,6 +1419,12 @@ func (w *Writer) run(source Source) {
 		j, ok := w.next()
 		if !ok {
 			return
+		}
+		if j.purge {
+			// the purge logs its own outcome; a Stop cut or a mismatch ends it, and the next purge is a full interval away
+			_ = w.startupPurge()
+			w.purgeAt = w.now().Add(purgeInterval)
+			continue
 		}
 		if j.resync {
 			err := w.resync(source)
@@ -1355,8 +1437,10 @@ func (w *Writer) run(source Source) {
 				resyncDrops++
 				if resyncDrops >= maxResyncDrops {
 					if resyncDrops == maxResyncDrops {
-						w.logger.Error(fmt.Sprintf("redis state: %d resyncs in a row were dropped on Redis errors, stopped retrying automatically; the next successful live write, request or restart runs a new resync: %v", resyncDrops, err))
+						w.logger.Error(fmt.Sprintf("redis state: %d resyncs in a row were dropped on Redis errors, retrying only every %s now; a successful live write, a request or a restart runs a new resync sooner: %v", resyncDrops, slowResyncInterval, err))
 					}
+					// a slow attempt keeps going so a healed Redis converges with no live change
+					w.armSlowResync()
 					continue
 				}
 				if w.wait(dropBo.Next()) {
@@ -1365,14 +1449,16 @@ func (w *Writer) run(source Source) {
 				continue
 			}
 			resyncDrops = 0
+			w.slowResyncAt = time.Time{}
 			if err != nil && !errors.Is(err, ErrEnvironmentMismatch) && !errors.Is(err, ErrFenced) {
 				w.logger.Error(fmt.Sprintf("redis state: resync failed, it reruns at the next request or start: %v", err))
 			}
 			dropBo = backoff.New(2, w.opts.BackoffMaxWait)
 			if purgePending && err == nil {
 				purgePending = false
-				// the purge logs its own outcome; a Stop cut is left to the next start and a mismatch is already recorded
+				// the purge logs its own outcome; a Stop cut is left to the next purge or start and a mismatch is already recorded
 				_ = w.startupPurge()
+				w.purgeAt = w.now().Add(purgeInterval)
 			}
 		} else {
 			refused, err := w.write(j.change)
@@ -1392,6 +1478,7 @@ func (w *Writer) run(source Source) {
 			} else if err == nil && resyncDrops >= maxResyncDrops {
 				// a live write got through, so Redis is back: the capped resync retries start again
 				resyncDrops = 0
+				w.slowResyncAt = time.Time{}
 				w.RequestResync()
 			}
 		}
@@ -1444,6 +1531,11 @@ func (w *Writer) next() (job, bool) {
 				w.mtx.Unlock()
 				return job{resync: true}, true
 			}
+			if w.purgeDue && !w.stopped() {
+				w.purgeDue = false
+				w.mtx.Unlock()
+				return job{purge: true}, true
+			}
 			if len(w.queue) > 0 {
 				c := w.queue[0]
 				w.queue[0] = nil
@@ -1464,9 +1556,31 @@ func (w *Writer) next() (job, bool) {
 
 		select {
 		case <-w.signal:
+		case <-w.tick:
+			w.onTick()
 		case <-w.stop:
 			return job{}, false
 		}
+	}
+}
+
+// onTick runs on the worker goroutine. A due slow resync is requested and a due purge is marked for next().
+func (w *Writer) onTick() {
+	now := w.now()
+	if !w.slowResyncAt.IsZero() && !now.Before(w.slowResyncAt) {
+		w.slowResyncAt = time.Time{}
+		w.RequestResync()
+	}
+	if !w.purgeAt.IsZero() && !now.Before(w.purgeAt) {
+		w.purgeAt = time.Time{}
+		w.purgeDue = true
+	}
+}
+
+// armSlowResync schedules the next slow resync attempt unless one is already scheduled. Worker goroutine only.
+func (w *Writer) armSlowResync() {
+	if w.slowResyncAt.IsZero() {
+		w.slowResyncAt = w.now().Add(slowResyncInterval)
 	}
 }
 
@@ -1502,6 +1616,8 @@ func (w *Writer) enterFenced(last error) {
 	w.resyncSince = time.Time{}
 	w.stats.Healthy = false
 	w.stats.LastError = last.Error()
+	// terminal: a stale READONLY message must not hide the fencing error in Status
+	w.readOnlyMsg = ""
 	w.mtx.Unlock()
 	if first {
 		w.logger.Error(fmt.Sprintf("redis state: the writer lease was lost, Redis rejected the write as fenced; the writer stopped, %d queued changes dropped: %s", dropped, last.Error()))
@@ -1528,6 +1644,64 @@ func (w *Writer) enterMismatch() {
 	if first {
 		w.logger.Error(fmt.Sprintf("redis state: the state in Redis belongs to a different environment or configuration (environment %s); nothing will be written, %d queued changes dropped. Use a different namespace or start with a forced fresh startup", w.keys.Env(), dropped))
 	}
+}
+
+// errReadOnly is the cause of a drop while Redis answers READONLY: the configured endpoint is a read only replica
+var errReadOnly = errors.New("redis answered READONLY, the configured endpoint is a read only replica")
+
+// enterReadOnly records the configuration error, arms the probe time and returns the drop error for the caller. It logs
+// at Error once per entry into the state, not once per call.
+func (w *Writer) enterReadOnly(what string, last error) error {
+	w.mtx.Lock()
+	first := w.readOnlyMsg == ""
+	w.readOnlyMsg = fmt.Sprintf("redis state writer cannot write, the configured Redis endpoint is a read only replica (READONLY): use the primary endpoint; trying again every %s: %s", slowResyncInterval, last.Error())
+	w.probeAt = w.now().Add(slowResyncInterval)
+	if !w.resyncPass {
+		// a call outside a resync (the periodic purge) found it: schedule the resync that probes and repairs
+		w.scheduleResyncLocked()
+	}
+	w.stats.FailedRounds++
+	w.markDegradedLocked(w.readOnlyMsg)
+	w.mtx.Unlock()
+	if first {
+		w.logger.Error(fmt.Sprintf("redis state: %s refused with READONLY, the configured Redis endpoint is a read only replica; the writer stops sending changes and probes again every %s: %s", what, slowResyncInterval, last.Error()))
+	}
+	return fmt.Errorf("%w: last error class %s: %w: %w", errDropped, errConfig, errReadOnly, last)
+}
+
+// readOnlyGate returns the drop error without calling Redis while the writer is in the READONLY state and the next
+// probe is not due. Once probeAt has passed, calls go out again: a success clears the state, another READONLY re-arms it.
+func (w *Writer) readOnlyGate(what string) error {
+	w.mtx.Lock()
+	gated := w.readOnlyMsg != "" && w.now().Before(w.probeAt)
+	w.mtx.Unlock()
+	if !gated {
+		return nil
+	}
+	return fmt.Errorf("%w: %s skipped: %w", errDropped, what, errReadOnly)
+}
+
+// clearReadOnly ends the READONLY state after a write got through
+func (w *Writer) clearReadOnly() {
+	w.mtx.Lock()
+	cleared := w.readOnlyMsg != ""
+	w.readOnlyMsg = ""
+	w.mtx.Unlock()
+	if cleared {
+		w.logger.Info("redis state: Redis accepts writes again, the READONLY state is cleared")
+	}
+}
+
+// recordMetaWrongType counts a WRONGTYPE reply on the meta key as a failed round and names it in LastError
+func (w *Writer) recordMetaWrongType(last error) {
+	msg := fmt.Sprintf("redis state meta key holds a value of the wrong type (WRONGTYPE), a foreign key sits at the meta name and no resync can run: %s", last.Error())
+	w.mtx.Lock()
+	w.stats.Healthy = false
+	w.stats.FailedRounds++
+	w.stats.LastError = msg
+	// a stale READONLY message must not hide this definitive meta failure in Status
+	w.readOnlyMsg = ""
+	w.mtx.Unlock()
 }
 
 func (w *Writer) recordSuccess() {
@@ -1585,6 +1759,9 @@ func (w *Writer) retry(what string, op func() error) error {
 			// not retried and not an entity refusal: the lease is gone, so the writer stops for good
 			w.enterFenced(err)
 			return fmt.Errorf("%w: %w", ErrFenced, err)
+		case errConfig:
+			// no retry can fix a wrong endpoint: the change is dropped and the slow probe decides when to try again
+			return w.enterReadOnly(what, err)
 		case errPermanent:
 			w.recordRefused(err)
 			// the wrapped error keeps the Redis text for the caller's log, and errors.Is still sees errChunkRejected
@@ -1608,10 +1785,23 @@ func (w *Writer) retry(what string, op func() error) error {
 	return fmt.Errorf("%w: last error class %s: %w", errDropped, lastClass, last)
 }
 
+// writeEval runs a script that writes. A success proves Redis accepts writes, so it ends the READONLY state; a script
+// that only reads must not use it, because a replica answers those.
+func (w *Writer) writeEval(script string, keys []string, args ...interface{}) error {
+	err := w.client.Eval(script, keys, args...)
+	if err == nil {
+		w.clearReadOnly()
+	}
+	return err
+}
+
 // eval runs one script call with retry and records the success
 func (w *Writer) eval(what, script string, keys []string, args []interface{}) error {
+	if err := w.readOnlyGate(what); err != nil {
+		return err
+	}
 	return w.retry(what, func() error {
-		err := w.client.Eval(script, keys, args...)
+		err := w.writeEval(script, keys, args...)
 		if err == nil {
 			w.recordSuccess()
 		}

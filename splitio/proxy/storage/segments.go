@@ -167,16 +167,38 @@ func (s *ProxySegmentStorageImpl) SegmentContainsKey(segmentName string, key str
 
 // Update method
 func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+	// A change number below the stored one for this segment is ignored: an older fetch that finishes last must not
+	// replace newer state. An equal change number is applied.
+	if current := s.db.ChangeNumber(name); changeNumber < current {
+		s.logger.Debug(fmt.Sprintf("ignoring segment %s update with change number %d, the stored change number is %d", name, changeNumber, current))
+		return nil
+	}
 	errCache := s.mysegments.Update(name, toAdd, toRemove)
 	errDB := s.db.Update(name, toAdd, toRemove, changeNumber)
-	if redis := s.redis.Load(); redis != nil {
-		// Equal change numbers: if two separate calls carry the same cn for one segment (not reachable in practice,
-		// the fetcher advances cn on every change), Bolt and mySegments keep the last arrival while Redis keeps the
-		// state it already holds.
-		// The Redis enqueue is deliberately independent of errCache and errDB: a Bolt or cache failure does not
-		// stop the Redis mirror, so Redis can be one change number ahead of a failed Bolt write. This is harmless
-		// because the fetcher retries the change, and the Bolt file is not reused as a source of truth for Redis.
+	// Equal change numbers: if two separate calls carry the same cn for one segment (not reachable in practice,
+	// the fetcher advances cn on every change), Bolt and mySegments keep the last arrival while Redis keeps the
+	// state it already holds.
+	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable
+	// copy. Until then Redis can hold data Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule
+	// that skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned
+	// follow-up: resync from the in-memory snapshot instead of Bolt. A cache failure alone does not stop the mirror.
+	redis := s.redis.Load()
+	if redis != nil {
 		(*redis).PutSegment(name, stringsFrom(toAdd), stringsFrom(toRemove), changeNumber)
+	}
+	if errDB != nil {
+		// The commons updater discards the returned error, so log it once.
+		if !errors.Is(errDB, persistent.ErrSegmentUnreadable) {
+			// the persistent layer already logged an unreadable record
+			s.logger.Error(fmt.Sprintf("error persisting segment %s at change number %d%s: %v", name, changeNumber, queuedNote(redis != nil), errDB))
+		} else if redis != nil {
+			// Only the unreadable-record case asks for a resync: Bolt dropped the record with its cursor, so the
+			// segment check must repair what the delta cannot. Other Bolt failures request none, because a
+			// Bolt-based resync could rewrite the enqueued segment from older Bolt state until the in-memory resync lands.
+			// Accepted residual risk until FME-22637: this resync is a full one, so it can tombstone a flag or
+			// rule-based segment that reached Redis while its Bolt write failed.
+			requestResync(*redis)
+		}
 	}
 	if errCache == nil && errDB == nil {
 		s.nameCountCache.Update(name, toAdd.Size(), toRemove.Size())

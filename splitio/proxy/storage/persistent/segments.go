@@ -85,10 +85,12 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 		// number so the next fetch starts from -1 and rebuilds the segment from a full snapshot. This update is not applied.
 		c.logger.Error(fmt.Sprintf("segment %s is unreadable, dropping it so it is rebuilt from a full snapshot: %s", name, err))
 		if delErr := c.collection.Delete([]byte(name)); delErr != nil {
-			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v)", name, delErr, err)
+			// the caller skips its own log for ErrSegmentUnreadable, so the failed drop is logged here
+			c.logger.Error(fmt.Sprintf("segment %s could not be dropped: %s", name, delErr))
+			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v): %w", name, delErr, err, ErrSegmentUnreadable)
 		}
 		delete(c.segmentsTill, name)
-		return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w", name, err)
+		return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w: %w", name, err, ErrSegmentUnreadable)
 	}
 	if segmentItem == nil {
 		segmentItem = &SegmentChangesItem{}

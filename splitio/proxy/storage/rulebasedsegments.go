@@ -218,6 +218,11 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) SetChangeNumber(cn int64) error {
 // Update
 func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
 	// TODO Add the other logic
+	// A change number below the stored one is ignored, see ProxySplitStorageImpl.Update
+	if current, err := p.snapshot.ChangeNumber(); err == nil && changeNumber < current {
+		p.logger.Debug(fmt.Sprintf("ignoring rule-based segment update with change number %d, the stored change number is %d", changeNumber, current))
+		return nil
+	}
 	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
 
 	if len(toAdd) == 0 && len(toRemove) == 0 {
@@ -227,15 +232,26 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	p.mtx.Lock()
 	p.snapshot.Update(toAdd, toRemove, changeNumber)
 	p.historic.Update(toAdd, toRemove, changeNumber)
-	p.db.Update(toAdd, toRemove, changeNumber)
+	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 	redis := p.redis
 	p.mtx.Unlock()
+	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable copy.
+	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
+	// skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned follow-up:
+	// resync from the in-memory snapshot instead of Bolt.
+	if errDB != nil {
+		// the commons updater discards the returned error, so the failure is logged here
+		p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d%s: %v", changeNumber, queuedNote(redis != nil), errDB))
+	}
 	// enqueue to the Redis writer outside the lock so the sink never blocks storage readers.
 	// The enqueue runs after the lock is released and assumes a single writer: the sync manager calls Update
 	// from one goroutine, so enqueues keep the snapshot order. A second concurrent caller would need the
 	// enqueue moved under an ordered lock.
 	if redis != nil {
 		redis.PutRuleBasedSegments(toAdd, toRemove, changeNumber)
+	}
+	if errDB != nil {
+		return fmt.Errorf("error persisting rule-based segments: %w", errDB)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -100,6 +101,7 @@ func TestSegmentStorageUpdateErrorHandling(t *testing.T) {
 		psm := &mocks.SegmentChangesCollectionMock{}
 		dbErr := assert.AnError
 		psm.On("Update", "segment1", (*set.ThreadUnsafeSet)(nil), (*set.ThreadUnsafeSet)(nil), int64(1)).Return(dbErr)
+		psm.On("ChangeNumber", "segment1").Return(int64(-1))
 
 		mySegments := &mockMySegmentsCache{updateErr: nil}
 
@@ -148,11 +150,14 @@ func TestSegmentSnapshotFromDiskWithSuccess(t *testing.T) {
 
 type recordingSegmentWriter struct {
 	calls    int
+	resyncs  int
 	name     string
 	toAdd    []string
 	toRemove []string
 	cn       int64
 }
+
+func (r *recordingSegmentWriter) RequestResync() { r.resyncs++ }
 
 func (r *recordingSegmentWriter) PutSegment(name string, toAdd, toRemove []string, cn int64) {
 	r.calls++
@@ -167,6 +172,7 @@ func TestSegmentUpdateForwardsArgsAndOnLocalStoreFailure(t *testing.T) {
 	newStorage := func(updateErr error) (*ProxySegmentStorageImpl, *recordingSegmentWriter, *mocks.SegmentChangesCollectionMock) {
 		psm := &mocks.SegmentChangesCollectionMock{}
 		psm.On("Update", "seg", mock.Anything, mock.Anything, int64(3)).Return(updateErr)
+		psm.On("ChangeNumber", "seg").Return(int64(-1))
 		ss := &ProxySegmentStorageImpl{
 			logger:         logging.NewLogger(nil),
 			db:             psm,
@@ -178,24 +184,36 @@ func TestSegmentUpdateForwardsArgsAndOnLocalStoreFailure(t *testing.T) {
 		return ss, w, psm
 	}
 
-	ss, w, psm := newStorage(nil)
+	ss, w, _ := newStorage(nil)
 	assert.Nil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet("k3"), 3))
 	assert.Equal(t, 1, w.calls)
 	assert.Equal(t, "seg", w.name)
 	assert.ElementsMatch(t, []string{"k1"}, w.toAdd)
 	assert.ElementsMatch(t, []string{"k3"}, w.toRemove)
 	assert.Equal(t, int64(3), w.cn)
-	psm.AssertNotCalled(t, "ChangeNumber", "seg")
 
 	ss, w, _ = newStorage(errors.New("local store write fails"))
 	assert.NotNil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet(), 3))
 	assert.Equal(t, 1, w.calls, "a failed local store update is still forwarded")
+	assert.Equal(t, 0, w.resyncs, "an ordinary Bolt failure requests no resync")
+
+	ss, w, _ = newStorage(fmt.Errorf("read failed: %w", persistent.ErrSegmentUnreadable))
+	assert.NotNil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet(), 3))
+	assert.Equal(t, 1, w.calls)
+	assert.Equal(t, 1, w.resyncs, "an unreadable record requests a resync so the segment check can repair it")
+}
+
+// The Bolt failure log claims a Redis enqueue only when a writer is attached.
+func TestQueuedNote(t *testing.T) {
+	assert.Contains(t, queuedNote(true), "queued for Redis")
+	assert.Empty(t, queuedNote(false))
 }
 
 // An update with no adds and no removes still reaches the writer, so the segment is cached as empty
 func TestSegmentUpdateEmptySetsReachWriter(t *testing.T) {
 	psm := &mocks.SegmentChangesCollectionMock{}
 	psm.On("Update", "seg", mock.Anything, mock.Anything, int64(5)).Return(nil)
+	psm.On("ChangeNumber", "seg").Return(int64(-1))
 	ss := &ProxySegmentStorageImpl{
 		logger:         logging.NewLogger(nil),
 		db:             psm,
@@ -253,8 +271,6 @@ func TestProxySegmentStorageForwardsToRedisWriter(t *testing.T) {
 
 		assert.NotNil(t, ss.Update("seg", toAdd, toRemove, 4))
 		assert.Equal(t, 1, w.calls, "a failed local store update is still forwarded")
-		assert.Equal(t, "seg", w.name)
-		assert.Equal(t, int64(4), w.cn)
 	})
 }
 
@@ -262,6 +278,7 @@ func TestSegmentUpdateFromZeroFailureAndNoWriter(t *testing.T) {
 	newStorage := func(updateErr error) (*ProxySegmentStorageImpl, *mocks.SegmentChangesCollectionMock) {
 		psm := &mocks.SegmentChangesCollectionMock{}
 		psm.On("Update", "seg", mock.Anything, mock.Anything, int64(3)).Return(updateErr)
+		psm.On("ChangeNumber", "seg").Return(int64(-1))
 		return &ProxySegmentStorageImpl{
 			logger:         logging.NewLogger(nil),
 			db:             psm,
@@ -271,14 +288,14 @@ func TestSegmentUpdateFromZeroFailureAndNoWriter(t *testing.T) {
 	}
 
 	t.Run("no redis writer", func(t *testing.T) {
-		ss, psm := newStorage(nil)
+		ss, _ := newStorage(nil)
 		assert.Nil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet(), 3))
-		psm.AssertNotCalled(t, "ChangeNumber", "seg")
 	})
 }
 
 // A failing local store does not stop the first update from reaching the writer; with a failing local store and no writer the name is in neither store
-func TestProxySegmentStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
+// A failed Bolt write is returned to the caller and still reaches Redis (Bolt is planned for removal).
+func TestSegmentUpdateQueuesRedisOnBoltFailure(t *testing.T) {
 	logger := logging.NewLogger(nil)
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	assert.Nil(t, err)
@@ -291,15 +308,14 @@ func TestProxySegmentStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
 		}
 	}
 
-	t.Run("writer receives first update when local store fails", func(t *testing.T) {
+	t.Run("the change is still enqueued when the local store fails", func(t *testing.T) {
 		ss := newStorage()
 		w := &recordingSegmentWriter{}
 		ss.WithRedisWriter(w)
 
 		assert.NotNil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet(), 3))
 		assert.Equal(t, 1, w.calls)
-		assert.Equal(t, "seg", w.name)
-		assert.ElementsMatch(t, []string{"k1"}, w.toAdd)
+		assert.Equal(t, 0, w.resyncs, "no Bolt-based resync is requested")
 	})
 
 	t.Run("name in neither store when local store fails and no writer", func(t *testing.T) {
@@ -310,6 +326,35 @@ func TestProxySegmentStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
 	})
 }
 
+// An older result for one segment that arrives last must not replace the newer state, and other segments are unaffected.
+func TestSegmentUpdateIgnoresOlderChangeNumber(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	ss := &ProxySegmentStorageImpl{
+		logger:         logger,
+		db:             persistent.NewSegmentChangesCollection(dbw, logger),
+		mysegments:     optimized.NewMySegmentsCache(),
+		nameCountCache: observability.NewActiveSegmentTracker(10),
+	}
+	w := &recordingSegmentWriter{}
+	ss.WithRedisWriter(w)
+
+	assert.Nil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet(), 25))
+	assert.Nil(t, ss.Update("seg", set.NewSet("k2"), set.NewSet("k1"), 20))
+
+	cn, err := ss.ChangeNumber("seg")
+	assert.Nil(t, err)
+	assert.Equal(t, int64(25), cn)
+	assert.Equal(t, 1, w.calls, "the older change is not queued for Redis")
+	changes, err := ss.ChangesSince("seg", -1)
+	assert.Nil(t, err)
+	assert.ElementsMatch(t, []string{"k1"}, changes.Added, "the older change was not applied")
+
+	assert.Nil(t, ss.Update("other", set.NewSet("k9"), set.NewSet(), 5))
+	assert.Equal(t, 2, w.calls, "another segment with a lower change number is applied")
+}
+
 type countingSegmentWriter struct{ calls atomic.Int64 }
 
 func (c *countingSegmentWriter) PutSegment(string, []string, []string, int64) { c.calls.Add(1) }
@@ -318,6 +363,7 @@ func (c *countingSegmentWriter) PutSegment(string, []string, []string, int64) { 
 func TestSegmentWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
 	psm := &mocks.SegmentChangesCollectionMock{}
 	psm.On("Update", "seg", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	psm.On("ChangeNumber", "seg").Return(int64(-1))
 	ss := &ProxySegmentStorageImpl{
 		logger:         logging.NewLogger(nil),
 		db:             psm,

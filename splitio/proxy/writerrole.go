@@ -25,12 +25,19 @@ type roleTimer interface {
 // roleClock is the time source of the role loop (D10). Tests inject a manual clock; production uses the real one.
 type roleClock interface {
 	Now() time.Time
+	// Elapsed is a monotonic reading: it never jumps with the wall clock. The self-fence deadline is kept in it.
+	Elapsed() time.Duration
 	NewTimer(d time.Duration) roleTimer
 }
 
 type realClock struct{}
 
 func (realClock) Now() time.Time { return time.Now() }
+
+// clockOrigin carries a monotonic reading, so time.Since(clockOrigin) is immune to wall clock changes.
+var clockOrigin = time.Now()
+
+func (realClock) Elapsed() time.Duration { return time.Since(clockOrigin) }
 
 func (realClock) NewTimer(d time.Duration) roleTimer { return realTimer{time.NewTimer(d)} }
 
@@ -70,9 +77,26 @@ type roleDeps struct {
 	newWriter func(client *redis.PrefixedRedisClient, keys redisstate.Keys, fingerprint string, opts redisstate.Options) (roleWriter, error)
 }
 
-func productionWriterFactory(logger logging.LoggerInterface) func(*redis.PrefixedRedisClient, redisstate.Keys, string, redisstate.Options) (roleWriter, error) {
+// configClient is the writer client plus CONFIG GET. The go-toolkit prefixed client has none, so the lease client, which
+// owns a direct go-redis connection, answers it.
+type configClient struct {
+	redisstate.Client
+	redisstate.ConfigReader
+}
+
+// withConfigReader returns the client with CONFIG GET attached, or the client itself when reader is nil.
+func withConfigReader(client redisstate.Client, reader redisstate.ConfigReader) redisstate.Client {
+	if reader == nil {
+		return client
+	}
+	return configClient{Client: client, ConfigReader: reader}
+}
+
+// productionWriterFactory builds the writer factory. config answers the maxmemory-policy probe at writer start; nil means
+// the policy stays unknown.
+func productionWriterFactory(logger logging.LoggerInterface, config redisstate.ConfigReader) func(*redis.PrefixedRedisClient, redisstate.Keys, string, redisstate.Options) (roleWriter, error) {
 	return func(client *redis.PrefixedRedisClient, keys redisstate.Keys, fingerprint string, opts redisstate.Options) (roleWriter, error) {
-		w, err := redisstate.NewWriter(client, keys, fingerprint, opts, logger)
+		w, err := redisstate.NewWriter(withConfigReader(client, config), keys, fingerprint, opts, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +173,12 @@ func (s *redisStateSupervisor) run() {
 		t, err := s.acquire()
 		if err != nil {
 			s.reportAcquireError(err)
-			if !s.sleep(retry) {
+			wait := retry
+			if errors.Is(err, redisstate.ErrLeaseReadOnly) {
+				// a wrong endpoint does not heal by retrying fast; a restart with a new config starts clean
+				wait = readOnlyAcquireInterval
+			}
+			if !s.sleep(wait) {
 				return
 			}
 			continue
@@ -180,6 +209,8 @@ func (s *redisStateSupervisor) reportAcquireError(err error) {
 		s.setNonWriter("not writer", false)
 	case errors.Is(err, redisstate.ErrEnvironmentMismatch):
 		s.setNonWriter("not writer: refused: foreign fingerprint", true)
+	case errors.Is(err, redisstate.ErrLeaseReadOnly):
+		s.setNonWriter(fmt.Sprintf("not writer: configuration error: the Redis endpoint is a read only replica (READONLY), use the primary endpoint; trying again every %s", readOnlyAcquireInterval), false)
 	default:
 		s.setNonWriter(fmt.Sprintf("not writer: %v", err), false)
 	}
@@ -191,7 +222,7 @@ type term struct {
 	keys     redisstate.Keys
 	w        roleWriter
 	started  atomic.Bool
-	deadline atomic.Int64 // unix nanos on the role clock
+	deadline atomic.Int64 // nanoseconds on the monotonic role clock (roleClock.Elapsed), not wall time
 	moved    chan struct{}
 	fenced   chan struct{} // closed when the self-fence timer aborted the writer
 	done     chan struct{} // closed when the term ends, stops the watcher
@@ -212,7 +243,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 	}
 	fingerprint := util.ConfigFingerprint(s.cfg.Apikey, s.cfg.FlagSpecVersion, s.cfg.FlagSetsFilter)
 
-	sent := s.deps.clock.Now()
+	sent := s.deps.clock.Elapsed()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -238,7 +269,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 		return nil, fmt.Errorf("creating the redis state writer: %w", err)
 	}
 	t := &term{token: token, keys: keys, w: w, moved: make(chan struct{}, 1), fenced: make(chan struct{}), done: make(chan struct{})}
-	t.deadline.Store(sent.Add(s.leaseTTL - s.leaseTTL/3).UnixNano())
+	t.deadline.Store(int64(sent + s.leaseTTL - s.leaseTTL/3))
 	return t, nil
 }
 
@@ -272,7 +303,7 @@ func (s *redisStateSupervisor) writerOptions() redisstate.Options {
 // is stuck. A renew that succeeds in time moves the deadline and wakes the watcher.
 func (s *redisStateSupervisor) watch(t *term) {
 	for {
-		wait := time.Duration(t.deadline.Load() - s.deps.clock.Now().UnixNano())
+		wait := time.Duration(t.deadline.Load()) - s.deps.clock.Elapsed()
 		if wait < 0 {
 			wait = 0
 		}
@@ -284,7 +315,7 @@ func (s *redisStateSupervisor) watch(t *term) {
 		case <-t.moved:
 			timer.Stop()
 		case <-timer.C():
-			if s.deps.clock.Now().UnixNano() < t.deadline.Load() {
+			if int64(s.deps.clock.Elapsed()) < t.deadline.Load() {
 				continue
 			}
 			t.w.Abort()
@@ -296,7 +327,7 @@ func (s *redisStateSupervisor) watch(t *term) {
 
 // renewOnce renews the lease and returns nil when the lease is still ours at this token.
 func (s *redisStateSupervisor) renewOnce(t *term) (lost bool, err error) {
-	sent := s.deps.clock.Now()
+	sentElapsed := s.deps.clock.Elapsed()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	fence, err := s.deps.lease.Renew(ctx, t.keys, s.owner, s.leaseTTL)
@@ -306,18 +337,21 @@ func (s *redisStateSupervisor) renewOnce(t *term) (lost bool, err error) {
 	if fence != t.token {
 		return true, fmt.Errorf("fence is %d, this term holds %d", fence, t.token)
 	}
-	deadline := sent.Add(s.leaseTTL - s.leaseTTL/3)
-	if s.deps.clock.Now().Before(deadline) {
+	deadline := sentElapsed + s.leaseTTL - s.leaseTTL/3
+	if s.deps.clock.Elapsed() < deadline {
 		// A renew that completes at or after its own deadline does not extend the self-fence deadline.
-		t.deadline.Store(deadline.UnixNano())
+		t.deadline.Store(int64(deadline))
 		select {
 		case t.moved <- struct{}{}:
 		default:
 		}
-		s.lastRenew = sent
+		s.lastRenew = sentElapsed
 	}
 	return false, nil
 }
+
+// readOnlyAcquireInterval is the pause between lease attempts while Redis answers READONLY
+const readOnlyAcquireInterval = 5 * time.Minute
 
 // maxStartBackoff caps the wait between attempts after repeated permanent Start failures.
 const maxStartBackoff = 5 * time.Minute
@@ -339,7 +373,7 @@ func startBackoff(retry time.Duration, failures int) time.Duration {
 func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 	go s.watch(t)
 	defer close(t.done)
-	s.lastRenew = s.deps.clock.Now()
+	s.lastRenew = s.deps.clock.Elapsed()
 
 	startRes := make(chan error, 1)
 	t.startDone = make(chan struct{})
@@ -372,7 +406,7 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 				s.stepDown(t, startRes, reason, true)
 				return false
 			}
-			next := interval - s.deps.clock.Now().Sub(s.lastRenew)
+			next := interval - (s.deps.clock.Elapsed() - s.lastRenew)
 			if next < 0 {
 				next = 0
 			}

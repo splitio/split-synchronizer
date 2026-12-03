@@ -184,10 +184,13 @@ func TestRBSnapshotFromDiskWithOtherError(t *testing.T) {
 
 type recordingRBWriter struct {
 	calls    int
+	resyncs  int
 	toAdd    []dtos.RuleBasedSegmentDTO
 	toRemove []dtos.RuleBasedSegmentDTO
 	cn       int64
 }
+
+func (r *recordingRBWriter) RequestResync() { r.resyncs++ }
 
 func (r *recordingRBWriter) PutRuleBasedSegments(toAdd, toRemove []dtos.RuleBasedSegmentDTO, cn int64) {
 	r.calls++
@@ -243,7 +246,8 @@ func TestRBSStorageWithoutWriterUnchanged(t *testing.T) {
 }
 
 // The writer forward does not depend on the local store write; a failing local store does not stop the change from reaching the writer
-func TestRBSStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
+// A failed Bolt write is returned to the caller and still reaches Redis (Bolt is planned for removal).
+func TestRuleBasedSegmentUpdateQueuesRedisOnBoltFailure(t *testing.T) {
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	assert.Nil(t, err)
 	logger := logging.NewLogger(nil)
@@ -254,13 +258,31 @@ func TestRBSStorageRedisIndependentOfLocalStoreFailure(t *testing.T) {
 	rbs.WithRedisWriter(w)
 
 	toAdd := []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 5, Status: "ACTIVE"}}
-	assert.Nil(t, rbs.Update(toAdd, nil, 5))
+	assert.NotNil(t, rbs.Update(toAdd, nil, 5))
 
-	assert.Equal(t, 1, w.calls, "writer receives the change although the local store fails")
-	assert.Equal(t, toAdd, w.toAdd)
+	assert.Equal(t, 1, w.calls, "the change is still enqueued when the local store write fails")
+	assert.Equal(t, 0, w.resyncs, "no Bolt-based resync is requested")
 	cn, err := rbs.ChangeNumber()
 	assert.Nil(t, err)
 	assert.Equal(t, int64(5), cn, "the in-memory snapshot is updated as before")
+}
+
+// An older result that arrives last must not replace the newer state.
+func TestRuleBasedSegmentUpdateIgnoresOlderChangeNumber(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+	w := &recordingRBWriter{}
+	rbs.WithRedisWriter(w)
+
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 25, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 25))
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 20, Status: "ACTIVE", TrafficTypeName: "old"}}, nil, 20))
+
+	cn, err := rbs.ChangeNumber()
+	assert.Nil(t, err)
+	assert.Equal(t, int64(25), cn)
+	assert.Equal(t, 1, w.calls, "the older change is not queued for Redis")
+	assert.Equal(t, int64(25), w.cn)
 }
 
 // lockProbeRBSWriter records whether the storage mutex is free when the sink is invoked

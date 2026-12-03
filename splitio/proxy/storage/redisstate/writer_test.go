@@ -2144,9 +2144,9 @@ func TestClassifyRedisErrors(t *testing.T) {
 	}{
 		{"plain BUSY", "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", errTransient},
 		{"plain OOM", "OOM command not allowed when used memory > 'maxmemory'.", errTransient},
-		{"plain READONLY", "READONLY You can't write against a read only replica.", errTransient},
+		{"plain READONLY", "READONLY You can't write against a read only replica.", errConfig},
 		{"lua wrapped OOM wins over lua error", "ERR user_script:1: OOM command not allowed when used memory > maxmemory script: 697390339656a7da341b346b26c5ce0552223122, on @user_script:1.", errTransient},
-		{"lua wrapped READONLY wins over lua error", "ERR user_script:1: READONLY You can't write against a read only replica. script: 0753be4445ca355585f921a9dcf10d124588b3b9, on @user_script:1.", errTransient},
+		{"lua wrapped READONLY wins over lua error", "ERR user_script:1: READONLY You can't write against a read only replica. script: 0753be4445ca355585f921a9dcf10d124588b3b9, on @user_script:1.", errConfig},
 		{"lua wrapped BUSY", "ERR Error running script (call to f_1a2b): @user_script:1: BUSY Redis is busy running a script.", errTransient},
 		{"lua wrapped WRONGTYPE is permanent", "ERR user_script:1: WRONGTYPE Operation against a key holding the wrong kind of value script: 691ad66b169ddb9e0d5fb480aeb7c7887a2c4b59, on @user_script:1.", errPermanent},
 		{"NOAUTH is transient", "NOAUTH Authentication required.", errTransient},
@@ -2468,7 +2468,7 @@ func TestClassifyTablePinnedToRealErrorStrings(t *testing.T) {
 		{"lua unknown command", "ERR Unknown Redis command called from script script: ee4002f488cb0514b4fbe5979e61c3bf43204edb, on @user_script:1.", errPermanent},
 		{"direct OOM", "OOM command not allowed", errTransient},
 		{"lua OOM", "ERR user_script:1: OOM command not allowed when used memory > maxmemory script: 697390339656a7da341b346b26c5ce0552223122, on @user_script:1.", errTransient},
-		{"lua READONLY", "ERR user_script:1: READONLY You can't write against a read only replica. script: 0753be4445ca355585f921a9dcf10d124588b3b9, on @user_script:1.", errTransient},
+		{"lua READONLY", "ERR user_script:1: READONLY You can't write against a read only replica. script: 0753be4445ca355585f921a9dcf10d124588b3b9, on @user_script:1.", errConfig},
 		{"BUSY", "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", errTransient},
 		{"[quoted] LOADING", "LOADING Redis is loading the dataset in memory", errTransient},
 		{"[quoted] CLUSTERDOWN", "CLUSTERDOWN The cluster is down", errTransient},
@@ -3255,7 +3255,7 @@ func TestPurgeRunsAfterResyncAndAbortsOnDrain(t *testing.T) {
 		t.Fatal("Stop did not return")
 	}
 	assert.Len(t, e2.client.purgeEvals(), 2, "the pass aborts at the next PurgeScript call after the drain starts")
-	assert.Contains(t, e2.log.infoText(), "startup expiry purge cut short by Stop")
+	assert.Contains(t, e2.log.infoText(), "expiry purge cut short by Stop")
 }
 
 // wtQueued returns a copy of the queue (the worker is not started in these tests)
@@ -4154,6 +4154,44 @@ func TestStartupPurgeLogsFailureAndReturnsNil(t *testing.T) {
 	assert.GreaterOrEqual(t, e.log.errorCount(), 1)
 }
 
+// a purge refused with READONLY is logged once by enterReadOnly, not again by the purge handler
+func TestStartupPurgeReadOnlyLogsOnce(t *testing.T) {
+	c := &wtClient{}
+	c.purgeFail = func(int, wtCall) error { return wtReadOnlyErr() }
+	e, _ := wtResetFixture(t, c)
+	c.meta = map[string]string{}
+	assert.NoError(t, e.w.startupPurge())
+	assert.Equal(t, 1, e.log.errorCount())
+	assert.Contains(t, e.log.errorText(), "READONLY")
+	assert.NotContains(t, e.log.errorText(), "purge stopped early")
+}
+
+// with the READONLY gate armed, the meta read is refused without a call and the purge adds no second Error
+func TestStartupPurgeGatedMetaReadLogsNothingMore(t *testing.T) {
+	c := &wtClient{}
+	e, _ := wtResetFixture(t, c)
+	c.meta = map[string]string{}
+	_ = e.w.enterReadOnly("test", wtReadOnlyErr())
+	require.Equal(t, 1, e.log.errorCount())
+	assert.NoError(t, e.w.startupPurge())
+	assert.Equal(t, 1, e.log.errorCount(), "the gated meta read does not log the same episode again")
+}
+
+// terminal fencing and a WRONGTYPE meta key take precedence over a stale READONLY message in Status
+func TestStatusStaleReadOnlyDoesNotHideLaterFailure(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	_ = e.w.enterReadOnly("test", wtReadOnlyErr())
+	require.Contains(t, e.w.Status().LastError, "READONLY")
+	e.w.recordMetaWrongType(errors.New("WRONGTYPE boom"))
+	assert.Contains(t, e.w.Status().LastError, "WRONGTYPE")
+	assert.NotContains(t, e.w.Status().LastError, "READONLY")
+
+	e2 := newWtEnv(t, wtOptions())
+	_ = e2.w.enterReadOnly("test", wtReadOnlyErr())
+	e2.w.enterFenced(errors.New("fenced boom"))
+	assert.Contains(t, e2.w.Status().LastError, "fenced boom")
+}
+
 // a full PurgeBatch removal repeats the PurgeScript call until a short batch is removed
 func TestStartupPurgeRepeatsWhileBatchIsFull(t *testing.T) {
 	c := &wtClient{}
@@ -4504,10 +4542,10 @@ func TestResyncDropsAreCapped(t *testing.T) {
 		return &net.OpError{Op: "dial", Err: errors.New("down")}
 	}
 	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 1}))
-	wtWaitUntil(t, "the cap is reached", func() bool { return strings.Contains(e.log.errorText(), "stopped retrying") })
+	wtWaitUntil(t, "the cap is reached", func() bool { return strings.Contains(e.log.errorText(), "retrying only every") })
 	before := e.client.count()
 	time.Sleep(100 * time.Millisecond)
-	assert.Equal(t, before, e.client.count(), "no further automatic resync after the cap")
+	assert.Equal(t, before, e.client.count(), "no further fast resync after the cap, only the slow one")
 	assert.Positive(t, e.w.Status().LagMs, "the lag clock keeps running while Redis is behind")
 	assert.False(t, e.w.Status().Healthy)
 }
@@ -5164,4 +5202,294 @@ func (c *ftEvalCounter) writes() int {
 		}
 	}
 	return total
+}
+
+// manualTick gives the worker an unbuffered maintenance tick the test sends on. A send returns once the worker received
+// it, so after two sends the first tick has been fully processed.
+func (e *wtEnv) manualTick() chan time.Time {
+	c := make(chan time.Time)
+	e.w.tick = c
+	return c
+}
+
+// sendTick delivers one maintenance tick at the fake clock time and fails the test when the worker does not take it.
+func (e *wtEnv) sendTick(c chan time.Time) {
+	e.t.Helper()
+	select {
+	case c <- e.clock.Now():
+	case <-time.After(5 * time.Second):
+		e.t.Fatal("the worker did not take the maintenance tick")
+	}
+}
+
+// settleTicks makes sure every earlier tick was processed
+func (e *wtEnv) settleTicks(c chan time.Time) {
+	e.t.Helper()
+	e.sendTick(c)
+	e.sendTick(c)
+}
+
+// After the resync cap the worker still tries one resync per slowResyncInterval, so a healed Redis converges with no live change.
+func TestSlowResyncAfterDropCap(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	opts.BackoffMaxWait = time.Second
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var down atomic.Bool
+	down.Store(true)
+	var resyncs atomic.Int64
+	e.client.fail = func(int, wtCall) error {
+		if down.Load() {
+			return errors.New("redis: connection pool timeout")
+		}
+		return nil
+	}
+	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() { resyncs.Add(1) }}))
+	wtWaitUntil(t, "the resync cap", func() bool {
+		return strings.Contains(e.log.errorText(), "retrying only every")
+	})
+	require.Equal(t, int64(maxResyncDrops), resyncs.Load())
+
+	down.Store(false)
+	e.settleTicks(tick)
+	assert.Equal(t, int64(maxResyncDrops), resyncs.Load(), "a tick before the interval starts no resync")
+
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the slow resync heals the mirror", func() bool {
+		st := e.w.Status()
+		return st.Healthy && st.PendingChanges == 0 && resyncs.Load() == int64(maxResyncDrops)+1
+	})
+}
+
+// A resync that still drops at the cap re-arms the slow attempt instead of stopping for good.
+func TestSlowResyncRearmsWhileRedisStaysDown(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	opts.BackoffMaxWait = time.Second
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var resyncs atomic.Int64
+	e.client.fail = func(int, wtCall) error { return errors.New("redis: connection pool timeout") }
+	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() { resyncs.Add(1) }}))
+	wtWaitUntil(t, "the resync cap", func() bool { return resyncs.Load() == int64(maxResyncDrops) })
+
+	for round := int64(1); round <= 2; round++ {
+		e.settleTicks(tick)
+		e.clock.Add(slowResyncInterval)
+		e.sendTick(tick)
+		want := int64(maxResyncDrops) + round
+		wtWaitUntil(t, "one more slow resync", func() bool { return resyncs.Load() == want })
+	}
+	assert.Equal(t, 1, strings.Count(e.log.errorText(), "retrying only every"), "the cap line is logged once")
+}
+
+// A WRONGTYPE on the meta key is permanent, so it is not retried, but it counts as a failed round and names WRONGTYPE.
+func TestWrongTypeMetaCountsFailedRound(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.metaErr = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+	_, err := e.w.readMeta()
+	require.ErrorIs(t, err, errChunkRejected)
+	st := e.w.Status()
+	assert.Equal(t, int64(1), st.FailedRounds)
+	assert.False(t, st.Healthy)
+	assert.Contains(t, st.LastError, "WRONGTYPE")
+	assert.Contains(t, st.LastError, "meta")
+	assert.Len(t, e.client.hgetKeys(), 1, "a permanent reply is not retried")
+
+	// another reply on the meta key is not a WRONGTYPE round
+	e2 := newWtEnv(t, wtOptions())
+	e2.client.metaErr = errors.New("NOPERM this user has no permissions to run the 'hgetall' command")
+	_, err = e2.w.readMeta()
+	require.ErrorIs(t, err, errChunkRejected)
+	assert.Equal(t, int64(0), e2.w.Status().FailedRounds)
+}
+
+// The same reply through the real resync path ends the resync and shows in Status.
+func TestWrongTypeMetaThroughResync(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.metaErr = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 7}))
+	wtWaitUntil(t, "the failed round", func() bool { return e.w.Status().FailedRounds >= 1 })
+	assert.Contains(t, e.w.Status().LastError, "WRONGTYPE")
+	assert.Empty(t, e.client.evals(), "nothing was written")
+}
+
+// wtRedisReply is a Redis error reply as the client returns it: the text is the reply, so it starts with its code
+type wtRedisReply string
+
+func (r wtRedisReply) Error() string { return string(r) }
+
+func wtReadOnlyErr() error {
+	return wtRedisReply("READONLY You can't write against a read only replica")
+}
+
+// READONLY is a configuration error: LastError says so, Redis calls stop, and one probe per interval can clear it.
+func TestReadOnlyIsConfigurationError(t *testing.T) {
+	assert.Equal(t, errConfig, classify(wtReadOnlyErr()))
+	assert.Equal(t, "configuration", errConfig.String())
+
+	opts := wtOptions()
+	opts.BackoffMaxWait = time.Second
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var readOnly atomic.Bool
+	readOnly.Store(true)
+	e.client.fail = func(int, wtCall) error {
+		if readOnly.Load() {
+			return wtReadOnlyErr()
+		}
+		return nil
+	}
+	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 7}))
+	wtWaitUntil(t, "the configuration error in Status", func() bool {
+		return strings.Contains(e.w.Status().LastError, "READONLY")
+	})
+	st := e.w.Status()
+	assert.False(t, st.Healthy)
+	assert.Contains(t, st.LastError, "read only replica")
+	assert.GreaterOrEqual(t, st.FailedRounds, int64(1))
+	// the gated resyncs stop at the meta read, so the cap shows in the log and not in the source reads
+	wtWaitUntil(t, "the resync cap", func() bool { return strings.Contains(e.log.errorText(), "retrying only every") })
+	e.settleTicks(tick)
+
+	attempts := e.client.count()
+	for i := int64(8); i < 12; i++ {
+		e.w.PutFlags(wtFlags("x"), nil, i)
+	}
+	wtWaitUntil(t, "the queue is drained without Redis calls", func() bool { return e.w.Status().PendingChanges == 0 })
+	e.settleTicks(tick)
+	assert.Equal(t, attempts, e.client.count(), "no Redis call goes out while READONLY and the probe is not due")
+	assert.Equal(t, 1, strings.Count(e.log.errorText(), "refused with READONLY"), "the state is logged once")
+
+	// the probe: after the interval one tick sends one resync, which still gets READONLY and arms the next probe
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the probe reaches Redis", func() bool { return e.client.count() > attempts })
+	e.settleTicks(tick)
+	probed := e.client.count()
+	assert.Contains(t, e.w.Status().LastError, "READONLY")
+
+	// the endpoint is fixed: the next probe succeeds and clears the state
+	readOnly.Store(false)
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the probe succeeds", func() bool {
+		st := e.w.Status()
+		return st.Healthy && st.LastError == "" && e.client.count() > probed
+	})
+}
+
+// wtConfigClient is a wtClient that can run CONFIG GET
+type wtConfigClient struct {
+	*wtClient
+	policy string
+	err    error
+	calls  []string
+}
+
+func (c *wtConfigClient) ConfigGet(parameter string) (string, error) {
+	c.calls = append(c.calls, parameter)
+	return c.policy, c.err
+}
+
+// Start reads maxmemory-policy: a known policy other than noeviction warns, an error leaves it unknown, and Start never fails.
+func TestMaxmemoryPolicyProbe(t *testing.T) {
+	cases := []struct {
+		name       string
+		client     func() Client
+		wantPolicy string
+		wantWarn   bool
+	}{
+		{"allkeys-lru warns", func() Client { return &wtConfigClient{wtClient: &wtClient{}, policy: "allkeys-lru"} }, "allkeys-lru", true},
+		{"noeviction is recorded without a warning", func() Client { return &wtConfigClient{wtClient: &wtClient{}, policy: "noeviction"} }, "noeviction", false},
+		{"CONFIG blocked is unknown", func() Client {
+			return &wtConfigClient{wtClient: &wtClient{}, err: errors.New("ERR unknown command 'CONFIG'")}
+		}, "", false},
+		{"a client without CONFIG GET is unknown", func() Client { return &wtClient{} }, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &wtLogger{}
+			w, err := NewWriter(tc.client(), wtKeys(t), wtFingerprint, wtOptions(), log)
+			require.NoError(t, err)
+			require.NoError(t, w.Start(nil))
+			defer w.Stop()
+
+			assert.Equal(t, tc.wantPolicy, w.Status().MaxmemoryPolicy)
+			if tc.wantWarn {
+				assert.Contains(t, log.warnText(), "maxmemory-policy")
+				assert.Contains(t, log.warnText(), tc.wantPolicy)
+			} else {
+				assert.NotContains(t, log.warnText(), "maxmemory-policy")
+			}
+		})
+	}
+}
+
+// The purge runs again after purgeInterval without a restart, and not before.
+func TestPeriodicPurgeRunsWithoutRestart(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	tick := e.manualTick()
+	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 7}))
+	wtWaitUntil(t, "the startup purge", func() bool { return len(e.client.purgeEvals()) > 0 })
+	e.settleTicks(tick)
+	first := len(e.client.purgeEvals())
+
+	e.clock.Add(purgeInterval - time.Second)
+	e.settleTicks(tick)
+	assert.Equal(t, first, len(e.client.purgeEvals()), "no purge before the interval")
+
+	e.clock.Add(time.Second)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the periodic purge", func() bool { return len(e.client.purgeEvals()) == 2*first })
+	e.settleTicks(tick)
+
+	e.clock.Add(purgeInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the next periodic purge", func() bool { return len(e.client.purgeEvals()) == 3*first })
+}
+
+// A READONLY first met by the periodic purge (no live write, no resync running) still ends: a resync is scheduled, the
+// probe goes out after the interval and a write that succeeds clears the state.
+func TestReadOnlyFoundByPurgeIsCleared(t *testing.T) {
+	opts := wtOptions()
+	opts.BackoffMaxWait = time.Second
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var readOnly atomic.Bool
+	e.client.purgeFail = func(int, wtCall) error {
+		if readOnly.Load() {
+			return wtReadOnlyErr()
+		}
+		return nil
+	}
+	e.client.fail = func(int, wtCall) error {
+		if readOnly.Load() {
+			return wtReadOnlyErr()
+		}
+		return nil
+	}
+	require.NoError(t, e.w.Start(&wtSource{flags: wtFlags("a"), flagsCn: 7}))
+	wtWaitUntil(t, "the startup resync and purge", func() bool {
+		return len(e.client.purgeEvals()) > 0 && e.w.Status().Healthy
+	})
+	e.settleTicks(tick)
+
+	readOnly.Store(true)
+	e.clock.Add(purgeInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the purge meets READONLY", func() bool { return strings.Contains(e.w.Status().LastError, "READONLY") })
+	wtWaitUntil(t, "the resync cap", func() bool { return strings.Contains(e.log.errorText(), "retrying only every") })
+	e.settleTicks(tick)
+
+	readOnly.Store(false)
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the probe clears the state", func() bool {
+		st := e.w.Status()
+		return st.Healthy && st.LastError == ""
+	})
 }

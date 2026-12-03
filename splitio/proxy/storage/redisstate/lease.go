@@ -21,6 +21,9 @@ var (
 	// ErrLeaseLost is returned by Renew when the lease key no longer belongs to the caller (expired, released or taken
 	// over). The caller must stop writing at once.
 	ErrLeaseLost = errors.New("redis state writer lease is not held by this proxy")
+	// ErrLeaseReadOnly is returned by Acquire when Redis answers READONLY: the configured endpoint is a read only
+	// replica. It is a configuration error, so the caller should retry slowly and show it in Status.
+	ErrLeaseReadOnly = errors.New("redis state writer lease cannot be taken, the configured Redis endpoint is a read only replica (READONLY)")
 )
 
 // AcquireScript takes the writer lease and returns {token, 1} when acquired or {0, 0} when another owner holds it.
@@ -124,10 +127,7 @@ func (c *LeaseClient) Acquire(ctx context.Context, keys Keys, owner, fingerprint
 	res, err := c.client.Eval(ctx, AcquireScript, []string{keys.Lease(), keys.Meta()},
 		owner, fingerprint, ttl.Milliseconds(), boolArg(newTerm), boolArg(forceFresh)).Slice()
 	if err != nil {
-		if ErrorHasMarker(err, EnvMismatchMarker) {
-			return 0, ErrEnvironmentMismatch
-		}
-		return 0, fmt.Errorf("lease acquire: %w", err)
+		return 0, acquireError(err)
 	}
 	if len(res) != 2 {
 		return 0, fmt.Errorf("lease acquire: unexpected reply of %d values", len(res))
@@ -138,6 +138,29 @@ func (c *LeaseClient) Acquire(ctx context.Context, keys Keys, owner, fingerprint
 		return 0, ErrLeaseHeld
 	}
 	return token, nil
+}
+
+// acquireError maps an Acquire script error to the error the caller acts on
+func acquireError(err error) error {
+	switch {
+	case ErrorHasMarker(err, EnvMismatchMarker):
+		return ErrEnvironmentMismatch
+	case classify(err) == errConfig:
+		return fmt.Errorf("%w: %w", ErrLeaseReadOnly, err)
+	}
+	return fmt.Errorf("lease acquire: %w", err)
+}
+
+// ConfigGet returns the value of one CONFIG GET parameter, or an empty string when Redis does not know it. It is bound
+// by LeaseCallBound. Managed Redis often blocks CONFIG; the error is then the caller's "unknown".
+func (c *LeaseClient) ConfigGet(parameter string) (string, error) {
+	ctx, cancel := withBound(context.Background())
+	defer cancel()
+	values, err := c.client.ConfigGet(ctx, parameter).Result()
+	if err != nil {
+		return "", fmt.Errorf("config get %s: %w", parameter, err)
+	}
+	return values[parameter], nil
 }
 
 // Renew extends the lease for owner and returns the current fence. ErrLeaseLost means the lease is no longer owned by

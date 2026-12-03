@@ -134,7 +134,14 @@ func (p *ProxySplitStorageImpl) KillLocally(splitName string, defaultTreatment s
 }
 
 // Update the storage atomically
+// A change number below the stored one is ignored: an older fetch that finishes last must not replace newer state
+// (Redis refuses it too). An equal change number is applied. The interface has no error return, so a failed
+// local store write is logged and the change is still queued for Redis (see below).
 func (p *ProxySplitStorageImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, changeNumber int64) {
+	if current, err := p.snapshot.ChangeNumber(); err == nil && changeNumber < current {
+		p.logger.Debug(fmt.Sprintf("ignoring feature flag update with change number %d, the stored change number is %d", changeNumber, current))
+		return
+	}
 
 	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
 
@@ -145,9 +152,17 @@ func (p *ProxySplitStorageImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.Sp
 	p.mtx.Lock()
 	p.snapshot.Update(toAdd, toRemove, changeNumber)
 	p.historic.Update(toAdd, toRemove, changeNumber)
-	p.db.Update(toAdd, toRemove, changeNumber)
+	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 	redis := p.redis
 	p.mtx.Unlock()
+
+	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable copy.
+	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
+	// skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned follow-up:
+	// resync from the in-memory snapshot instead of Bolt.
+	if errDB != nil {
+		p.logger.Error(fmt.Sprintf("error persisting feature flags at change number %d%s: %v", changeNumber, queuedNote(redis != nil), errDB))
+	}
 
 	// enqueue to the Redis writer outside the lock so the sink never blocks storage readers.
 	// The enqueue runs after the lock is released and assumes a single writer: the sync manager calls Update
@@ -298,3 +313,19 @@ func archivedDTOForView(view *optimized.FeatureView) dtos.SplitDTO {
 var _ ProxySplitStorage = (*ProxySplitStorageImpl)(nil)
 var _ storage.SplitStorage = (*ProxySplitStorageImpl)(nil)
 var _ observability.ObservableSplitStorage = (*ProxySplitStorageImpl)(nil)
+
+// requestResync asks the Redis writer for a resync when it can run one. It is used only after an unreadable segment
+// record, which the sync updater ignores and never fetches again.
+func requestResync(w any) {
+	if r, ok := w.(redisstate.ResyncRequester); ok {
+		r.RequestResync()
+	}
+}
+
+// queuedNote words the Bolt failure log: it claims the Redis enqueue only when a writer is attached
+func queuedNote(attached bool) string {
+	if attached {
+		return ", still queued for Redis"
+	}
+	return ""
+}
