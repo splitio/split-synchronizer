@@ -1,13 +1,25 @@
 package common
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/conf"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseRedisStateOptions(t *testing.T) {
@@ -266,4 +278,223 @@ func TestHostOf(t *testing.T) {
 	for in, want := range cases {
 		assert.Equal(t, want, hostOf(in), in)
 	}
+}
+
+// testCert is a certificate with its key, used to build chains for the TLS tests
+type testCert struct {
+	cert *x509.Certificate
+	der  []byte
+	key  *ecdsa.PrivateKey
+}
+
+// newTestCert issues a certificate signed by parent (self-signed when parent is nil)
+func newTestCert(t *testing.T, cn string, isCA bool, dns []string, notAfter time.Time, parent *testCert) *testCert {
+	t.Helper()
+	return newTestCertEKU(t, cn, isCA, dns, notAfter, parent, x509.ExtKeyUsageServerAuth)
+}
+
+// newTestCertEKU is newTestCert with an explicit extended key usage
+func newTestCertEKU(t *testing.T, cn string, isCA bool, dns []string, notAfter time.Time, parent *testCert, eku x509.ExtKeyUsage) *testCert {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-2 * time.Hour),
+		NotAfter:              notAfter,
+		DNSNames:              dns,
+		IsCA:                  isCA,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{eku},
+	}
+	if isCA {
+		tmpl.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign
+	}
+	signer, signerKey := tmpl, key
+	if parent != nil {
+		signer, signerKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signerKey)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return &testCert{cert: cert, der: der, key: key}
+}
+
+// writeRootPEM stores the certificate as a PEM file for TLSCACertificates
+func writeRootPEM(t *testing.T, c *testCert) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "root.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.der}), 0o600))
+	return path
+}
+
+// handshake runs a TLS handshake between a server presenting chain (leaf first) and a client using cfg. It returns the
+// client side error.
+func handshake(t *testing.T, chain []*testCert, cfg *tls.Config) error {
+	t.Helper()
+	server := tls.Certificate{PrivateKey: chain[0].key}
+	for _, c := range chain {
+		server.Certificate = append(server.Certificate, c.der)
+	}
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{server}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() }) // teardown only
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.(*tls.Conn).Handshake() // the client side reports the outcome
+	}()
+	conn, err := net.DialTimeout("tcp", l.Addr().String(), 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	client := tls.Client(conn, cfg)
+	return client.Handshake()
+}
+
+func TestSkipNameValidationVerifiesTheChain(t *testing.T) {
+	valid := time.Now().Add(time.Hour)
+	root := newTestCert(t, "root", true, nil, valid, nil)
+	otherRoot := newTestCert(t, "other root", true, nil, valid, nil)
+	inter := newTestCert(t, "inter", true, nil, valid, root)
+	wrongSAN := newTestCert(t, "leaf", false, []string{"other.example"}, valid, root)
+	foreign := newTestCert(t, "leaf", false, []string{"redis.example"}, valid, otherRoot)
+	viaInter := newTestCert(t, "leaf", false, []string{"other.example"}, valid, inter)
+	expired := newTestCert(t, "leaf", false, []string{"redis.example"}, time.Now().Add(-time.Hour), root)
+
+	cases := []struct {
+		name     string
+		skipName bool
+		chain    []*testCert
+		wantErr  bool
+	}{
+		{"wrong SAN with skip-name connects", true, []*testCert{wrongSAN}, false},
+		{"wrong SAN without skip-name fails", false, []*testCert{wrongSAN}, true},
+		{"leaf from another CA fails", true, []*testCert{foreign}, true},
+		{"leaf plus intermediate under the root connects", true, []*testCert{viaInter, inter}, false},
+		{"leaf without its intermediate fails", true, []*testCert{viaInter}, true},
+		{"expired leaf fails", true, []*testCert{expired}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := conf.Redis{TLS: true, Host: "redis.example", TLSSkipNameValidation: tc.skipName, TLSCACertificates: []string{writeRootPEM(t, root)}}
+			tlsCfg, err := parseTLSConfig(&cfg, true)
+			assert.NoError(t, err)
+
+			err = handshake(t, tc.chain, tlsCfg)
+
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// a resumed session skips the certificate verification of the handshake, so the check must run in VerifyConnection
+func TestSkipNameValidationUsesVerifyConnection(t *testing.T) {
+	cfg := conf.Redis{TLS: true, Host: "redis.example", TLSSkipNameValidation: true}
+	tlsCfg, err := parseTLSConfig(&cfg, true)
+	assert.NoError(t, err)
+	assert.True(t, tlsCfg.InsecureSkipVerify, "the built-in name check stays off")
+	assert.NotNil(t, tlsCfg.VerifyConnection)
+	assert.Nil(t, tlsCfg.VerifyPeerCertificate)
+	assert.Error(t, tlsCfg.VerifyConnection(tls.ConnectionState{}), "no peer certificate is an error, not a pass")
+}
+
+// the split-sync builder keeps its old behavior: skip-name accepts any certificate
+func TestSkipNameValidationNonStrictUnchanged(t *testing.T) {
+	valid := time.Now().Add(time.Hour)
+	root := newTestCert(t, "root", true, nil, valid, nil)
+	otherRoot := newTestCert(t, "other root", true, nil, valid, nil)
+	foreign := newTestCert(t, "leaf", false, []string{"redis.example"}, valid, otherRoot)
+	cfg := conf.Redis{TLS: true, Host: "redis.example", TLSSkipNameValidation: true, TLSCACertificates: []string{writeRootPEM(t, root)}}
+	tlsCfg, err := parseTLSConfig(&cfg, false)
+	assert.NoError(t, err)
+
+	assert.True(t, tlsCfg.InsecureSkipVerify)
+	assert.Nil(t, tlsCfg.VerifyConnection)
+	assert.NoError(t, handshake(t, []*testCert{foreign}, tlsCfg))
+}
+
+// a resumed TLS 1.3 session skips the handshake verification, so the check must run in VerifyConnection, which runs on
+// every connection. The second connection resumes the first one's session and still goes through the callback.
+func TestSkipNameValidationChecksResumedSessions(t *testing.T) {
+	valid := time.Now().Add(time.Hour)
+	root := newTestCert(t, "root", true, nil, valid, nil)
+	leaf := newTestCert(t, "leaf", false, []string{"other.example"}, valid, root)
+	cfg := conf.Redis{TLS: true, Host: "redis.example", TLSSkipNameValidation: true, TLSCACertificates: []string{writeRootPEM(t, root)}}
+	tlsCfg, err := parseTLSConfig(&cfg, true)
+	require.NoError(t, err)
+	verify := tlsCfg.VerifyConnection
+	var calls, resumed int
+	tlsCfg.VerifyConnection = func(state tls.ConnectionState) error {
+		calls++
+		if state.DidResume {
+			resumed++
+		}
+		return verify(state)
+	}
+	tlsCfg.ClientSessionCache = tls.NewLRUClientSessionCache(2)
+
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.der}, PrivateKey: leaf.key}}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() }) // teardown only
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 1)
+				_, _ = c.Read(buf) // the handshake finishes and the session ticket is sent while the server reads
+			}()
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		conn, err := tls.Dial("tcp", l.Addr().String(), tlsCfg)
+		require.NoError(t, err)
+		_, err = conn.Write([]byte("x"))
+		require.NoError(t, err)
+		_, _ = conn.Read(make([]byte, 1)) // reading lets the client process the session ticket
+		require.NoError(t, conn.Close())
+	}
+
+	assert.Equal(t, 2, calls, "the chain is checked on every connection")
+	assert.Equal(t, 1, resumed, "the second connection resumed the session")
+}
+
+// without a configured CA the system roots are used, and a certificate from a private CA is not trusted by them
+func TestSkipNameValidationWithoutCAUsesSystemRoots(t *testing.T) {
+	valid := time.Now().Add(time.Hour)
+	private := newTestCert(t, "private root", true, nil, valid, nil)
+	leaf := newTestCert(t, "leaf", false, []string{"other.example"}, valid, private)
+	cfg := conf.Redis{TLS: true, Host: "redis.example", TLSSkipNameValidation: true}
+	tlsCfg, err := parseTLSConfig(&cfg, true)
+	require.NoError(t, err)
+	require.Nil(t, tlsCfg.RootCAs)
+
+	assert.Error(t, handshake(t, []*testCert{leaf}, tlsCfg))
+}
+
+// a server certificate that is not valid for server authentication is rejected even when the chain is trusted
+func TestSkipNameValidationRejectsWrongKeyUsage(t *testing.T) {
+	valid := time.Now().Add(time.Hour)
+	root := newTestCert(t, "root", true, nil, valid, nil)
+	clientOnly := newTestCertEKU(t, "leaf", false, []string{"redis.example"}, valid, root, x509.ExtKeyUsageClientAuth)
+	cfg := conf.Redis{TLS: true, Host: "redis.example", TLSSkipNameValidation: true, TLSCACertificates: []string{writeRootPEM(t, root)}}
+	tlsCfg, err := parseTLSConfig(&cfg, true)
+	require.NoError(t, err)
+
+	assert.Error(t, handshake(t, []*testCert{clientOnly}, tlsCfg))
 }

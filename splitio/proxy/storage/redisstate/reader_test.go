@@ -785,7 +785,7 @@ func TestReader_CursorChangedDuringScanIsTorn(t *testing.T) {
 	})
 }
 
-// A cursor field removed during the scans (SegmentDropScript HDELs it) is torn like a moved cursor: retried, then the
+// A cursor field removed during the scans (SegmentDropScript or a reset HDELs it) is torn like a moved cursor: retried, then the
 // segment is skipped.
 func TestReader_CursorDisappearedDuringScanIsTorn(t *testing.T) {
 	t.Run("a field that comes back is retried and restored", func(t *testing.T) {

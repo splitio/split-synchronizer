@@ -3108,7 +3108,7 @@ func TestPurgeLoopHonorsStop(t *testing.T) {
 		return nil
 	}
 
-	err = w.purge(map[string]string{"seg.s1.till": "1"})
+	err = w.purge()
 
 	assert.ErrorIs(t, err, errStopped)
 	purges := len(c.purgeEvals())
@@ -3206,9 +3206,9 @@ func TestPurgeRunsAfterResyncAndAbortsOnDrain(t *testing.T) {
 	if err := e.w.Start(&wtSource{flags: wtFlags("f1"), flagsCn: 5}); err != nil {
 		t.Fatal(err)
 	}
-	wtWaitUntil(t, "seven purge targets", func() bool { return len(e.client.purgeEvals()) == 7 })
+	wtWaitUntil(t, "two purge targets", func() bool { return len(e.client.purgeEvals()) == 2 })
 	e.w.Stop()
-	require.Len(t, e.client.purgeEvals(), 7, "flags, rule-based segments and five segments named in meta")
+	require.Len(t, e.client.purgeEvals(), 2, "flags and rule-based segments, the five segments named in meta are not purged")
 	assert.Greater(t, resyncCallsAtPurge, 0, "the first resync write happened before the first purge call")
 	assert.Equal(t, resyncCallsAtPurge, len(e.client.evals()), "no resync write follows the purge")
 

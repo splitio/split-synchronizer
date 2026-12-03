@@ -140,24 +140,6 @@ func TestFencedWriterSegmentWriteMultiChunkRefused(t *testing.T) {
 	fencedWriterAssertRefused(t, w)
 }
 
-func TestFencedWriterSegmentDropRefused(t *testing.T) {
-	srv, w, keys, counter := fencedWriterSetup(t)
-	fencedWriterSeedSegment(t, srv, keys, "gone")
-	fencedWriterMoveLease(t, srv, keys)
-	before := fencedWriterSnapshot(t, srv)
-
-	// the segment is in Redis (cursor field) but not listed by the source, so the drop path runs for it
-	fields := map[string]string{"seg.gone.till": "1"}
-	listed := map[string]struct{}{"kept": {}}
-	err := w.dropUnlistedSegments(fields, listed)
-
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrFenced)
-	assert.Equal(t, 1, fencedEvals(counter, SegmentDropScript), "a fenced segment drop is attempted once and not retried")
-	assert.Equal(t, before, fencedWriterSnapshot(t, srv), "a refused segment drop leaves Redis unchanged")
-	fencedWriterAssertRefused(t, w)
-}
-
 func TestFencedWriterSegmentRepairRefused(t *testing.T) {
 	srv, w, keys, counter := fencedWriterSetup(t)
 	fencedWriterSeedSegment(t, srv, keys, "gone")
@@ -179,7 +161,7 @@ func TestFencedWriterPurgeRefused(t *testing.T) {
 	fencedWriterMoveLease(t, srv, keys)
 	before := fencedWriterSnapshot(t, srv)
 
-	err := w.purge(map[string]string{"seg.gone.till": "1"})
+	err := w.purge()
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrFenced)
@@ -191,7 +173,6 @@ func TestFencedWriterPurgeRefused(t *testing.T) {
 // TestNonHolderPurgeDropRepairFenced is the plan T20 entry point. A non-holder's Drop, Repair and Purge are refused
 // without touching Redis, and a release only deletes the lease for the owner at the stored token.
 func TestNonHolderPurgeDropRepairFenced(t *testing.T) {
-	t.Run("drop", TestFencedWriterSegmentDropRefused)
 	t.Run("repair", TestFencedWriterSegmentRepairRefused)
 	t.Run("purge", TestFencedWriterPurgeRefused)
 	t.Run("release only by owner and token", TestLeaseReleaseOnlyOwnerAndToken)

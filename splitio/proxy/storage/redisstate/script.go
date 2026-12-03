@@ -151,7 +151,7 @@ const RuleBasedSegmentScript = FlagScript
 // A key in both lists of one call ends active (add wins). Across calls a tie at an equal cn keeps the existing state.
 // KEYS come from Keys.SegmentKeys plus Keys.Lease as the last key.
 const SegmentScript = luaPrelude + `-- KEYS: 1 meta, 2 active zset, 3 removed zset, 4 segat zset (removal ms), 5 lease (last)
--- ARGV: 1 fingerprint, 2 retentionMs, 3 name, 4 cursorField, 5 cursor, 6 nAdd, 7 nRemove, then nAdd pairs (key, cn), then nRemove pairs (key, cn), then owner, token (last two)
+-- ARGV: 1 fingerprint, 2 retentionMs (validated, unused: segment tombstones do not expire), 3 name, 4 cursorField, 5 cursor, 6 nAdd, 7 nRemove, then nAdd pairs (key, cn), then nRemove pairs (key, cn), then owner, token (last two)
 local nAdd = tonumber(ARGV[6])
 local nRem = tonumber(ARGV[7])
 if not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[5]) or not isint(ARGV[6]) or not isint(ARGV[7]) then
@@ -188,6 +188,8 @@ redis.call('HSET', KEYS[1], 'updatedAtMs', now)
 if redis.call('HEXISTS', KEYS[1], ARGV[4]) == 0 then
   redis.call('HSET', KEYS[1], ARGV[4], '-1')
 end
+-- The removal clock (KEYS[4]) is still written so the key layout stays as before and a writer that still purges
+-- segment tombstones keeps working during a rollout; this version never reads it for segments.
 -- Conflict rule for keys (add wins within one call):
 --   removals run first; a removal applies only when cn > cur, and the keys it applies to are remembered in removedNow.
 --   adds run second; an add applies when cn > cur, or when cn == cur and the same call removed the key (add wins).
@@ -220,12 +222,8 @@ local till = tonumber(redis.call('HGET', KEYS[1], ARGV[4])) or -1
 if tonumber(ARGV[5]) > till then
   redis.call('HSET', KEYS[1], ARGV[4], ARGV[5])
 end
-local cutoff = now - tonumber(ARGV[2])
-local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', cutoff, 'LIMIT', 0, 1000)
-for _, key in ipairs(expired) do
-  redis.call('ZREM', KEYS[3], key)
-  redis.call('ZREM', KEYS[4], key)
-end
+-- Segment tombstones are never expired here (ARGV[2], the retention, is only validated): a boot from Redis must see
+-- every removal that Bolt still serves. Only flag and rule-based segment tombstones expire.
 return 1
 `
 
@@ -249,7 +247,8 @@ end
 return 1
 `
 
-// SegmentDropScript deletes a segment Redis holds but the local state no longer lists: its three keys and its cursor
+// SegmentDropScript deletes a segment: no resync calls it any more (a segment the local state does not list is kept, FME-22637),
+// it stays for the explicit cleanup of a later change. It deletes its three keys and its cursor
 // field. KEYS come from Keys.SegmentKeys plus Keys.Lease as the last key. It checks the stored fingerprint and the fence
 // like the write scripts: a foreign one returns the env mismatch marker and deletes nothing, and an absent one is
 // accepted without being written.
@@ -294,7 +293,8 @@ return 1
 // PurgeScript removes up to ARGV[3] expired removal markers from one index: the entries of the removal clock zset
 // (KEYS[4]) older than the retention (ARGV[2]) leave the index (KEYS[3]) and the clock, and for flags and rule-based
 // segments (ARGV[4] = 1) their data (KEYS[2]). KEYS come from Keys.FlagKeys, Keys.RuleBasedSegmentKeys or
-// Keys.SegmentKeys (segments: KEYS[3] tombstones, KEYS[4] removal clock; KEYS[2] is not touched), then the optional purge
+// Keys.SegmentKeys (segments: KEYS[3] tombstones, KEYS[4] removal clock; KEYS[2] is not touched; the writer no longer
+// purges segments, FME-22637), then the optional purge
 // count key (KEYS[5], Keys.PurgeLast), then Keys.Lease as the last key.
 // It checks the fingerprint and the fence like the write scripts (an absent fingerprint is set, a foreign one is refused) and
 // writes the number of entries it removed to the string count key, so the Writer can repeat the call

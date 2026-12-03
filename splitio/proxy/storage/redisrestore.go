@@ -67,7 +67,7 @@ func ApplyCommittedCursors(
 }
 
 // anchorFlagsStartingPoint makes cn the oldest change number answered incrementally. History below the cursor is
-// incomplete after a restore (the writer purges removal tombstones), so keeping the lowest restored cn would let a
+// incomplete after a restore (the writer purges flag and rule-based segment removal tombstones; segment tombstones are kept), so keeping the lowest restored cn would let a
 // stale SDK miss a purged removal. It assigns rather than keeps the minimum; later changes are redelivered by sync.
 // Callers skip negative cursors.
 func anchorFlagsStartingPoint(p *ProxySplitStorageImpl, cn int64) {

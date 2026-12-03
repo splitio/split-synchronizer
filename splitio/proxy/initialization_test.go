@@ -404,11 +404,13 @@ func (s *resyncCountingSource) RuleBasedSegments() ([]dtos.RuleBasedSegmentDTO, 
 
 func (s *resyncCountingSource) Segments(visit func(redisstate.SegmentState) error) error { return nil }
 
-// dropRecordingClient reports a segment that only Redis knows about and records every drop script call
+// dropRecordingClient reports a segment that only Redis knows about and records every drop script call, which no resync
+// makes any more (FME-22637)
 type dropRecordingClient struct {
 	resyncCountingClient
 	mtx   sync.Mutex
 	drops []string
+	reads int // HGetAll calls: every resync starts with one
 }
 
 func (c *dropRecordingClient) Eval(script string, keys []string, args ...interface{}) error {
@@ -422,7 +424,16 @@ func (c *dropRecordingClient) Eval(script string, keys []string, args ...interfa
 }
 
 func (c *dropRecordingClient) HGetAll(key string) (map[string]string, error) {
+	c.mtx.Lock()
+	c.reads++
+	c.mtx.Unlock()
 	return map[string]string{"seg.unfetched.till": "5"}, nil
+}
+
+func (c *dropRecordingClient) readCount() int {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	return c.reads
 }
 
 func (c *dropRecordingClient) dropped() []string {
@@ -456,7 +467,7 @@ func TestGatedSourceIsEmptyUntilOpened(t *testing.T) {
 	assert.True(t, newSourceGate(true).isOpen())
 }
 
-func TestColdBootResyncBeforeSyncCompletesDoesNotDropUnfetchedSegments(t *testing.T) {
+func TestResyncNeverDropsSegmentsTheSourceDoesNotList(t *testing.T) {
 	keys, err := redisstate.NewKeys("prefix", "apikey", "ns")
 	if err != nil {
 		t.Fatal(err)
@@ -473,19 +484,26 @@ func TestColdBootResyncBeforeSyncCompletesDoesNotDropUnfetchedSegments(t *testin
 	}
 	defer w.Stop()
 
-	// the startup resync and an overflow style resync both run while the sync is still in progress
+	// the startup resync and an overflow style resync both run while the sync is still in progress. Each resync starts
+	// with one meta read, so waiting for the reads proves the resyncs ran before the assertion.
+	waitForReads := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for client.readCount() < n && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		assert.GreaterOrEqual(t, client.readCount(), n, "the resync ran")
+	}
 	w.RequestResync()
-	time.Sleep(300 * time.Millisecond)
+	waitForReads(2)
 	assert.Empty(t, client.dropped(), "a resync on a partial source must not delete segments")
 
-	// once the sync is complete the same resync is allowed to drop what the source does not list
+	// a resync never deletes a segment because the source does not list it, whether the sync is complete or not
 	gate.open()
+	before := client.readCount()
 	w.RequestResync()
-	deadline := time.Now().Add(3 * time.Second)
-	for len(client.dropped()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	assert.Equal(t, []string{"unfetched"}, client.dropped())
+	waitForReads(before + 1)
+	assert.Empty(t, client.dropped(), "a segment the source does not list is kept")
 }
 
 // startRequireRedis skips the test when no Redis answers on localhost:6379; with CI=true it fails instead.

@@ -1,6 +1,8 @@
 package redisstate
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	config "github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/redis"
 	"github.com/stretchr/testify/assert"
@@ -502,20 +505,13 @@ func (c *recordingClient) recorded() []recordedEval {
 
 // dormantRemovedGone reports whether no tombstone of the segment named dormant still holds the member gone
 func dormantRemovedGone(e *scriptEnv) bool {
-	d := e.dump()
-	for _, k := range e.keys.SegmentKeys("dormant") {
-		if v, ok := d[k]; ok {
-			if _, has := v.Scores["gone"]; has {
-				return false
-			}
-		}
-	}
-	return true
+	_, ok := e.dump()[e.keys.FlagKeys()[3]].Scores["dormant"]
+	return !ok
 }
 
 func TestStartPurgesDormantTombstones(t *testing.T) {
 	e := newScriptEnv(t)
-	require.Nil(t, e.segment(testFp, "dormant", 3, nil, []segKey{{"gone", 4}}))
+	require.Nil(t, e.flags(testFp, 4, ent{"dormant", 4, true, `{}`}))
 	time.Sleep(5 * time.Millisecond)
 
 	opts := wtOptions()
@@ -523,11 +519,14 @@ func TestStartPurgesDormantTombstones(t *testing.T) {
 	rec := &recordingClient{PrefixedRedisClient: e.client}
 	w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
-	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("on", 10, "ACTIVE")}, flagsCn: 10}
+	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("on", 10, "ACTIVE"), wtFlag("dormant", 4, "ARCHIVED")}, flagsCn: 10}
 	if err := w.Start(src); err != nil {
 		t.Fatal(err)
 	}
-	wtWaitUntil(t, "the startup purge of the dormant tombstone", func() bool { return dormantRemovedGone(e) && w.Status().PendingChanges == 0 })
+	wtWaitUntil(t, "the startup purge of the dormant tombstone", func() bool {
+		purged := slices.ContainsFunc(rec.recorded(), func(c recordedEval) bool { return c.script == PurgeScript })
+		return purged && dormantRemovedGone(e) && w.Status().PendingChanges == 0
+	})
 	w.Stop()
 
 	scripts := []string{}
@@ -551,7 +550,7 @@ func TestPurgeBatchConfigurable(t *testing.T) {
 	rec := &recordingClient{PrefixedRedisClient: e.client}
 	w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
-	require.NoError(t, w.purge(map[string]string{}))
+	require.NoError(t, w.purge())
 
 	fk := e.keys.FlagKeys()
 	d := e.dump()
@@ -950,7 +949,7 @@ func TestPurgeReadsOnlyPurgeLastField(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.startupPurge())
 	assert.Len(t, c.purgeHget, 1, "meta is read once, at the start of the purge")
-	assert.Len(t, c.purgeCalls, 152, "one PurgeScript call per flag index, rule-based index and segment")
+	assert.Len(t, c.purgeCalls, 2, "one PurgeScript call per flag and rule-based segment index, none per segment")
 }
 
 // Reset before Start removes the flags, rule-based segments and segment keys of an earlier run.
@@ -1096,7 +1095,7 @@ func (c *segFailClient) Eval(script string, keys []string, args ...interface{}) 
 // in Redis, so a restart does not read the partial segment as current
 func TestRepairCountMismatchSurvivesFailedRewrite(t *testing.T) {
 	e := newScriptEnv(t)
-	require.NoError(t, e.segment(wtFingerprint, "s", 100, []segKey{{"a", 5}, {"b", 5}}, nil))
+	require.NoError(t, e.segment(wtFingerprint, "s", 5, []segKey{{"a", 5}, {"b", 5}}, nil))
 	opts := wtOptions()
 	opts.MaxAttempts = 2
 	opts.BackoffMaxWait = 10 * time.Millisecond
@@ -1126,34 +1125,7 @@ func TestResyncRemovesStaleSegmentKeyBeyondSource(t *testing.T) {
 	assert.Equal(t, map[string]float64{"a": 5}, e.dump()[active].Scores, "the member Redis holds beyond the source is deleted")
 }
 
-// a segment Redis holds that the source no longer lists is dropped (keys and cursor); listed segments stay.
-func TestResyncDropsRedisOnlySegment(t *testing.T) {
-	e := newScriptEnv(t)
-	require.NoError(t, e.segment(wtFingerprint, "keep", 5, []segKey{{"a", 5}}, nil))
-	require.NoError(t, e.segment(wtFingerprint, "gone", 6, []segKey{{"b", 6}}, []segKey{{"r", 6}}))
-	seg := SegmentState{Name: "keep", Active: map[string]int64{"a": 5}, ChangeNumber: 5}
-	src := newSegDoneSource(&wtSource{segs: []SegmentState{seg}})
-	w, _ := newRealWriter(t, e, wtOptions())
-	require.NoError(t, w.Start(src))
-	src.wait(t)
-	gone := e.keys.SegmentCursorField("gone")
-	require.Eventually(t, func() bool {
-		_, ok := e.dump()[e.keys.Meta()].Fields[gone]
-		return !ok
-	}, 5*time.Second, 10*time.Millisecond, "the drop runs after the segment stream ends")
-	w.Stop()
-
-	d := e.dump()
-	for _, k := range e.keys.SegmentKeys("gone")[1:] {
-		assert.NotContains(t, d, k, "the keys of the unlisted segment are deleted")
-	}
-	meta := d[e.keys.Meta()].Fields
-	assert.NotContains(t, meta, e.keys.SegmentCursorField("gone"), "its cursor is deleted")
-	assert.Contains(t, meta, e.keys.SegmentCursorField("keep"))
-	assert.Equal(t, map[string]float64{"a": 5}, d[e.keys.SegmentKeys("keep")[1]].Scores)
-}
-
-// a failed segment stream drops nothing, because the listed names are incomplete.
+// a failed segment stream leaves the segments Redis holds in place.
 func TestResyncSegmentStreamErrorDropsNothing(t *testing.T) {
 	e := newScriptEnv(t)
 	require.NoError(t, e.segment(wtFingerprint, "gone", 6, []segKey{{"b", 6}}, nil))
@@ -1163,93 +1135,7 @@ func TestResyncSegmentStreamErrorDropsNothing(t *testing.T) {
 	require.NoError(t, w.Start(src))
 	wtWaitUntil(t, "the stream is retried up to MaxAttempts", func() bool { return int(src.calls.Load()) >= opts.MaxAttempts })
 	w.Stop()
-	assert.Contains(t, e.dump(), e.keys.SegmentKeys("gone")[1], "nothing is dropped")
-}
-
-// dropFailClient is a real client whose SegmentDropScript calls fail before they reach Redis, so the keys stay in place
-type dropFailClient struct {
-	*redis.PrefixedRedisClient
-	err   error
-	drops int
-}
-
-func (c *dropFailClient) Eval(script string, keys []string, args ...interface{}) error {
-	if script == SegmentDropScript {
-		c.drops++
-		return c.err
-	}
-	return c.PrefixedRedisClient.Eval(script, keys, args...)
-}
-
-// newDropFailWriter builds an unstarted Writer whose drop calls fail with err; the retry backoff is kept short
-func newDropFailWriter(t *testing.T, e *scriptEnv, err error) (*Writer, *dropFailClient) {
-	t.Helper()
-	opts := wtOptions()
-	opts.BackoffMaxWait = 10 * time.Millisecond
-	client := &dropFailClient{PrefixedRedisClient: e.client, err: err}
-	w, werr := NewWriter(client, e.keys, wtFingerprint, opts, &wtLogger{})
-	require.NoError(t, werr)
-	t.Cleanup(w.Stop)
-	return w, client
-}
-
-// a transient Eval error on the drop is retried MaxAttempts times, then the drop gives up with errDropped and the
-// segment keys and cursor stay in Redis
-func TestDropUnlistedSegmentsTransientEvalErrorKeepsKeys(t *testing.T) {
-	e := newScriptEnv(t)
-	require.NoError(t, e.segment(wtFingerprint, "keep", 5, []segKey{{"a", 5}}, nil))
-	require.NoError(t, e.segment(wtFingerprint, "gone", 6, []segKey{{"b", 6}}, nil))
-	w, client := newDropFailWriter(t, e, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")})
-	fields := e.dump()[e.keys.Meta()].Fields
-
-	err := w.dropUnlistedSegments(fields, map[string]struct{}{"keep": {}})
-	assert.ErrorIs(t, err, errDropped, "the transient error runs out of tries")
-	assert.Equal(t, wtOptions().MaxAttempts, client.drops, "the drop is tried MaxAttempts times")
-
-	d := e.dump()
-	assert.Contains(t, d, e.keys.SegmentKeys("gone")[1], "the keys of the unlisted segment are not deleted")
-	assert.Contains(t, d[e.keys.Meta()].Fields, e.keys.SegmentCursorField("gone"), "its cursor is not deleted")
-	assert.Contains(t, d[e.keys.Meta()].Fields, e.keys.SegmentCursorField("keep"))
-}
-
-// a permanent Eval error on the drop is not retried: the drop returns errChunkRejected and the segment keys and cursor
-// stay in Redis
-func TestDropUnlistedSegmentsPermanentEvalErrorKeepsKeys(t *testing.T) {
-	e := newScriptEnv(t)
-	require.NoError(t, e.segment(wtFingerprint, "keep", 5, []segKey{{"a", 5}}, nil))
-	require.NoError(t, e.segment(wtFingerprint, "gone", 6, []segKey{{"b", 6}}, nil))
-	w, client := newDropFailWriter(t, e, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value"))
-	fields := e.dump()[e.keys.Meta()].Fields
-
-	err := w.dropUnlistedSegments(fields, map[string]struct{}{"keep": {}})
-	assert.ErrorIs(t, err, errChunkRejected, "a permanent error is refused without retry")
-	assert.Equal(t, 1, client.drops, "the drop is tried once")
-
-	d := e.dump()
-	assert.Contains(t, d, e.keys.SegmentKeys("gone")[1], "the keys of the unlisted segment are not deleted")
-	assert.Contains(t, d[e.keys.Meta()].Fields, e.keys.SegmentCursorField("gone"), "its cursor is not deleted")
-}
-
-// A dropped segment loses its in-memory group state (skipped names and whole-group freeze) together with its Redis
-// keys; a segment that is still listed keeps its group state
-func TestDropUnlistedSegmentsPrunesGroupState(t *testing.T) {
-	e := newScriptEnv(t)
-	require.NoError(t, e.segment(wtFingerprint, "keep", 5, []segKey{{"a", 5}}, nil))
-	require.NoError(t, e.segment(wtFingerprint, "gone", 6, []segKey{{"b", 6}}, nil))
-	w, err := NewWriter(e.client, e.keys, wtFingerprint, wtOptions(), &wtLogger{})
-	require.NoError(t, err)
-	t.Cleanup(w.Stop)
-	goneField := e.keys.SegmentCursorField("gone")
-	keepField := e.keys.SegmentCursorField("keep")
-	w.freezeOf(goneField).addSkip("b", wtOptions().MaxPendingChanges)
-	w.freezeOf(keepField).addSkip("a", wtOptions().MaxPendingChanges)
-	fields := e.dump()[e.keys.Meta()].Fields
-
-	require.NoError(t, w.dropUnlistedSegments(fields, map[string]struct{}{"keep": {}}))
-
-	assert.NotContains(t, w.groups, goneField, "the dropped segment no longer keeps group state")
-	assert.Contains(t, w.groups, keepField, "a listed segment keeps its group state")
-	assert.Contains(t, w.groups[keepField].names, "a")
+	assert.Contains(t, e.dump(), e.keys.SegmentKeys("gone")[1], "nothing is deleted")
 }
 
 // An empty source (nothing listed, no change number) is no evidence of removal, so a resync against it keeps
@@ -1454,43 +1340,6 @@ func TestRepairBeforeEveryRewriteSurvivesFailedRewrite(t *testing.T) {
 	assert.NotContains(t, e.dump(), e.keys.SegmentKeys("s")[1], "the old keys went with the repair")
 }
 
-// A purge removes tombstones the source still lists, so the tombstone count no longer matches and the next resync
-// rewrites the segment once. The rewrite writes the tombstones again, so the resync after it finds the counts equal and
-// writes nothing: the mismatch is not a loop.
-func TestResyncAfterPurgeRewritesOnceThenSettles(t *testing.T) {
-	e := newScriptEnv(t)
-	require.NoError(t, e.segment(wtFingerprint, "s", 5, []segKey{{"a", 5}}, []segKey{{"r", 5}}))
-	time.Sleep(5 * time.Millisecond)
-	opts := wtOptions()
-	opts.Retention = time.Millisecond
-	rec := &recordingClient{PrefixedRedisClient: e.client}
-	w, err := NewWriter(rec, e.keys, wtFingerprint, opts, &wtLogger{})
-	require.NoError(t, err)
-	t.Cleanup(w.Stop)
-	field := e.keys.SegmentCursorField("s")
-	tombstones := e.keys.SegmentKeys("s")[2]
-
-	require.NoError(t, w.purge(map[string]string{field: "5"}))
-	require.NotContains(t, e.dump(), tombstones, "the purge removed the tombstone the source still lists")
-
-	seg := SegmentState{Name: "s", Active: map[string]int64{"a": 5}, Removed: map[string]int64{"r": 5}, ChangeNumber: 5}
-	segmentWrites := func() int {
-		n := 0
-		for _, c := range rec.recorded() {
-			if c.script == SegmentScript {
-				n++
-			}
-		}
-		return n
-	}
-	require.NoError(t, w.resyncSegment(seg, e.dump()[e.keys.Meta()].Fields))
-	assert.Equal(t, 1, segmentWrites(), "the first resync after the purge rewrites the segment")
-	assert.Equal(t, map[string]float64{"r": 5}, e.dump()[tombstones].Scores, "the tombstone is back")
-
-	require.NoError(t, w.resyncSegment(seg, e.dump()[e.keys.Meta()].Fields))
-	assert.Equal(t, 1, segmentWrites(), "the next resync finds the counts equal and writes nothing")
-}
-
 // partialSegSource lists its segments in order and fails once, after the first segment was visited
 type partialSegSource struct {
 	segs   []SegmentState
@@ -1545,8 +1394,260 @@ func TestResyncSegmentStreamRetrySkipsFinishedSegments(t *testing.T) {
 	assert.Equal(t, map[string]float64{"k": 6}, d[e.keys.SegmentKeys("b")[1]].Scores)
 }
 
+// FME-22637: a flag Redis holds above the source cursor was written by a writer that is ahead of this source, so
+// the resync must not tombstone it, whatever the source lists.
+func TestResyncKeepsFlagNewerThanSourceCursor(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.flags(wtFingerprint, 300, ent{"G", 300, false, `{"name":"G","changeNumber":300,"status":"ACTIVE"}`}))
+	w, log := newRealWriter(t, e, wtOptions())
+	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("keep", 250, "ACTIVE")}, flagsCn: 250}
+
+	require.NoError(t, w.resync(src))
+
+	d := e.dump()
+	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "G", "G is not tombstoned")
+	assert.Equal(t, float64(300), d[e.keys.FlagKeys()[2]].Scores["G"], "G keeps its change number")
+	assert.Contains(t, d[e.keys.FlagKeys()[1]].Fields, "G", "G stays in the flag data")
+	assert.Contains(t, log.infoText(), "1 stored flags are newer than the source cursor 250", "the skip count is logged at Info")
+}
+
+// FME-22637: the same guard for rule-based segments
+func TestResyncKeepsRuleBasedSegmentNewerThanSourceCursor(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.rbs(wtFingerprint, 300, ent{"R", 300, false, `{"name":"R","changeNumber":300,"status":"ACTIVE"}`}))
+	w, log := newRealWriter(t, e, wtOptions())
+	src := &wtSource{rbs: []dtos.RuleBasedSegmentDTO{{Name: "keep", ChangeNumber: 250, Status: "ACTIVE"}}, rbsCn: 250}
+
+	require.NoError(t, w.resync(src))
+
+	d := e.dump()
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "R", "R is not tombstoned")
+	assert.Equal(t, float64(300), d[e.keys.RuleBasedSegmentKeys()[2]].Scores["R"])
+	assert.Contains(t, log.infoText(), "1 stored rule-based segments are newer than the source cursor 250")
+}
+
+// FME-22637: an entity at or below the source cursor that the source does not list is still tombstoned
+func TestResyncStillTombstonesEntitiesBelowSourceCursor(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.flags(wtFingerprint, 200, ent{"old", 200, false, `{"name":"old","changeNumber":200,"status":"ACTIVE"}`}))
+	require.NoError(t, e.rbs(wtFingerprint, 200, ent{"rold", 200, false, `{"name":"rold","changeNumber":200,"status":"ACTIVE"}`}))
+	w, log := newRealWriter(t, e, wtOptions())
+	src := &wtSource{
+		flags: []dtos.SplitDTO{wtFlag("keep", 250, "ACTIVE")}, flagsCn: 250,
+		rbs: []dtos.RuleBasedSegmentDTO{{Name: "rkeep", ChangeNumber: 250, Status: "ACTIVE"}}, rbsCn: 250,
+	}
+
+	require.NoError(t, w.resync(src))
+
+	d := e.dump()
+	assert.Equal(t, float64(250), d[e.keys.FlagKeys()[2]].Scores["old"], "tombstone at the source cursor")
+	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "old")
+	assert.Contains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rold")
+	assert.NotContains(t, log.infoText(), "newer than the source cursor", "nothing was skipped")
+}
+
+// FME-22637: the boundary is strict. A stored entity exactly at the source cursor is not newer than it, so it is
+// tombstoned as before; one change number above is kept.
+func TestResyncTombstonesEntitiesExactlyAtSourceCursor(t *testing.T) {
+	e := newScriptEnv(t)
+	body := func(name string, cn int64) string {
+		return fmt.Sprintf(`{"name":%q,"changeNumber":%d,"status":"ACTIVE"}`, name, cn)
+	}
+	require.NoError(t, e.flags(wtFingerprint, 251, ent{"at", 250, false, body("at", 250)}, ent{"above", 251, false, body("above", 251)}))
+	require.NoError(t, e.rbs(wtFingerprint, 251, ent{"rat", 250, false, body("rat", 250)}, ent{"rabove", 251, false, body("rabove", 251)}))
+	w, _ := newRealWriter(t, e, wtOptions())
+	src := &wtSource{
+		flags: []dtos.SplitDTO{wtFlag("keep", 250, "ACTIVE")}, flagsCn: 250,
+		rbs: []dtos.RuleBasedSegmentDTO{{Name: "rkeep", ChangeNumber: 250, Status: "ACTIVE"}}, rbsCn: 250,
+	}
+
+	require.NoError(t, w.resync(src))
+
+	d := e.dump()
+	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "at", "a flag at the cursor is tombstoned")
+	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "above", "a flag above the cursor is kept")
+	assert.Contains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rat")
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rabove")
+}
+
+// FME-22637: both flag cursors are equal, and a newer rule-based segment in Redis references segment S, whose own cursor
+// is above them. The local source does not list S, but a resync never deletes a segment for that reason: S survives
+// while the listed T is updated.
+func TestResyncKeepsUnlistedSegmentWithEqualFlagCursors(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.flags(wtFingerprint, 300))
+	require.NoError(t, e.rbs(wtFingerprint, 300))
+	require.NoError(t, e.segment(wtFingerprint, "S", 400, []segKey{{"a", 400}}, nil))
+	require.NoError(t, e.segment(wtFingerprint, "T", 100, []segKey{{"t0", 100}}, nil))
+	w, _ := newRealWriter(t, e, wtOptions())
+	src := &wtSource{
+		flags: []dtos.SplitDTO{wtFlag("keep", 300, "ACTIVE")}, flagsCn: 300, rbsCn: 300,
+		segs: []SegmentState{{Name: "T", Active: map[string]int64{"t0": 100, "t1": 200}, ChangeNumber: 200}},
+	}
+
+	require.NoError(t, w.resync(src))
+
+	d := e.dump()
+	assert.Equal(t, "400", d[e.keys.Meta()].Fields[e.keys.SegmentCursorField("S")], "S keeps its cursor")
+	assert.Equal(t, map[string]float64{"a": 400}, d[e.keys.SegmentKeys("S")[1]].Scores, "S keeps its keys")
+	assert.Equal(t, "200", d[e.keys.Meta()].Fields[e.keys.SegmentCursorField("T")], "T is updated")
+	assert.Equal(t, map[string]float64{"t0": 100, "t1": 200}, d[e.keys.SegmentKeys("T")[1]].Scores)
+}
+
+// FME-22637: an empty local segment list is not evidence of anything either
+func TestResyncEmptySegmentListKeepsRedisSegments(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.flags(wtFingerprint, 300))
+	require.NoError(t, e.segment(wtFingerprint, "S", 400, []segKey{{"a", 400}}, nil))
+	w, _ := newRealWriter(t, e, wtOptions())
+	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("keep", 300, "ACTIVE")}, flagsCn: 300}
+
+	require.NoError(t, w.resync(src))
+
+	d := e.dump()
+	assert.Equal(t, "400", d[e.keys.Meta()].Fields[e.keys.SegmentCursorField("S")])
+	assert.Contains(t, d, e.keys.SegmentKeys("S")[1])
+}
+
+// seedAheadSegment puts segment S in Redis at cursor 300 with three active keys and returns a local state that is
+// older (cursor 250) and holds one key, so counts differ and the cursor is strictly lower than Redis.
+func seedAheadSegment(t *testing.T, e *scriptEnv) SegmentState {
+	t.Helper()
+	require.NoError(t, e.segment(wtFingerprint, "S", 300, []segKey{{"a", 300}, {"b", 300}, {"c", 300}}, nil))
+	return SegmentState{Name: "S", Active: map[string]int64{"a": 250}, ChangeNumber: 250}
+}
+
+func assertSegmentUntouched(t *testing.T, e *scriptEnv) {
+	t.Helper()
+	d := e.dump()
+	assert.Equal(t, map[string]float64{"a": 300, "b": 300, "c": 300}, d[e.keys.SegmentKeys("S")[1]].Scores, "the newer keys stay")
+	assert.Equal(t, "300", d[e.keys.Meta()].Fields[e.keys.SegmentCursorField("S")], "the newer cursor stays")
+}
+
+// FME-22637: a listed segment that Redis holds at a higher cursor is never deleted and rewritten from older local state
+func TestResyncDoesNotRollBackSegmentWhenRedisIsAhead(t *testing.T) {
+	e := newScriptEnv(t)
+	local := seedAheadSegment(t, e)
+	w, log := newRealWriter(t, e, wtOptions())
+	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("keep", 250, "ACTIVE")}, flagsCn: 250, segs: []SegmentState{local}}
+
+	require.NoError(t, w.resync(src))
+
+	assertSegmentUntouched(t, e)
+	assert.Contains(t, log.infoText(), "1 segments are ahead in Redis of the local state", "one aggregated Info line")
+}
+
+// FME-22637: the in-pass cursor must not drop to the source value after a skip, or a retry of the source stream
+// (which revisits the segment with the same fields map) would see a "current" cursor with other counts and rewrite
+func TestResyncSegmentRetryKeepsObservedCursor(t *testing.T) {
+	e := newScriptEnv(t)
+	local := seedAheadSegment(t, e)
+	w, log := newRealWriter(t, e, wtOptions())
+	fields := e.dump()[e.keys.Meta()].Fields
+
+	require.NoError(t, w.resyncSegment(local, fields))
+	assert.Equal(t, "300", fields[e.keys.SegmentCursorField("S")], "the observed cursor is kept after a skip")
+	require.NoError(t, w.resyncSegment(local, fields), "the retry revisits the segment")
+
+	assertSegmentUntouched(t, e)
+	assert.Empty(t, log.warnText(), "a segment that is ahead but not frozen only counts in the Info summary")
+}
+
+// FME-22637: a group that a dropped write froze is rewritten even when Redis looks current, but not when Redis is ahead
+func TestResyncFrozenSegmentNotRewrittenWhenRedisIsAhead(t *testing.T) {
+	e := newScriptEnv(t)
+	local := seedAheadSegment(t, e)
+	w, log := newRealWriter(t, e, wtOptions())
+	w.freezeOf(e.keys.SegmentCursorField("S")).freezeWhole()
+	fields := e.dump()[e.keys.Meta()].Fields
+
+	require.NoError(t, w.resyncSegment(local, fields))
+
+	assertSegmentUntouched(t, e)
+	assert.True(t, w.freezeOf(e.keys.SegmentCursorField("S")).whole, "the freeze stays, so a caught-up resync repairs the lost write")
+	assert.True(t, w.skipsSeen, "the pass left a frozen group unrepaired, so it must not clear the overflow state")
+	g := w.freezeOf(e.keys.SegmentCursorField("S"))
+	assert.True(t, g.ahead, "the pass records that a live write at the Redis cursor repairs the group")
+	assert.Equal(t, int64(300), g.aheadOf)
+	assert.Contains(t, log.warnText(), `segment "S" stays frozen, Redis cursor 300 is ahead of the source cursor 250;`, "the log names the segment and both cursors")
+}
+
+// FME-22637: a segment tombstone is never purged in Redis, by the inline expiry of a later write or by the purge
+// pass. Both segments get a removal older than the retention and a later addition. A boot from Redis then reads the
+// removal and the cursor, which is what Bolt serves for a "since" before the removal.
+func TestSegmentTombstonesSurviveBothPurgePaths(t *testing.T) {
+	e := newScriptEnv(t)
+	flag := rdFlagWithSegments("f", 10, "inline", "purged")
+	raw, err := json.Marshal(flag)
+	require.NoError(t, err)
+	require.NoError(t, e.flags(testFp, 10, ent{"f", 10, false, string(raw)}))
+	for _, name := range []string{"inline", "purged"} {
+		require.NoError(t, e.segmentWithRetention(testFp, testLongRetention, name, 5, []segKey{{"kept", 3}}, []segKey{{"old", 5}}))
+	}
+	base := updatedAt(t, e.dump(), e.keys.Meta())
+	e.advanceClock(t, base, func() error {
+		return e.segmentWithRetention(testFp, testLongRetention, "inline", 5, nil, nil)
+	})
+
+	// inline path: a later addition with a retention of 1 ms would expire the older tombstone
+	require.NoError(t, e.segmentWithRetention(testFp, 1, "inline", 9, []segKey{{"later", 9}}, nil))
+	// purge path: a writer with a retention of 1 ms
+	require.NoError(t, e.segmentWithRetention(testFp, testLongRetention, "purged", 9, []segKey{{"later", 9}}, nil))
+	opts := wtOptions()
+	opts.Retention = time.Millisecond
+	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+	require.NoError(t, w.purge())
+
+	d := e.dump()
+	for _, name := range []string{"inline", "purged"} {
+		sk := e.keys.SegmentKeys(name)
+		assert.Equal(t, map[string]float64{"old": 5}, d[sk[2]].Scores, name+": the tombstone survives")
+		assert.Contains(t, d[sk[3]].Scores, "old", name+": its removal clock entry survives")
+	}
+
+	rc, err := NewReadClient(&config.RedisConfig{Host: "localhost", Port: 6379, Network: "tcp", Prefix: e.prefix})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rc.Close() })
+	rkeys, err := NewKeys(rc.Prefix(), "test-api-key", "")
+	require.NoError(t, err)
+	reader, err := NewReader(rc, rkeys, testFp)
+	require.NoError(t, err)
+	segs := map[string]SegmentState{}
+	state, err := reader.Read(context.Background(), func(s SegmentState) error { segs[s.Name] = s; return nil })
+	require.NoError(t, err)
+	require.Equal(t, BootValid, state.Status, state.Reason)
+	for _, name := range []string{"inline", "purged"} {
+		assert.Equal(t, map[string]int64{"old": 5}, segs[name].Removed, name+": boot reads the removal")
+		assert.Equal(t, map[string]int64{"kept": 3, "later": 9}, segs[name].Active)
+		assert.Equal(t, int64(9), state.SegmentCursors[name], name+": the cursor matches the last change")
+	}
+}
+
+// FME-22637: flag and rule-based segment tombstones still expire (retention 168h by default); only segments stopped
+func TestFlagAndRuleBasedSegmentTombstonesStillExpire(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.flags(testFp, 5, ent{"f", 5, true, `{"name":"f","changeNumber":5,"status":"ARCHIVED"}`}))
+	require.NoError(t, e.rbs(testFp, 5, ent{"r", 5, true, `{"name":"r","changeNumber":5,"status":"ARCHIVED"}`}))
+	base := updatedAt(t, e.dump(), e.keys.Meta())
+	e.advanceClock(t, base, func() error { return e.flags(testFp, 5) })
+	opts := wtOptions()
+	opts.Retention = time.Millisecond
+	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+
+	require.NoError(t, w.purge())
+
+	d := e.dump()
+	assert.NotContains(t, d, e.keys.FlagKeys()[3], "the flag tombstone expired")
+	assert.NotContains(t, d, e.keys.RuleBasedSegmentKeys()[3], "the rule-based segment tombstone expired")
+}
+
 // F3-04: a flag Redis holds but the source does not list is tombstoned at the source cursor, so a restored proxy that
-// serves "since N" with N below the cursor reports the removal. A stored change number above the cursor is kept.
+// serves "since N" with N below the cursor reports the removal. A stored change number above the cursor is kept live
+// (FME-22637).
 func TestResyncTombstonesRedisOnlyEntitiesAtSourceCursor(t *testing.T) {
 	e := newScriptEnv(t)
 	json := func(name string, cn int64) string {
@@ -1566,7 +1667,7 @@ func TestResyncTombstonesRedisOnlyEntitiesAtSourceCursor(t *testing.T) {
 	assert.Equal(t, float64(150), d[e.keys.FlagKeys()[2]].Scores["gone"], "tombstone at the source cursor")
 	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "gone")
 	assert.Equal(t, float64(200), d[e.keys.FlagKeys()[2]].Scores["ahead"], "a stored change number above the cursor is kept")
-	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "ahead")
+	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "ahead", "and it is not tombstoned")
 	assert.Equal(t, float64(150), d[e.keys.RuleBasedSegmentKeys()[2]].Scores["rgone"])
 	assert.Contains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rgone")
 }
@@ -1585,45 +1686,6 @@ func TestResyncEmptySourceLogsSkippedRemovals(t *testing.T) {
 	text := log.infoText()
 	assert.Contains(t, text, "1 stored flags are kept", text)
 	assert.Contains(t, text, "1 stored rule-based segments are kept", text)
-	assert.Contains(t, text, "2 stored segments are kept", text)
-}
-
-// dropNthClient lets the first n SegmentDropScript calls through and fails the rest with a permanent error
-type dropNthClient struct {
-	*redis.PrefixedRedisClient
-	pass  int
-	drops int
-}
-
-func (c *dropNthClient) Eval(script string, keys []string, args ...interface{}) error {
-	if script == SegmentDropScript {
-		c.drops++
-		if c.drops > c.pass {
-			return errors.New("NOPERM no permission")
-		}
-	}
-	return c.PrefixedRedisClient.Eval(script, keys, args...)
-}
-
-// F3-12: every drop is logged, and a failure names how many segments were dropped before it
-func TestDropUnlistedSegmentsLogsDropsAndCountsOnError(t *testing.T) {
-	e := newScriptEnv(t)
-	for _, n := range []string{"keep", "g1", "g2"} {
-		require.NoError(t, e.segment(wtFingerprint, n, 5, []segKey{{"a", 5}}, nil))
-	}
-	client := &dropNthClient{PrefixedRedisClient: e.client, pass: 1}
-	log := &wtLogger{}
-	w, err := NewWriter(client, e.keys, wtFingerprint, wtOptions(), log)
-	require.NoError(t, err)
-	t.Cleanup(w.Stop)
-	fields := e.dump()[e.keys.Meta()].Fields
-
-	err = w.dropUnlistedSegments(fields, map[string]struct{}{"keep": {}})
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "1 segments dropped before", "the error names the count")
-	assert.Contains(t, log.infoText(), `dropped segment "g1"`, "names come in sorted order")
-	assert.NotContains(t, log.infoText(), `"g2"`)
 }
 
 // F3-11: the exported repair refuses to run while the worker runs, so it can not interleave with a live segment write
@@ -1689,4 +1751,66 @@ func TestReAddedThenRemovedEntitiesGetAFreshRemovalTime(t *testing.T) {
 	last := e.dump()
 	assert.Greater(t, last[fk[3]].Scores["f"], flagT1, "the second removal of a flag gets a new removal time")
 	assert.Greater(t, last[rk[3]].Scores["r"], rbsT1, "the second removal of a rule-based segment gets a new removal time")
+}
+
+// FME-22637: sourceReachedAhead fires once for a live segment write at or above the recorded Redis cursor
+func TestSourceReachedAheadFiresOnceAtTheRecordedCursor(t *testing.T) {
+	e := newScriptEnv(t)
+	w, _ := newRealWriter(t, e, wtOptions())
+	g := w.freezeOf(e.keys.SegmentCursorField("S"))
+	g.ahead, g.aheadOf = true, 300
+
+	assert.False(t, w.sourceReachedAhead(nil))
+	assert.False(t, w.sourceReachedAhead(&change{kind: kindFlags, cn: 400}), "only segment writes count")
+	assert.False(t, w.sourceReachedAhead(&change{kind: kindSegment, segment: "other", cn: 400}), "another segment")
+	assert.False(t, w.sourceReachedAhead(&change{kind: kindSegment, segment: "S", cn: 299}), "below the Redis cursor")
+	assert.True(t, w.sourceReachedAhead(&change{kind: kindSegment, segment: "S", cn: 300}))
+	assert.False(t, w.sourceReachedAhead(&change{kind: kindSegment, segment: "S", cn: 301}), "one write asks for one resync")
+}
+
+// FME-22637: a failed segment write restores the ahead mark that releaseGroup cleared
+func TestRestoreGroupKeepsAheadMark(t *testing.T) {
+	e := newScriptEnv(t)
+	w, _ := newRealWriter(t, e, wtOptions())
+	field := e.keys.SegmentCursorField("S")
+	g := w.freezeOf(field)
+	g.freezeWhole()
+	g.ahead, g.aheadOf = true, 300
+
+	released := w.releaseGroup(field)
+	assert.False(t, w.freezeOf(field).ahead)
+	w.restoreGroup(field, released)
+
+	assert.True(t, w.freezeOf(field).ahead)
+	assert.Equal(t, int64(300), w.freezeOf(field).aheadOf)
+}
+
+// FME-22637: a segment frozen while Redis is ahead is repaired by the resync that the first live write at the Redis
+// cursor requests, with no other trigger. A live write below that cursor requests nothing.
+func TestAheadFrozenSegmentRepairedWhenSourceCatchesUp(t *testing.T) {
+	e := newScriptEnv(t)
+	local := seedAheadSegment(t, e)
+	require.NoError(t, e.flags(wtFingerprint, 250))
+	w, _ := newRealWriter(t, e, wtOptions())
+	field := e.keys.SegmentCursorField("S")
+	w.freezeOf(field).freezeWhole()
+	state := &wtSource{flagsCn: 250, rbsCn: -1, segs: []SegmentState{local}}
+	src := newSegDoneSource(state)
+	require.NoError(t, w.Start(src))
+	src.wait(t)
+	wtWaitUntil(t, "the first pass to mark the group", func() bool { return src.passes.Load() >= 1 })
+	assertSegmentUntouched(t, e)
+
+	w.PutSegment("S", nil, nil, 280)
+	wtWaitUntil(t, "the write below the cursor", func() bool { return w.Status().PendingChanges == 0 })
+	assert.Equal(t, int32(1), src.passes.Load(), "a write below the Redis cursor requests no resync")
+
+	state.segs = []SegmentState{{Name: "S", Active: map[string]int64{"a": 300, "b": 300, "c": 300}, ChangeNumber: 300}}
+	w.PutSegment("S", nil, nil, 300)
+	wtWaitUntil(t, "the resync after the source caught up", func() bool { return src.passes.Load() >= 2 })
+	w.Stop()
+
+	assert.False(t, w.freezeOf(field).whole, "the repair releases the freeze")
+	assert.False(t, w.freezeOf(field).ahead)
+	assert.Equal(t, "300", e.dump()[e.keys.Meta()].Fields[field])
 }

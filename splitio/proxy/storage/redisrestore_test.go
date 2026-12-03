@@ -977,3 +977,37 @@ func benchFlagSized(i int) dtos.SplitDTO {
 	}}}}}
 	return d
 }
+
+// FME-22637: segment tombstones are never purged in Redis, so a boot state that carries an old removal serves the same
+// ChangesSince as a Bolt that applied the same changes, for a since before the removal (removal and till match).
+func TestRestoredSegmentTombstoneMatchesBoltChangesSince(t *testing.T) {
+	ref := newRestoreStores(t)
+	require.NoError(t, ref.segs.Update("seg", set.NewSet("kept", "old"), set.NewSet(), 2))
+	require.NoError(t, ref.segs.Update("seg", set.NewSet(), set.NewSet("old"), 5))
+	require.NoError(t, ref.segs.Update("seg", set.NewSet("later"), set.NewSet(), 9))
+
+	restored := newRestoreStores(t)
+	state := redisstate.BootState{
+		Status:         redisstate.BootValid,
+		SegmentCursors: map[string]int64{"seg": 9},
+		Segments: []redisstate.SegmentState{{
+			Name:         "seg",
+			Active:       map[string]int64{"kept": 2, "later": 9},
+			Removed:      map[string]int64{"old": 5},
+			ChangeNumber: 9,
+		}},
+	}
+	require.Nil(t, restoreFromRedisState(state, restored.splits, restored.rbs, restored.segs))
+	require.Nil(t, ApplyCommittedCursors(state, restored.splits, restored.rbs, restored.segs))
+
+	for _, since := range []int64{3, 4} {
+		want, err := ref.segs.ChangesSince("seg", since)
+		require.NoError(t, err)
+		got, err := restored.segs.ChangesSince("seg", since)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"old"}, got.Removed, "since %d: the removal is served", since)
+		assert.Equal(t, want.Removed, got.Removed, "since %d", since)
+		assert.ElementsMatch(t, want.Added, got.Added, "since %d", since)
+		assert.Equal(t, want.Till, got.Till, "since %d: till matches", since)
+	}
+}

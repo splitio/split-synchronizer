@@ -30,12 +30,28 @@ import (
 
 // stopWaitBound is the hard bound shutdown waits for the Redis writer to stop. It is the drain bound
 // plus one worst-case Redis call (dial, read and write timeouts for every attempt, the timeouts are in seconds)
-// plus a fixed margin, so a single hung Eval cannot exceed it.
+// plus a fixed margin, so a single hung Eval cannot exceed it. The writer client takes no context, so the bound
+// has to count the attempts go-redis really makes.
 func stopWaitBound(state pconf.RedisState, conn conf.Redis) time.Duration {
 	drain := time.Duration(state.StopTimeoutMs) * time.Millisecond
 	perCall := time.Duration(conn.DialTimeout+conn.ReadTimeout+conn.WriteTimeout) * time.Second
-	attempts := time.Duration(conn.MaxRetries + 1)
-	return drain + perCall*attempts + 5*time.Second
+	return drain + perCall*time.Duration(goRedisAttempts(conn.MaxRetries)) + 5*time.Second
+}
+
+// goRedisDefaultRetries is what go-redis uses for MaxRetries 0 (the setting is "unset", not "no retries")
+const goRedisDefaultRetries = 3
+
+// goRedisAttempts returns how many times go-redis tries one command for a MaxRetries setting: 0 means the default
+// of 3 retries, a negative value disables retries, and any other value n means n retries.
+func goRedisAttempts(maxRetries int) int {
+	switch {
+	case maxRetries == 0:
+		return goRedisDefaultRetries + 1
+	case maxRetries < 0:
+		return 1
+	default:
+		return maxRetries + 1
+	}
 }
 
 // stopRedisState stops the Redis writer on shutdown. Stop runs in its own goroutine so that a writer stuck on Redis
@@ -56,7 +72,7 @@ func stopRedisState(writer interface{ Stop() }, logger logging.LoggerInterface, 
 	case <-done:
 		return true
 	case <-timer.C:
-		logger.Warning(fmt.Sprintf("redis state writer did not stop within %s, continuing shutdown", timeout))
+		logger.Warning(fmt.Sprintf("redis state writer did not stop within %s, continuing shutdown; lease release was not confirmed, so a takeover may have to wait for the lease TTL", timeout))
 		return false
 	}
 }

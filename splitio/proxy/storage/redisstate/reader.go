@@ -519,7 +519,7 @@ func (r *Reader) currentSegmentCursor(ctx context.Context, field string) (int64,
 		return 0, err
 	}
 	if !got.found {
-		// SegmentDropScript removes the field, so a live writer can cause this: torn, not corrupt.
+		// SegmentDropScript or a reset removes the field, so a live writer can cause this: torn, not corrupt.
 		return 0, tornf("cursor %s disappeared while the segment was read", field)
 	}
 	return storedCursorOf(map[string]string{field: got.value}, field)

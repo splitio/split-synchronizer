@@ -1475,6 +1475,9 @@ func (w *Writer) run(source Source) {
 				w.RequestResync()
 			} else if refused {
 				w.scheduleRefusedResync()
+			} else if err == nil && w.sourceReachedAhead(j.change) {
+				// the source caught up with a segment a resync had to leave frozen, so the resync can repair it now
+				w.RequestResync()
 			} else if err == nil && resyncDrops >= maxResyncDrops {
 				// a live write got through, so Redis is back: the capped resync retries start again
 				resyncDrops = 0
@@ -1961,6 +1964,24 @@ type groupFreeze struct {
 	last    int64
 	hasLast bool
 	whole   bool
+	// ahead is set by a resync that left the frozen group alone because Redis held the segment above the source.
+	// aheadOf is that Redis cursor. A live write at or above it means the source caught up, so it asks for a resync.
+	ahead   bool
+	aheadOf int64
+}
+
+// sourceReachedAhead reports that a live write of a segment reached the Redis cursor a resync recorded while the group
+// was frozen. It clears the mark, so one write asks for one resync. Only the worker goroutine calls it.
+func (w *Writer) sourceReachedAhead(c *change) bool {
+	if c == nil || c.kind != kindSegment {
+		return false
+	}
+	g := w.freezeOf(w.keys.SegmentCursorField(c.segment))
+	if !g.ahead || c.cn < g.aheadOf {
+		return false
+	}
+	g.ahead = false
+	return true
 }
 
 // releaseGroup drops the skipped names and the whole-group freeze of the group that owns cursorField. A resync
@@ -1971,12 +1992,14 @@ func (w *Writer) releaseGroup(cursorField string) groupFreeze {
 	old := *g
 	g.names = map[string]struct{}{}
 	g.whole = false
+	g.ahead = false
 	return old
 }
 
 // restoreGroup merges the state returned by releaseGroup back into the group after a failed write
 func (w *Writer) restoreGroup(cursorField string, old groupFreeze) {
 	g := w.freezeOf(cursorField)
+	g.ahead, g.aheadOf = old.ahead, old.aheadOf
 	if old.whole {
 		g.names = map[string]struct{}{}
 		g.whole = true

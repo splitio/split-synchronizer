@@ -122,6 +122,30 @@ func addressServerName(opt *conf.Redis) string {
 	return ""
 }
 
+// verifyChainWithoutName returns a VerifyConnection callback that checks the server certificate chain against roots
+// (nil means the system roots) for server authentication, and ignores the host name. It is a VerifyConnection and not a
+// VerifyPeerCertificate callback because the latter does not run when a session is resumed.
+func verifyChainWithoutName(roots *x509.CertPool) func(tls.ConnectionState) error {
+	return func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return errors.New("the redis server presented no certificate")
+		}
+		intermediates := x509.NewCertPool()
+		for _, c := range state.PeerCertificates[1:] {
+			intermediates.AddCert(c)
+		}
+		_, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
+			Roots:         roots,
+			Intermediates: intermediates,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		})
+		if err != nil {
+			return fmt.Errorf("verifying the redis server certificate chain: %w", err)
+		}
+		return nil
+	}
+}
+
 // parseTLSConfig builds the TLS config; strict adds the TLS 1.2 floor and the sentinel/cluster server name default
 func parseTLSConfig(opt *conf.Redis, strict bool) (*tls.Config, error) {
 	if !opt.TLS {
@@ -155,6 +179,10 @@ func parseTLSConfig(opt *conf.Redis, strict bool) (*tls.Config, error) {
 	}
 
 	cfg.InsecureSkipVerify = opt.TLSSkipNameValidation
+	if strict && opt.TLSSkipNameValidation {
+		// InsecureSkipVerify also turns the chain check off, so the chain is verified here without a host name
+		cfg.VerifyConnection = verifyChainWithoutName(cfg.RootCAs)
+	}
 
 	if opt.TLSClientKey != "" && opt.TLSClientCertificate != "" {
 		certPair, err := tls.LoadX509KeyPair(

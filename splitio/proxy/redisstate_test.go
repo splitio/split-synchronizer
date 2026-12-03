@@ -699,6 +699,19 @@ func TestStopRedisStateTimeout(t *testing.T) {
 	assert.True(t, stopRedisState(writer, logger, 5*time.Second), "once Redis answers, the writer stops")
 }
 
+// FME-22637: with MaxRetries 0 the bound covers at least four attempts of every per-call timeout
+func TestStopWaitBoundCoversGoRedisDefaultRetries(t *testing.T) {
+	conn := conf.Redis{DialTimeout: 1, ReadTimeout: 2, WriteTimeout: 3, MaxRetries: 0}
+	perCall := time.Duration(conn.DialTimeout+conn.ReadTimeout+conn.WriteTimeout) * time.Second
+	assert.GreaterOrEqual(t, stopWaitBound(pconf.RedisState{}, conn), 4*perCall)
+}
+
+func TestGoRedisAttempts(t *testing.T) {
+	for retries, want := range map[int]int{-1: 1, 0: 4, 1: 2, 3: 4, 10: 11} {
+		assert.Equal(t, want, goRedisAttempts(retries), "MaxRetries %d", retries)
+	}
+}
+
 func TestStopWaitBound(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -707,13 +720,14 @@ func TestStopWaitBound(t *testing.T) {
 		want  time.Duration
 	}{
 		{
-			name:  "defaults with no retries",
+			// go-redis treats MaxRetries 0 as its default of 3 retries, so 4 attempts hit the socket timeouts
+			name:  "zero retries means the go-redis default of four attempts",
 			state: pconf.RedisState{StopTimeoutMs: 10000},
 			conn:  conf.Redis{DialTimeout: 5, ReadTimeout: 10, WriteTimeout: 5, MaxRetries: 0},
-			want:  35 * time.Second,
+			want:  10*time.Second + 4*20*time.Second + 5*time.Second,
 		},
 		{
-			name:  "two retries multiply the per-call timeouts",
+			name:  "two retries mean three attempts",
 			state: pconf.RedisState{StopTimeoutMs: 1000},
 			conn:  conf.Redis{DialTimeout: 1, ReadTimeout: 2, WriteTimeout: 3, MaxRetries: 2},
 			want:  24 * time.Second,
@@ -1128,3 +1142,111 @@ func TestSetupRedisStateUsesStateOptionsValidation(t *testing.T) {
 		})
 	}
 }
+
+// silentListener accepts connections and never replies, like a Redis that is up at the TCP level but hung
+func silentListener(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	var mtx sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mtx.Lock()
+			conns = append(conns, c)
+			mtx.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = l.Close() // the accept loop exits on the error
+		mtx.Lock()
+		defer mtx.Unlock()
+		for _, c := range conns {
+			_ = c.Close() // test teardown, nothing to report
+		}
+	})
+	return l.Addr().String()
+}
+
+// switchClient answers like a healthy Redis until armed, then delegates to the real client
+type switchClient struct {
+	*redis.PrefixedRedisClient
+	armed atomic.Bool
+}
+
+func (c *switchClient) Eval(script string, keys []string, args ...interface{}) error {
+	if !c.armed.Load() {
+		return nil
+	}
+	return c.PrefixedRedisClient.Eval(script, keys, args...)
+}
+
+func (c *switchClient) HGetAll(key string) (map[string]string, error) {
+	if !c.armed.Load() {
+		return map[string]string{}, nil
+	}
+	return c.PrefixedRedisClient.HGetAll(key)
+}
+
+// FME-22637: the production go-toolkit client against a Redis that accepts and never replies. Stop returns before
+// the bound, after more than one attempt (go-redis retries MaxRetries 0 three times), and the timeout Warning says the
+// lease stays.
+func TestStopReturnsBeforeBoundOnSilentRedis(t *testing.T) {
+	host, port, err := net.SplitHostPort(silentListener(t))
+	assert.NoError(t, err)
+	conn := conf.Redis{Host: host, DialTimeout: 1, ReadTimeout: 1, WriteTimeout: 1, MaxRetries: 0, PoolSize: 1}
+	logger := &warnLogger{LoggerInterface: logging.NewLogger(nil)}
+	// the same client type and options as commonredis.NewRedisClient, which would block on its startup PING here
+	wrapped, err := redis.NewClient(&redis.UniversalOptions{
+		Addrs:        []string{net.JoinHostPort(host, port)},
+		MaxRetries:   conn.MaxRetries,
+		PoolSize:     conn.PoolSize,
+		DialTimeout:  time.Duration(conn.DialTimeout) * time.Second,
+		ReadTimeout:  time.Duration(conn.ReadTimeout) * time.Second,
+		WriteTimeout: time.Duration(conn.WriteTimeout) * time.Second,
+	})
+	assert.NoError(t, err)
+	rc, err := redis.NewPrefixedRedisClient(wrapped, "")
+	assert.NoError(t, err)
+	client := &switchClient{PrefixedRedisClient: rc}
+
+	keys, err := redisstate.NewKeys("", "apikey-test", "")
+	assert.NoError(t, err)
+	writer, err := redisstate.NewWriter(client, keys, "fp-test", testWriterOptions(), logger)
+	assert.NoError(t, err)
+	assert.NoError(t, writer.Start(emptyRedisStateSource{}))
+	client.armed.Store(true)
+	writer.PutFlags([]dtos.SplitDTO{{Name: "silent-flag", ChangeNumber: 1}}, nil, 1)
+
+	bound := stopWaitBound(pconf.RedisState{StopTimeoutMs: 100}, conn)
+	start := time.Now()
+	stopped := stopRedisState(writer, logger, bound)
+	elapsed := time.Since(start)
+
+	assert.True(t, stopped, "Stop returns once the client gives up")
+	assert.Less(t, elapsed, bound)
+	assert.Greater(t, elapsed, 2*time.Second, "go-redis retried, so the bound has to count the retries")
+}
+
+// the timeout Warning names the unreleased lease, so an operator knows how long a takeover waits
+func TestStopRedisStateTimeoutWarnsAboutLease(t *testing.T) {
+	logger := &warnLogger{LoggerInterface: logging.NewLogger(nil)}
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+
+	assert.False(t, stopRedisState(stopFunc(func() { <-block }), logger, 20*time.Millisecond))
+
+	warnings := logger.warned()
+	if assert.Len(t, warnings, 1) {
+		assert.Contains(t, warnings[0], "lease release was not confirmed")
+		assert.Contains(t, warnings[0], "lease TTL")
+	}
+}
+
+type stopFunc func()
+
+func (f stopFunc) Stop() { f() }

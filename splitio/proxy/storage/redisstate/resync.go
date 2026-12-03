@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,7 +29,7 @@ type SegmentState struct {
 type Source interface {
 	Flags() ([]dtos.SplitDTO, int64, error)                        // all flags incl. ARCHIVED, and the flag cursor
 	RuleBasedSegments() ([]dtos.RuleBasedSegmentDTO, int64, error) // same for rule-based segments
-	Segments(visit func(SegmentState) error) error                 // one segment at a time
+	Segments(visit func(SegmentState) error) error                 // one segment at a time; Redis segments it does not list are kept
 }
 
 // missingCursor is the stored cursor assumed for a segment that Redis does not know or whose cursor is unparsable
@@ -40,6 +39,9 @@ const missingCursor = int64(-2)
 const maxPurgeIterations = 10000
 
 // resync rewrites the full local state into Redis: meta check, flags, rule-based segments, then segments one by one.
+// A segment that Redis holds and the source does not list is left alone: its cursor measures membership progress, not
+// deletion, and an orphan only costs Redis memory because a boot restores only the segments a flag or rule-based
+// segment references. Only an explicit fenced Reset clears segments.
 // The worker holds no mutex while it runs; every Source and client call goes through retry.
 func (w *Writer) resync(source Source) error {
 	epoch := w.overflowEpochOf()
@@ -74,7 +76,9 @@ func (w *Writer) resync(source Source) error {
 	var gone []dtos.SplitDTO
 	var goneSkipped []string
 	if !sourceEmpty(len(flags), flagsCn) {
-		gone, goneSkipped = w.unlistedFlags(storedFlags, flags, flagsCn)
+		var newer int
+		gone, goneSkipped, newer = w.unlistedFlags(storedFlags, flags, flagsCn)
+		w.logNewerThanCursor("flags", newer, flagsCn)
 	} else {
 		w.logSkippedRemovals("flags", len(storedFlags))
 	}
@@ -107,7 +111,9 @@ func (w *Writer) resync(source Source) error {
 	var goneRBS []dtos.RuleBasedSegmentDTO
 	var goneRBSSkipped []string
 	if !sourceEmpty(len(rbs), rbsCn) {
-		goneRBS, goneRBSSkipped = w.unlistedRuleBasedSegments(storedRBS, rbs, rbsCn)
+		var newer int
+		goneRBS, goneRBSSkipped, newer = w.unlistedRuleBasedSegments(storedRBS, rbs, rbsCn)
+		w.logNewerThanCursor("rule-based segments", newer, rbsCn)
 	} else {
 		w.logSkippedRemovals("rule-based segments", len(storedRBS))
 	}
@@ -120,12 +126,8 @@ func (w *Writer) resync(source Source) error {
 		return fmt.Errorf("writing rule-based segments: %w", err)
 	}
 
-	listed, err := w.resyncSegments(source, fields)
-	if err != nil {
+	if err := w.resyncSegments(source, fields); err != nil {
 		return fmt.Errorf("resyncing segments: %w", err)
-	}
-	if err := w.dropUnlistedSegments(fields, listed); err != nil {
-		return fmt.Errorf("dropping unlisted segments: %w", err)
 	}
 	w.clearOverflowIfUnchanged(epoch)
 	return nil
@@ -226,16 +228,24 @@ func (w *Writer) logSkippedRemovals(group string, count int) {
 	}
 }
 
-// unlistedFlags returns the stored flags the source does not list. Each gets the change number max(stored, cursor):
-// the removal happened at or before the source cursor, and a tombstone scored at a lower stored change number would be
-// missed by a client that already holds a newer one. An unreadable JSON is returned as a skip, so the cursor does not pass it.
-func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO, cursor int64) ([]dtos.SplitDTO, []string) {
+// logNewerThanCursor says that count stored entities of a group were left unchanged because their change number is above
+// the source cursor: another writer, ahead of this source, wrote them.
+func (w *Writer) logNewerThanCursor(group string, count int, cursor int64) {
+	if count > 0 {
+		w.logger.Info(fmt.Sprintf("redis state: %d stored %s are newer than the source cursor %d, they are left unchanged in Redis", count, group, cursor))
+	}
+}
+
+// unlistedFlags returns the stored flags the source does not list. Each gets the source cursor as change number:
+// the removal happened at or before it, and a tombstone scored at a lower stored change number would be
+// missed by a client that already holds a newer one. A stored flag above the cursor was written by a writer that is
+// ahead of this source, so it is not returned and only counted (newer): the script applies a removal at an equal change
+// number, so a tombstone would delete a live flag. An unreadable JSON is returned as a skip, so the cursor does not pass it.
+func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO, cursor int64) (out []dtos.SplitDTO, skipped []string, newer int) {
 	in := make(map[string]bool, len(listed))
 	for _, d := range listed {
 		in[d.Name] = true
 	}
-	var out []dtos.SplitDTO
-	var skipped []string
 	for name, raw := range stored {
 		if in[name] {
 			continue
@@ -246,21 +256,23 @@ func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO,
 			skipped = append(skipped, name)
 			continue
 		}
+		if d.ChangeNumber > cursor {
+			newer++
+			continue
+		}
 		d.Name = name
-		d.ChangeNumber = max(d.ChangeNumber, cursor)
+		d.ChangeNumber = cursor
 		out = append(out, d)
 	}
-	return out, skipped
+	return out, skipped, newer
 }
 
 // unlistedRuleBasedSegments is unlistedFlags for rule-based segments
-func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dtos.RuleBasedSegmentDTO, cursor int64) ([]dtos.RuleBasedSegmentDTO, []string) {
+func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dtos.RuleBasedSegmentDTO, cursor int64) (out []dtos.RuleBasedSegmentDTO, skipped []string, newer int) {
 	in := make(map[string]bool, len(listed))
 	for _, d := range listed {
 		in[d.Name] = true
 	}
-	var out []dtos.RuleBasedSegmentDTO
-	var skipped []string
 	for name, raw := range stored {
 		if in[name] {
 			continue
@@ -271,25 +283,35 @@ func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dt
 			skipped = append(skipped, name)
 			continue
 		}
+		if d.ChangeNumber > cursor {
+			newer++
+			continue
+		}
 		d.Name = name
-		d.ChangeNumber = max(d.ChangeNumber, cursor)
+		d.ChangeNumber = cursor
 		out = append(out, d)
 	}
-	return out, skipped
+	return out, skipped, newer
 }
 
 // resyncSegments streams the segments from the source. A segment whose stored cursor is already at or above the
 // source cursor is skipped. The first error from writing a segment stops the stream and is returned.
-func (w *Writer) resyncSegments(source Source, fields map[string]string) (map[string]struct{}, error) {
+func (w *Writer) resyncSegments(source Source, fields map[string]string) error {
 	var fatal error
-	var listed map[string]struct{}
+	ahead := map[string]struct{}{}
+	defer func() {
+		if len(ahead) > 0 {
+			w.logger.Info(fmt.Sprintf("redis state: %d segments are ahead in Redis of the local state, they are left unchanged", len(ahead)))
+		}
+	}()
 	err := w.retry("source segments read", func() error {
-		listed = map[string]struct{}{}
 		e := source.Segments(func(s SegmentState) error {
 			if fatal != nil {
 				return fatal
 			}
-			listed[s.Name] = struct{}{}
+			if segmentAhead(s, w.keys.SegmentCursorField(s.Name), fields) {
+				ahead[s.Name] = struct{}{}
+			}
 			fatal = w.resyncSegment(s, fields)
 			return fatal
 		})
@@ -302,51 +324,9 @@ func (w *Writer) resyncSegments(source Source, fields map[string]string) (map[st
 		return e
 	})
 	if fatal != nil {
-		return nil, fatal
+		return fatal
 	}
-	return listed, err
-}
-
-// dropUnlistedSegments deletes the segments the meta hash registers but the source did not list. The
-// names come from the meta read at the start of the pass, so no key scan is needed. It runs only after a complete stream.
-func (w *Writer) dropUnlistedSegments(fields map[string]string, listed map[string]struct{}) error {
-	if sourceEmpty(len(listed), 0) {
-		// an empty source is not evidence that the segments were removed; Reset clears them on a full boot
-		registered := 0
-		for field := range fields {
-			if name, ok := segmentNameOfCursorField(field); ok && validSegmentName(name) {
-				registered++
-			}
-		}
-		w.logSkippedRemovals("segments", registered)
-		return nil
-	}
-	dropped := 0
-	defer func() {
-		if dropped > 0 {
-			w.logger.Warning(fmt.Sprintf("redis state: deleted %d segments that are in Redis but not in the local state", dropped))
-		}
-	}()
-	for _, field := range slices.Sorted(maps.Keys(fields)) {
-		name, ok := segmentNameOfCursorField(field)
-		if !ok || !validSegmentName(name) {
-			continue
-		}
-		if _, ok := listed[name]; ok {
-			continue
-		}
-		err := w.retry("segment drop", func() error {
-			return w.writeEval(SegmentDropScript, append(w.keys.SegmentKeys(name), w.keys.Lease()), w.fingerprint, name, w.opts.Owner, w.opts.Token)
-		})
-		if err != nil {
-			return fmt.Errorf("deleting segment %q (%d segments dropped before): %w", name, dropped, err)
-		}
-		w.logger.Info(fmt.Sprintf("redis state: dropped segment %q, it is in Redis but not in the local state", name))
-		// the segment is gone from Redis, so its skipped names and whole-group freeze no longer apply
-		delete(w.groups, field)
-		dropped++
-	}
-	return nil
+	return err
 }
 
 // resyncSegment writes one segment unless Redis already holds it up to its change number, with a matching key
@@ -359,11 +339,22 @@ func (w *Writer) resyncSegment(s SegmentState, fields map[string]string) error {
 	field := w.keys.SegmentCursorField(s.Name)
 	released := w.releaseGroup(field)
 	frozen := released.whole || len(released.names) > 0
+	ahead := segmentAhead(s, field, fields)
 	err := w.syncSegment(s, field, fields, frozen)
+	if err == nil && ahead && frozen {
+		// the lost live write is not repaired, so the freeze stays until a source that caught up repairs it, and the
+		// pass must not clear the overflow state
+		w.restoreGroup(field, released)
+		w.skipsSeen = true
+		g := w.freezeOf(field)
+		g.ahead, g.aheadOf = true, storedCursor(fields, field)
+		w.logger.Warning(fmt.Sprintf("redis state: segment %q stays frozen, Redis cursor %d is ahead of the source cursor %d; the writer stays degraded until a live write reaches that cursor and a resync repairs it", s.Name, storedCursor(fields, field), s.ChangeNumber))
+	}
 	if err == nil {
 		if !w.freezeOf(field).whole {
-			// a retry of the stream sees this segment as current and only checks it, instead of rewriting it
-			fields[field] = strconv.FormatInt(s.ChangeNumber, 10)
+			// a retry of the stream sees this segment as current and only checks it, instead of rewriting it. A
+			// higher cursor that Redis holds is kept: lowering it to the source value would let the retry rewrite.
+			fields[field] = strconv.FormatInt(max(s.ChangeNumber, storedCursor(fields, field)), 10)
 		}
 	} else {
 		w.restoreGroup(field, released)
@@ -376,12 +367,21 @@ func (w *Writer) resyncSegment(s SegmentState, fields map[string]string) error {
 	return err
 }
 
-// syncSegment is the body of resyncSegment. A segment whose group a dropped write froze is rewritten even when Redis
+// segmentAhead reports that Redis holds the segment strictly above the source cursor (a faster writer, or this source is
+// behind). Every repair would replace newer state with older local state, so none runs, frozen group or not.
+func segmentAhead(s SegmentState, field string, fields map[string]string) bool {
+	return storedCursor(fields, field) > s.ChangeNumber
+}
+
+// syncSegment is the body of resyncSegment. A segment Redis holds above the source cursor is left alone. A segment whose group a dropped write froze is rewritten even when Redis
 // looks current, because the lost change may have swapped keys without changing the count. Every rewrite starts with
 // the repair call: the write only adds keys, so the keys Redis holds beyond the source (removed in the cloud while the
 // proxy was down) are deleted first, and the cursor is reset to -1 in the same call so no restart sees a current
 // cursor over a partial segment.
 func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]string, frozen bool) error {
+	if segmentAhead(s, field, fields) {
+		return nil
+	}
 	if !frozen && storedCursor(fields, field) >= s.ChangeNumber {
 		intact, err := w.segmentIntact(s)
 		if err != nil {
@@ -445,12 +445,12 @@ func (w *Writer) purgeBatch() int64 {
 	return int64(w.opts.PurgeBatch)
 }
 
-// purge removes the expired removal markers: the flag and rule-based segment removal indexes, then the tombstone
-// index of every segment named in meta (a -1 cursor still names the segment). Each index is purged in PurgeScript calls
-// of at most PurgeBatch entries, repeated while a call removed a full batch. It checks stopped() between calls and
-// returns errStopped when the writer stops first. A fingerprint mismatch returns ErrEnvironmentMismatch and deletes nothing.
-// It does not need a Source.
-func (w *Writer) purge(fields map[string]string) error {
+// purge removes the expired removal markers of the flag and rule-based segment removal indexes. Segment tombstones are
+// never purged: a boot from Redis must see every removal Bolt still serves, at the cost of Redis memory that grows
+// with removals. Each index is purged in PurgeScript calls of at most PurgeBatch entries, repeated while a call removed
+// a full batch. It checks stopped() between calls and returns errStopped when the writer stops first. A fingerprint
+// mismatch returns ErrEnvironmentMismatch and deletes nothing. It does not need a Source.
+func (w *Writer) purge() error {
 	batch := w.purgeBatch()
 	retention := w.opts.Retention.Milliseconds()
 	type target struct {
@@ -458,16 +458,6 @@ func (w *Writer) purge(fields map[string]string) error {
 		hasData string
 	}
 	targets := []target{{w.keys.FlagKeys(), "1"}, {w.keys.RuleBasedSegmentKeys(), "1"}}
-	names := []string{}
-	for field := range fields {
-		if name, ok := segmentNameOfCursorField(field); ok {
-			names = append(names, name)
-		}
-	}
-	slices.Sort(names)
-	for _, name := range names {
-		targets = append(targets, target{w.keys.SegmentKeys(name), "0"})
-	}
 	for _, t := range targets {
 		for iter := 1; ; iter++ {
 			if w.stopped() {
@@ -495,7 +485,7 @@ func (w *Writer) purge(fields map[string]string) error {
 	return nil
 }
 
-// startupPurge is the expiry pass at writer start and every purgeInterval: meta gives the fingerprint check and the segment names, then purge.
+// startupPurge is the expiry pass at writer start and every purgeInterval: meta gives the fingerprint check, then purge.
 // A purge that fails is logged and reruns at the next purge or start. It returns errStopped so the worker exits.
 func (w *Writer) startupPurge() error {
 	fields, err := w.readMeta()
@@ -510,7 +500,7 @@ func (w *Writer) startupPurge() error {
 		w.enterMismatch()
 		return ErrEnvironmentMismatch
 	}
-	err = w.purge(fields)
+	err = w.purge()
 	switch {
 	case errors.Is(err, errStopped):
 		w.logger.Info("redis state: expiry purge cut short by Stop, it reruns at the next purge or start")

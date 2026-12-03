@@ -71,7 +71,7 @@ type Redis struct {
 	TLS                   bool     `json:"enableTLS" s-cli:"redis-tls" s-def:"false" s-desc:"Use SSL/TLS for connecting to redis"`
 	TLSServerName         string   `json:"tlsServerName" s-cli:"redis-tls-server-name" s-def:"" s-desc:"Server name to use when validating a server public key"`
 	TLSCACertificates     []string `json:"caCertificates" s-cli:"redis-tls-ca-certs" s-def:"" s-desc:"Root CA certificates to connect to a redis server via SSL/TLS"`
-	TLSSkipNameValidation bool     `json:"tlsSkipNameValidation" s-cli:"redis-tls-skip-name-validation" s-def:"false" s-desc:"Blindly accept server's public key."`
+	TLSSkipNameValidation bool     `json:"tlsSkipNameValidation" s-cli:"redis-tls-skip-name-validation" s-def:"false" s-desc:"Skip server host name validation. Split-sync also skips certificate verification and accepts any certificate; split-proxy still verifies the chain against the configured CA certificates, or the system roots when none are set."`
 	TLSClientCertificate  string   `json:"tlsClientCertificate" s-cli:"redis-tls-client-certificate" s-def:"" s-desc:"Client certificate signed by a known CA"`
 	TLSClientKey          string   `json:"tlsClientKey" s-cli:"redis-tls-client-key" s-def:"" s-desc:"Client private key matching the certificate."`
 }

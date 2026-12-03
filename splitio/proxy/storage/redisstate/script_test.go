@@ -449,21 +449,21 @@ func TestSegmentHigherCnWinsLowerIgnored(t *testing.T) {
 	assert.Empty(t, d[sk[2]].Scores, "tombstone removed by the higher add")
 }
 
-func TestScriptSegmentTombstoneExpires(t *testing.T) {
+// segment tombstones never expire in Redis (FME-22637): a boot must see every removal that Bolt still serves
+func TestScriptSegmentTombstoneDoesNotExpire(t *testing.T) {
 	e := newScriptEnv(t)
 	sk := e.keys.SegmentKeys("s")
 
 	require.Nil(t, e.segmentWithRetention(testFp, testLongRetention, "s", 2, []segKey{{"keep", 1}}, []segKey{{"old", 2}}))
 	d := e.dump()
 	assert.Contains(t, d[sk[2]].Scores, "old")
-
-	require.Nil(t, e.segmentWithRetention(testFp, testLongRetention, "s", -1, nil, nil))
-	assert.Contains(t, e.dump()[sk[2]].Scores, "old", "kept under a long retention")
+	base := updatedAt(t, d, e.keys.Meta())
+	e.advanceClock(t, base, func() error { return e.segmentWithRetention(testFp, testLongRetention, "s", -1, nil, nil) })
 
 	require.Nil(t, e.segmentWithRetention(testFp, 0, "s", -1, nil, nil))
 	d = e.dump()
-	assert.NotContains(t, d, sk[2])
-	assert.NotContains(t, d, sk[3])
+	assert.Contains(t, d[sk[2]].Scores, "old", "kept even with a zero retention")
+	assert.Contains(t, d[sk[3]].Scores, "old")
 	assert.Contains(t, d[sk[1]].Scores, "keep")
 }
 
@@ -1045,7 +1045,7 @@ func TestPurgeRefusesForeignFingerprint(t *testing.T) {
 
 	w, werr := NewWriter(e.client, e.keys, "fp-B", wtOptions(), &wtLogger{})
 	require.NoError(t, werr)
-	assert.ErrorIs(t, w.purge(map[string]string{"seg.s.till": "1"}), ErrEnvironmentMismatch)
+	assert.ErrorIs(t, w.purge(), ErrEnvironmentMismatch)
 	assert.True(t, w.Status().EnvironmentMismatch)
 	assert.Equal(t, before, e.dump())
 }
@@ -1059,7 +1059,7 @@ func TestPurgeRunsWithoutSource(t *testing.T) {
 	opts.Retention = time.Millisecond
 	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
-	require.NoError(t, w.purge(map[string]string{}))
+	require.NoError(t, w.purge())
 
 	fk := e.keys.FlagKeys()
 	d := e.dump()
