@@ -104,6 +104,11 @@ func NewServer(options *Options) (*AdminServer, error) {
 		options.HcAppMonitor,
 		options.HcServicesMonitor,
 	)
+	// The unauthenticated health routes show the boot report only when Redis state is enabled (the writer exists), so
+	// their body is unchanged for every other proxy. Observability always carries the report.
+	if options.Storages.RedisState != nil {
+		healthcheckController.WithBootReport(options.Storages.BootReport)
+	}
 	healthcheckController.Register(router)
 
 	infoController := controllers.NewInfoController(options.Proxy, options.Runtime, options.FullConfig)

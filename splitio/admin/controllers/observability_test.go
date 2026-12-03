@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -241,6 +242,11 @@ func (f *fakeRedisStateReporter) Status() redisstate.Status {
 
 func proxyObservabilityBody(t *testing.T, redisState redisstate.StatusReporter) map[string]interface{} {
 	t.Helper()
+	return proxyObservabilityBodyWithBoot(t, redisState, nil)
+}
+
+func proxyObservabilityBodyWithBoot(t *testing.T, redisState redisstate.StatusReporter, boot redisstate.BootReporter) map[string]interface{} {
+	t.Helper()
 	logger := logging.NewLogger(nil)
 	extSplitStorage := &extMockSplitStorage{
 		&mocks.MockSplitStorage{
@@ -271,6 +277,7 @@ func proxyObservabilityBody(t *testing.T, redisState redisstate.StatusReporter) 
 		SegmentStorage:        oSegmentStorage,
 		LocalTelemetryStorage: storage.NewTimeslicedProxyEndpointTelemetry(storage.NewProxyTelemetryFacade(), 50, 5),
 		RedisState:            redisState,
+		BootReport:            boot,
 	}
 
 	ctrl, err := NewObservabilityController(true, logger, storages)
@@ -427,4 +434,35 @@ func TestProxyObservabilityTruncatesRedisStateError(t *testing.T) {
 			t.Errorf("lastError should keep the 199 ASCII bytes. Actual %d bytes", len(got))
 		}
 	})
+}
+
+func TestProxyObservabilityWithoutBootReportUnchanged(t *testing.T) {
+	result := proxyObservabilityBodyWithBoot(t, nil, nil)
+	if _, ok := result["bootReport"]; ok {
+		t.Error("bootReport should be absent without a boot report")
+	}
+	if len(result) != 5 {
+		t.Errorf("expected exactly 5 keys. Actual %d", len(result))
+	}
+}
+
+func TestProxyObservabilityIncludesBootReport(t *testing.T) {
+	holder := &redisstate.BootReportHolder{}
+	holder.Set(redisstate.BootReport{Source: "redis", Reason: "newer", SkippedSegments: 1, Flags: 4, RuleBasedSegments: 2, Segments: 3, BootDurationMs: 12})
+	holder.MarkInitialSyncComplete()
+	result := proxyObservabilityBodyWithBoot(t, &fakeRedisStateReporter{}, holder)
+
+	for _, key := range []string{"activeSplits", "activeSegments", "activeFlagSets", "proxyEndpointStats", "proxyEndpointStatsTotal", "redisState"} {
+		if _, ok := result[key]; !ok {
+			t.Errorf("existing key %s must stay", key)
+		}
+	}
+	report, ok := result["bootReport"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("bootReport should be an object. Actual %v", result["bootReport"])
+	}
+	want := map[string]interface{}{"source": "redis", "reason": "newer", "skippedSegments": 1.0, "flags": 4.0, "ruleBasedSegments": 2.0, "segments": 3.0, "bootDurationMs": 12.0, "initialSyncComplete": true}
+	if !reflect.DeepEqual(report, want) {
+		t.Errorf("bootReport = %v, want %v", report, want)
+	}
 }

@@ -899,11 +899,21 @@ func TestStartValidRedisBeatsBadSnapshotFile(t *testing.T) {
 // overrides the apikey/version/flagsets hash when non-empty, so a mismatching file can be written.
 func writeStartSnapshot(t *testing.T, cfg *pconf.Main, hash string) string {
 	t.Helper()
+	return writeStartSnapshotCN(t, cfg, hash, -1)
+}
+
+// writeStartSnapshotCN is writeStartSnapshot with one flag at change number cn (none when cn is negative), so the
+// snapshot change number can be compared with the redis flags.till.
+func writeStartSnapshotCN(t *testing.T, cfg *pconf.Main, hash string, cn int64) string {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "payload.db")
 	db, err := persistent.NewBoltWrapper(dbPath, nil)
 	if err != nil {
 		t.Fatalf("bolt payload: %v", err)
+	}
+	if cn >= 0 {
+		persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).Update([]dtos.SplitDTO{startTestFlag("snapFlag", cn)}, nil, cn)
 	}
 	if err := db.Discard(); err != nil {
 		t.Fatalf("close bolt payload: %v", err)
@@ -959,7 +969,7 @@ func countBootReads(t *testing.T) *atomic.Int32 {
 	return &opens
 }
 
-// Boot source order (D4): a usable snapshot file wins and redis is not read; an unusable file falls through to redis;
+// Boot source order: a usable snapshot file wins unless valid redis state has a newer flags.till; an unusable file falls through to redis;
 // with no usable file or redis state the proxy cold starts. Success paths block, so they run in a child process.
 func TestBootSourceOrder(t *testing.T) {
 	cases := []struct {
@@ -969,10 +979,13 @@ func TestBootSourceOrder(t *testing.T) {
 		wantSource string // expected boot source on success
 		wantFatal  bool
 	}{
-		{name: "valid_snapshot_valid_redis", seedRedis: true, snapshot: "valid", wantSource: "snapshotFile"},
+		// The empty snapshot has no flags (cn -1), so the seeded redis (flags.till 3) is newer; with cn 5 the snapshot wins.
+		{name: "valid_snapshot_valid_redis", seedRedis: true, snapshot: "valid", wantSource: "redis"},
+		{name: "newer_snapshot_valid_redis", seedRedis: true, snapshot: "newer", wantSource: "snapshotFile"},
 		{name: "valid_snapshot_no_redis", snapshot: "valid", wantSource: "snapshotFile"},
 		{name: "bad_snapshot_valid_redis", seedRedis: true, snapshot: "bad", wantSource: "redis"},
 		{name: "bad_snapshot_absent_redis", snapshot: "bad", wantFatal: true},
+		{name: "missing_snapshot_absent_redis", snapshot: "missing", wantSource: "cold"},
 		{name: "no_snapshot_valid_redis", seedRedis: true, wantSource: "redis"},
 		{name: "no_snapshot_absent_redis", wantSource: "cold"},
 	}
@@ -990,6 +1003,10 @@ func TestBootSourceOrder(t *testing.T) {
 			switch c.snapshot {
 			case "valid":
 				cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
+			case "newer":
+				cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 5)
+			case "missing":
+				cfg.Initialization.Snapshot = filepath.Join(t.TempDir(), "missing.snapshot")
 			case "bad":
 				cfg.Initialization.Snapshot = writeBadSnapshotFile(t)
 			}
@@ -1004,10 +1021,8 @@ func TestBootSourceOrder(t *testing.T) {
 			if !logger.has("source=" + c.wantSource) {
 				t.Errorf("expected boot source %s\nlogs:\n%s", c.wantSource, logger.dump())
 			}
+			// Redis is always read at least for its meta when it is enabled, and the snapshot no longer skips it.
 			wantOpens := int32(1)
-			if c.wantSource == "snapshotFile" {
-				wantOpens = 0
-			}
 			if got := opens.Load(); got != wantOpens {
 				t.Errorf("boot read opens = %d, want %d\nlogs:\n%s", got, wantOpens, logger.dump())
 			}
@@ -1046,7 +1061,7 @@ func TestBootOrderRedisDisabledUnchanged(t *testing.T) {
 		wantSrc  string
 	}{
 		{name: "valid_snapshot_boots", snapshot: "valid", wantSrc: "snapshotFile"},
-		{name: "hash_mismatch_only_warns", snapshot: "mismatch", wantLog: "does not match the provided one", wantSrc: "snapshotFile"},
+		{name: "hash_mismatch_only_warns", snapshot: "mismatch", wantLog: "does not match the provided one", wantSrc: "cold"},
 		{name: "cold_start", wantSrc: "cold"},
 	}
 	for _, c := range cases {
@@ -2109,4 +2124,233 @@ func TestWriterRoleTakeoverReconciles(t *testing.T) {
 	waitForRedisWriter(t, sup2)
 	waitForCondition(t, "the takeover resync to publish the new source cursor", func() bool { return cursor() == "20" })
 	assert.Equal(t, strconv.Itoa(fence1+1), fenceOf(), "the takeover must acquire exactly one new term")
+}
+
+// splitProxyTmpFiles lists the temporary snapshot copies the boot creates in dir.
+func splitProxyTmpFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "split.proxy.*.data"))
+	if err != nil {
+		t.Fatalf("glob tmp files: %v", err)
+	}
+	return matches
+}
+
+// writeGarbagePayloadSnapshot writes a snapshot that passes the header and hash checks but whose payload is not a
+// bolt database, so only the lazy change number peek fails on it.
+func writeGarbagePayloadSnapshot(t *testing.T, cfg *pconf.Main) string {
+	t.Helper()
+	hash := strconv.Itoa(int(util.HashAPIKey(cfg.Apikey + cfg.FlagSpecVersion + strings.Join(cfg.FlagSetsFilter, "::"))))
+	snap, err := snapshot.New(snapshot.Metadata{Version: 1, Storage: 1, Hash: hash, FlagSpecVersion: cfg.FlagSpecVersion}, []byte("garbage, not a bolt database"))
+	if err != nil {
+		t.Fatalf("snapshot.New: %v", err)
+	}
+	raw, err := snap.Encode()
+	if err != nil {
+		t.Fatalf("snapshot encode: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "garbage.snap")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatalf("write garbage snapshot: %v", err)
+	}
+	return path
+}
+
+// A snapshot at change number 1 loses to redis flags.till 3: the boot removes its temporary copy before it returns.
+// The success path blocks, so it runs in a child process.
+// This test pairs with TestBootSnapshotWinKeepsTmpFileForRealOpen: that test proves the same snapshot flow creates the
+// temporary copy (it is kept as the bolt db), so an empty directory here means the copy was removed, not never made.
+func TestBootRedisWinsRemovesSnapshotTmpFile(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 1)
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+	if !logger.has("source=redis") {
+		t.Fatalf("expected redis to win over snapshot cn 1\nlogs:\n%s", logger.dump())
+	}
+	if left := splitProxyTmpFiles(t, tmpDir); len(left) != 0 {
+		t.Errorf("redis won, but temporary snapshot copies remain: %v", left)
+	}
+}
+
+// A snapshot at change number 5 beats redis flags.till 3: the temporary copy is kept because the bolt store is opened
+// on it, so it must exist while the proxy runs. The success path blocks, so it runs in a child process.
+func TestBootSnapshotWinKeepsTmpFileForRealOpen(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 5)
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+	if !logger.has("source=snapshotFile") {
+		t.Fatalf("expected the snapshot file to win over redis flags.till 3\nlogs:\n%s", logger.dump())
+	}
+	if kept := splitProxyTmpFiles(t, tmpDir); len(kept) != 1 {
+		t.Errorf("the snapshot copy must stay as the bolt db while running, found %v", kept)
+	}
+}
+
+// Valid redis meta with a snapshot whose payload is not a bolt database: the peek open fails, the snapshot is marked
+// unusable and redis wins. The success path blocks, so it runs in a child process.
+func TestBootPeekOpenFailureWithUnusableRedisExits2(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	cfg.Initialization.Snapshot = writeGarbagePayloadSnapshot(t, cfg)
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+	if !logger.has("snapshot file is not usable, trying the redis state") {
+		t.Errorf("expected the peek failure to be logged\nlogs:\n%s", logger.dump())
+	}
+	if !logger.has("source=redis") {
+		t.Errorf("expected redis to win after the peek failure\nlogs:\n%s", logger.dump())
+	}
+	if left := splitProxyTmpFiles(t, tmpDir); len(left) != 0 {
+		t.Errorf("temporary snapshot copies remain: %v", left)
+	}
+}
+
+// Redis state written by another configuration (foreign fingerprint): the meta is not valid, so the peek never runs.
+// Start must not take the redis branch. The outcome is asserted as the code gives it.
+func TestBootPeekNotRunForForeignRedisWithGarbageSnapshot(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	seedCfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, seedCfg)
+
+	cfg := startTestConfig(t, startHealthyCloudURL(t), seedCfg.Storage.Redis.Connection.Prefix)
+	cfg.FlagSpecVersion = "1.3"
+	cfg.Initialization.Snapshot = writeGarbagePayloadSnapshot(t, cfg)
+
+	logger := &startTestLogger{}
+	err := start(logger, cfg)
+	if err == nil {
+		t.Fatalf("start must not succeed with a garbage snapshot payload and foreign redis state\nlogs:\n%s", logger.dump())
+	}
+	assertStartExit(t, err, common.ExitErrorDB, logger)
+	if !logger.has("belongs to another environment") {
+		t.Errorf("expected the redis state to be classified as foreign\nlogs:\n%s", logger.dump())
+	}
+	if logger.has("starting from redis state") {
+		t.Errorf("foreign redis state must not be used\nlogs:\n%s", logger.dump())
+	}
+	if left := splitProxyTmpFiles(t, tmpDir); len(left) != 0 {
+		t.Errorf("failed bolt open must not leave a temporary snapshot copy: %v", left)
+	}
+}
+
+// A temporary directory that does not exist makes the snapshot copy fail: the boot reports ExitErrorDB as an
+// InitializationError and does not fall through to redis.
+func TestBootSnapshotTmpWriteFailureIsInitError(t *testing.T) {
+	startRequireRedis(t)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 5)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-dir"))
+
+	logger := &startTestLogger{}
+	assertStartExit(t, start(logger, cfg), common.ExitErrorDB, logger)
+}
+
+// Valid snapshot with redis enabled but no redis state: the peek never runs, so the temporary copy failure on the
+// non-peek path must still be an InitializationError with ExitErrorDB.
+func TestBootSnapshotTmpWriteFailureWithoutPeekIsInitError(t *testing.T) {
+	startRequireRedis(t)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 5)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-dir"))
+
+	logger := &startTestLogger{}
+	assertStartExit(t, start(logger, cfg), common.ExitErrorDB, logger)
+}
+
+// force-fresh-startup never reads redis, so the meta peek and the redis read are both skipped. The snapshot
+// boots directly. The success path blocks, so it runs in a child process.
+func TestBootForceFreshSkipsMetaPeek(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 1)
+	cfg.Initialization.ForceFreshStartup = true
+	opens := countBootReads(t)
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+	if got := opens.Load(); got != 0 {
+		t.Errorf("force-fresh-startup must not open the boot read client, opens = %d", got)
+	}
+	if !logger.has("source=snapshotFile") {
+		t.Errorf("expected the snapshot file to boot\nlogs:\n%s", logger.dump())
+	}
+	// The snapshot is not peeked, but it is still copied to a temporary file that serves as the bolt db.
+	if kept := splitProxyTmpFiles(t, tmpDir); len(kept) != 1 {
+		t.Errorf("expected the snapshot copy to serve as the bolt db, found %v", kept)
+	}
+}
+
+// A garbage snapshot payload makes the lazy peek fail, and a valid redis meta with no entities makes the full redis
+// read unusable too. Nothing can be served, so start must return ExitInvalidConfiguration as an InitializationError.
+func TestBootPeekFailureThenRedisFullReadFailsExits2(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	keys, err := redisstate.NewKeys(cfg.Storage.Redis.Connection.Prefix, cfg.Apikey, cfg.Storage.Redis.Namespace)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	raw := goredis.NewClient(&goredis.Options{Addr: "localhost:6379"})
+	defer func() { _ = raw.Close() }()
+	fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
+	if err := raw.HSet(context.Background(), keys.Meta(),
+		redisstate.FingerprintField, fingerprint, keys.FlagCursorField(), "3").Err(); err != nil {
+		t.Fatalf("seed meta: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Del(context.Background(), keys.Meta()).Err() })
+	cfg.Initialization.Snapshot = writeGarbagePayloadSnapshot(t, cfg)
+
+	logger := &startTestLogger{}
+	assertStartExit(t, start(logger, cfg), common.ExitInvalidConfiguration, logger)
+	if !logger.has("snapshot file is not usable, trying the redis state") {
+		t.Errorf("expected the peek failure to be logged\nlogs:\n%s", logger.dump())
+	}
+	if !logger.has("redis state holds no entities") {
+		t.Errorf("expected the empty redis state to fall back\nlogs:\n%s", logger.dump())
+	}
 }

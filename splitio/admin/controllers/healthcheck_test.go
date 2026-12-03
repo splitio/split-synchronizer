@@ -5,6 +5,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -12,6 +13,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services/counter"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 )
 
 type monitorMock struct {
@@ -136,5 +138,55 @@ func TestDependenciesDegradedRedisKeepsApplicationHealthy(t *testing.T) {
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/application", nil))
 	if rec.Code != 200 {
 		t.Errorf("application status code should stay 200. Actual %d", rec.Code)
+	}
+}
+
+// bootReportFake is a fixed boot reporter.
+type bootReportFake struct{ report redisstate.BootReport }
+
+func (b bootReportFake) BootReport() redisstate.BootReport { return b.report }
+
+func healthBody(t *testing.T, ctrl *HealthCheckController, path string) (int, map[string]interface{}) {
+	t.Helper()
+	router := gin.New()
+	ctrl.Register(router)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	var raw map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	return rec.Code, raw
+}
+
+// TestHealthBodyAdditiveOnly compares each body with and without a boot report: only the redis key may differ, and
+// the status codes stay.
+func TestHealthBodyAdditiveOnly(t *testing.T) {
+	report := redisstate.BootReport{Source: "snapshotFile", Reason: "valid snapshot file", Flags: 2, Segments: 1, BootDurationMs: 5, InitialSyncComplete: true}
+	for _, healthy := range []bool{true, false} {
+		appHC := &monitorMock{statusCall: func() application.HealthDto {
+			return application.HealthDto{Healthy: healthy, Items: []application.ItemDto{{Name: "Splits", Healthy: healthy}}}
+		}}
+		deps := &services.MonitorImp{Counters: []counter.ServicesCounterInterface{degradedCounter{}}}
+
+		for _, path := range []string{"/health/application", "/health/dependencies"} {
+			plainCode, plain := healthBody(t, NewHealthCheckController(logging.NewLogger(nil), appHC, deps), path)
+			withCode, with := healthBody(t, NewHealthCheckController(logging.NewLogger(nil), appHC, deps).WithBootReport(bootReportFake{report}), path)
+
+			if plainCode != withCode {
+				t.Errorf("%s healthy=%v: status code changed from %d to %d", path, healthy, plainCode, withCode)
+			}
+			if _, ok := plain["redis"]; ok {
+				t.Errorf("%s: redis key must be absent without a boot report", path)
+			}
+			redis, ok := with["redis"].(map[string]interface{})
+			if !ok || redis["source"] != "snapshotFile" || redis["initialSyncComplete"] != true || redis["flags"] != 2.0 {
+				t.Errorf("%s: redis object = %v", path, with["redis"])
+			}
+			delete(with, "redis")
+			if !reflect.DeepEqual(plain, with) {
+				t.Errorf("%s: existing keys changed: %v vs %v", path, plain, with)
+			}
+		}
 	}
 }

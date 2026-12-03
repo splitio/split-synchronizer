@@ -32,4 +32,6 @@ type Storages struct {
 	RuleBasedSegmentsStorage storage.RuleBasedSegmentsStorage
 	// RedisState is nil unless the proxy writes its state to Redis
 	RedisState redisstate.StatusReporter
+	// BootReport is nil when the process does not report its boot (split-sync, offline)
+	BootReport redisstate.BootReporter
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -1094,4 +1095,88 @@ func TestReader_RuleBasedSegmentMatcherDoesNotSkipSegments(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, BootValid, state.Status)
 	assert.Empty(t, state.SkippedSegments)
+}
+
+func TestReadMetaStatuses(t *testing.T) {
+	cases := []struct {
+		name       string
+		meta       func(k Keys) map[string]string
+		wantStatus BootStatus
+		wantCursor int64
+	}{
+		{"absent", func(Keys) map[string]string { return nil }, BootAbsent, -1},
+		{"no fingerprint", func(k Keys) map[string]string { return map[string]string{k.FlagCursorField(): "10"} }, BootCorrupt, -1},
+		{"foreign", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: "other", k.FlagCursorField(): "10"}
+		}, BootForeign, -1},
+		{"unparsable flag cursor", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "abc"}
+		}, BootCorrupt, -1},
+		{"unparsable rule-based segment cursor", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", k.RuleBasedSegmentCursorField(): "x"}
+		}, BootCorrupt, -1},
+		{"valid", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10"}
+		}, BootValid, 10},
+		{"valid without flag cursor", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.RuleBasedSegmentCursorField(): "5"}
+		}, BootValid, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRdFixture(t)
+			if m := tc.meta(s.keys); m != nil {
+				s.hash(s.keys.Meta(), m)
+			}
+			got, err := s.reader().ReadMeta(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStatus, got.Status)
+			assert.Equal(t, tc.wantCursor, got.FlagCursor)
+			assert.Equal(t, []string{"HGetAll " + s.keys.Meta()}, s.fake.calls, "only the meta is read")
+		})
+	}
+}
+
+func TestReadMetaUnreachable(t *testing.T) {
+	s := newRdFixture(t)
+	s.fake.inject("HGetAll "+s.keys.Meta(), io.EOF, io.EOF, io.EOF)
+	got, err := s.reader().ReadMeta(context.Background())
+	require.ErrorIs(t, err, ErrUnreachable)
+	assert.Equal(t, BootUnreachable, got.Status)
+}
+
+// blockingMeta blocks HGetAll on the meta until the context is done.
+type blockingMeta struct{ *rdFake }
+
+func (b blockingMeta) HGetAll(ctx context.Context, _ string) (map[string]string, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestReadMetaTimeoutIsNotBudgetExhausted(t *testing.T) {
+	s := newRdFixture(t)
+	r, err := NewReader(blockingMeta{s.fake}, s.keys, rdFp, withRetryPause(0))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	got, err := r.ReadMeta(ctx)
+	require.ErrorIs(t, err, ErrMetaTimeout)
+	require.ErrorIs(t, err, ErrUnreachable)
+	assert.NotErrorIs(t, err, ErrBudgetExhausted)
+	assert.Equal(t, BootUnreachable, got.Status)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// TestReadMetaAgreesWithRead pins that ReadMeta and the full read classify a meta the same way.
+func TestReadMetaAgreesWithRead(t *testing.T) {
+	s := newRdFixture(t)
+	k := s.keys
+	s.hash(k.Meta(), map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", k.RuleBasedSegmentCursorField(): "bad"})
+	meta, err := s.reader().ReadMeta(context.Background())
+	require.NoError(t, err)
+	full, err := s.reader().Read(context.Background(), func(SegmentState) error { return nil })
+	require.NoError(t, err)
+	assert.Equal(t, full.Status, meta.Status)
+	assert.Equal(t, BootCorrupt, meta.Status)
 }

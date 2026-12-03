@@ -52,6 +52,7 @@ type ProxyObservabilityController struct {
 	splits     observability.ObservableSplitStorage
 	segments   observability.ObservableSegmentStorage
 	redisState redisstate.StatusReporter
+	bootReport redisstate.BootReporter
 }
 
 // Register mounts the controller endpoints onto the supplied router
@@ -71,6 +72,9 @@ func (c *ProxyObservabilityController) observability(ctx *gin.Context) {
 		status := c.redisState.Status()
 		status.LastError = truncateStatusError(status.LastError, maxRedisStateErrorBytes)
 		body["redisState"] = redisStateBody{Status: status, Lease: leaseOf(c.redisState)}
+	}
+	if c.bootReport != nil {
+		body["bootReport"] = c.bootReport.BootReport()
 	}
 	ctx.JSON(200, body)
 }
@@ -144,6 +148,7 @@ func NewObservabilityController(proxy bool, logger logging.LoggerInterface, stor
 		segments:   segmentStorage,
 		telemetry:  telemetry,
 		redisState: storagePack.RedisState,
+		bootReport: storagePack.BootReport,
 	}, nil
 
 }

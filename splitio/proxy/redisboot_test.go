@@ -15,20 +15,24 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/conf"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 )
@@ -61,6 +65,17 @@ func (l *bootTestLogger) has(level, substr string) bool {
 		}
 	}
 	return false
+}
+
+// count returns how many entries carry level.
+func (l *bootTestLogger) count(level string) int {
+	n := 0
+	for _, e := range l.entries {
+		if e.level == level {
+			n++
+		}
+	}
+	return n
 }
 
 // bootFakeClient answers the reader from an in-memory meta hash. Every other key is empty.
@@ -1385,5 +1400,659 @@ func parityWaitMirrored(t *testing.T, prefix string, done <-chan error, logger *
 			t.Fatalf("redis not mirrored: flags=%q rbs=%q seg=%q card=%d\nlogs:\n%s", flags, rbs, seg, card, logger.dump())
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// ---- freshest source (FME-22638) ----
+
+// snapCN returns a lazy snapshot change number callback and a pointer to its call count.
+func snapCN(cn int64, err error) (func() (int64, error), *int) {
+	calls := 0
+	return func() (int64, error) { calls++; return cn, err }, &calls
+}
+
+func bootFreshest(t *testing.T, client bootReadClient, f func() (int64, error), logger logging.LoggerInterface) (BootDecision, error) {
+	t.Helper()
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	return resolveRedisBootInto(cfg, logger, func(*pconf.Main) (bootReadClient, error) { return client, nil }, nil, withSnapshotCN(f))
+}
+
+func TestBootFreshestSourceRedisNewer(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	client := bootPopulatedRedis(t, cfg, 0) // flags.till 10
+	f, calls := snapCN(5, nil)
+
+	d, err := bootFreshest(t, client, f, &bootTestLogger{})
+
+	require.NoError(t, err)
+	assert.Equal(t, BootSourceRedis, d.Source)
+	assert.Equal(t, "redis flags.till 10 is newer than snapshot change number 5", d.Reason)
+	assert.Equal(t, 1, *calls)
+	assert.Len(t, d.State.Flags, 2)
+	assert.Equal(t, 1, client.closes)
+}
+
+func TestBootFreshestSourceSnapshotNewerOrEqual(t *testing.T) {
+	for _, cn := range []int64{10, 50} {
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		client := bootPopulatedRedis(t, cfg, 0)
+		f, _ := snapCN(cn, nil)
+		logger := &bootTestLogger{}
+
+		d, err := bootFreshest(t, client, f, logger)
+
+		require.NoError(t, err)
+		assert.Equal(t, BootSourceSnapshotFile, d.Source, "cn %d", cn)
+		assert.Equal(t, reasonRedisNotNewer, d.Reason)
+		assert.False(t, logger.has("warning", ""), "a healthy snapshot boot must not warn")
+		logBootSummary(logger, cfg, d.Summary())
+		assert.False(t, logger.has("warning", "redis boot summary"))
+	}
+}
+
+func TestBootFreshestSourceBoundaries(t *testing.T) {
+	cases := []struct {
+		cn   int64
+		want BootSource
+	}{{9, BootSourceRedis}, {10, BootSourceSnapshotFile}, {11, BootSourceSnapshotFile}, {-1, BootSourceRedis}, {0, BootSourceRedis}}
+	for _, c := range cases {
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		f, _ := snapCN(c.cn, nil)
+		d, err := bootFreshest(t, bootPopulatedRedis(t, cfg, 0), f, &bootTestLogger{})
+		require.NoError(t, err)
+		assert.Equal(t, c.want, d.Source, "snapshot cn %d", c.cn)
+	}
+}
+
+func TestBootSnapshotWinsWhenRedisUnusable(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	keys := bootTestKeys(t, cfg)
+	cases := map[string]*bootFakeClient{
+		"corrupt":     {keys: keys, meta: bootCorruptMeta(cfg, keys)},
+		"foreign":     {keys: keys, meta: bootForeignMeta(cfg, keys)},
+		"absent":      {keys: keys},
+		"unreachable": {keys: keys, err: errors.New("connection refused")},
+	}
+	reasons := map[string]string{
+		"corrupt":     "corrupt redis state",
+		"foreign":     "foreign redis state",
+		"absent":      "absent redis state",
+		"unreachable": "redis unreachable at boot",
+	}
+	for name, client := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, calls := snapCN(1, nil)
+			logger := &bootTestLogger{}
+			d, err := bootFreshest(t, client, f, logger)
+			require.NoError(t, err)
+			assert.Equal(t, BootSourceSnapshotFile, d.Source)
+			assert.Equal(t, reasons[name], d.Reason)
+			assert.Equal(t, 0, *calls, "the snapshot peek is lazy")
+			logBootSummary(logger, cfg, d.Summary())
+			switch name {
+			case "absent":
+				assert.Equal(t, 0, logger.count("warning"), "absent redis with a snapshot logs at Info only")
+			case "unreachable":
+				assert.Equal(t, 1, logger.count("warning"), "unreachable redis is one warning, the summary is Info")
+			default:
+				assert.Equal(t, 1, logger.count("warning"), "corrupt or foreign redis with a snapshot logs one warning in total")
+			}
+		})
+	}
+}
+
+// slowMetaClient blocks the meta read until the caller's context ends.
+type slowMetaClient struct{ bootFakeClient }
+
+func (s *slowMetaClient) HGetAll(ctx context.Context, _ string) (map[string]string, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestBootMetaReadIsBounded(t *testing.T) {
+	orig := bootMetaTimeout
+	bootMetaTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { bootMetaTimeout = orig })
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	client := &slowMetaClient{bootFakeClient{keys: bootTestKeys(t, cfg)}}
+	f, calls := snapCN(1, nil)
+	logger := &bootTestLogger{}
+
+	type result struct {
+		d   BootDecision
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		d, err := bootFreshest(t, client, f, logger)
+		done <- result{d, err}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the meta read has no deadline: bootFreshest did not return within 5s")
+	}
+
+	require.NoError(t, r.err)
+	assert.Equal(t, BootSourceSnapshotFile, r.d.Source)
+	assert.Equal(t, 0, *calls)
+	assert.True(t, logger.has("warning", "redis meta not read within"))
+}
+
+func TestBootPeekFailureTriesRedis(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	f, _ := snapCN(0, errors.New("cannot open"))
+	d, err := bootFreshest(t, bootPopulatedRedis(t, cfg, 0), f, &bootTestLogger{})
+	require.NoError(t, err)
+	assert.Equal(t, BootSourceRedis, d.Source)
+}
+
+func TestBootPeekWriteFailureIsInitError(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	f, _ := snapCN(0, common.NewInitError(errors.New("disk full"), common.ExitErrorDB))
+	_, err := bootFreshest(t, bootPopulatedRedis(t, cfg, 0), f, &bootTestLogger{})
+	requireBootExitCode(t, err, common.ExitErrorDB)
+}
+
+// flipClient reports flags.till 10 on the first meta read and secondTill afterwards (5 when unset).
+type flipClient struct {
+	*bootPopulatedClient
+	metaKey    string
+	cursor     string
+	secondTill string
+	reads      int
+}
+
+func (f *flipClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
+	out, err := f.bootPopulatedClient.HGetAll(ctx, key)
+	if key == f.metaKey {
+		f.reads++
+		if f.reads > 1 {
+			till := f.secondTill
+			if till == "" {
+				till = "5"
+			}
+			out[f.cursor] = till
+		}
+	}
+	return out, err
+}
+
+// dropFingerprintClient keeps the first meta read valid and removes the fingerprint before the later reads, so the
+// full read finds the state corrupt after the meta said it was newer.
+type dropFingerprintClient struct {
+	*bootPopulatedClient
+	metaKey string
+	reads   int
+}
+
+func (f *dropFingerprintClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
+	if key == f.metaKey {
+		f.reads++
+		if f.reads > 1 {
+			delete(f.hashes[key], redisstate.FingerprintField)
+		}
+	}
+	return f.bootPopulatedClient.HGetAll(ctx, key)
+}
+
+func TestBootSecondMetaNotNewerFallsBackToSnapshot(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	keys := bootTestKeys(t, cfg)
+	client := &flipClient{bootPopulatedClient: bootPopulatedRedis(t, cfg, 0), metaKey: keys.Meta(), cursor: keys.FlagCursorField()}
+	f, _ := snapCN(7, nil)
+	d, err := bootFreshest(t, client, f, &bootTestLogger{})
+	require.NoError(t, err)
+	assert.Equal(t, BootSourceSnapshotFile, d.Source)
+	assert.Nil(t, d.State)
+}
+
+// TestBootSecondMetaBoundary: the second meta read decides the recheck. Equal to the snapshot cn means the snapshot
+// wins; one above it means redis wins. The first meta (10) is above the snapshot cn (9) so the recheck runs.
+func TestBootSecondMetaBoundary(t *testing.T) {
+	cases := []struct {
+		second int64
+		want   BootSource
+	}{{9, BootSourceSnapshotFile}, {10, BootSourceRedis}}
+	for _, c := range cases {
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		keys := bootTestKeys(t, cfg)
+		client := &flipClient{
+			bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+			metaKey:             keys.Meta(),
+			cursor:              keys.FlagCursorField(),
+			secondTill:          fmt.Sprint(c.second),
+		}
+		f, _ := snapCN(9, nil)
+		d, err := bootFreshest(t, client, f, &bootTestLogger{})
+		require.NoError(t, err)
+		assert.Equal(t, c.want, d.Source, "second meta flags.till %d against snapshot cn 9", c.second)
+	}
+}
+
+// The meta says redis is newer, but the full read finds the state corrupt: the snapshot wins and nothing from redis
+// is served.
+func TestBootRedisNewerButFullReadFailsFallsBackToSnapshot(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	client := &dropFingerprintClient{bootPopulatedClient: bootPopulatedRedis(t, cfg, 0), metaKey: bootTestKeys(t, cfg).Meta()}
+	f, _ := snapCN(5, nil)
+	d, err := bootFreshest(t, client, f, &bootTestLogger{})
+	require.NoError(t, err)
+	assert.Equal(t, BootSourceSnapshotFile, d.Source)
+	assert.Equal(t, "corrupt redis state", d.Reason)
+	require.NotNil(t, d.State)
+	assert.NotEqual(t, redisstate.BootValid, d.State.Status)
+	assert.Empty(t, d.State.Flags)
+}
+
+func TestBootRestoreFailureWithSnapshotKeepsExit3(t *testing.T) {
+	cases := map[string]struct {
+		snapshot   string
+		withSnapCN bool
+	}{
+		"snapshot present": {snapshot: "/tmp/snapshot.json", withSnapCN: true},
+		"snapshot absent":  {snapshot: ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := bootTestConfig(c.snapshot)
+			sink := failingSink{err: errors.New("disk")}
+			open := func(*pconf.Main) (bootReadClient, error) { return bootPopulatedRedis(t, cfg, 0), nil }
+			var opts []bootOption
+			if c.withSnapCN {
+				f, _ := snapCN(1, nil)
+				opts = append(opts, withSnapshotCN(f))
+			}
+			_, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, opts...)
+			requireBootExitCode(t, err, common.ExitRedisInitializationFailed)
+		})
+	}
+}
+
+type failingSink struct{ err error }
+
+func (s failingSink) Entities([]dtos.SplitDTO, []dtos.RuleBasedSegmentDTO) error { return s.err }
+func (s failingSink) Segment(redisstate.SegmentState) error                      { return s.err }
+
+func TestLogBootSummaryNotNewerIsInfo(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	logger := &bootTestLogger{}
+	logBootSummary(logger, cfg, BootSummary{Source: BootSourceSnapshotFile, Reason: reasonRedisNotNewer})
+	assert.False(t, logger.has("warning", ""))
+	logBootSummary(logger, bootTestConfig(""), BootSummary{Source: BootSourceCold, Reason: "absent redis state"})
+	assert.True(t, logger.has("warning", "redis boot summary"))
+}
+
+func TestSnapshotFlagChangeNumber(t *testing.T) {
+	logger := &bootTestLogger{}
+	mk := func(flags ...dtos.SplitDTO) string {
+		path := filepath.Join(t.TempDir(), "p.db")
+		db, err := persistent.NewBoltWrapper(path, nil)
+		require.NoError(t, err)
+		if len(flags) > 0 {
+			persistent.NewSplitChangesCollection(db, logger).Update(flags, nil, 99)
+		}
+		require.NoError(t, db.Discard())
+		return path
+	}
+	cn, err := peekSnapshotFlagCN(mk(dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 4}, dtos.SplitDTO{Name: "b", Status: "ARCHIVED", ChangeNumber: 8}), logger)
+	require.NoError(t, err)
+	assert.EqualValues(t, 8, cn, "archived flags count")
+
+	cn, err = peekSnapshotFlagCN(mk(), logger)
+	require.NoError(t, err)
+	assert.EqualValues(t, -1, cn, "no bucket is unreadable")
+	assert.False(t, logger.has("warning", ""), "a missing bucket is an empty snapshot, not a warning")
+
+	_, err = peekSnapshotFlagCN(filepath.Join(t.TempDir(), "missing.db"), logger)
+	require.Error(t, err)
+}
+
+func TestNewBootReportCountsAndSkipped(t *testing.T) {
+	cfg := bootTestConfig("")
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	splits, rbs, segs := newProxyStorages(db, logging.NewLogger(nil), cfg, false)
+	splits.Update([]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 1}}, nil, 1)
+	add := set.NewSet()
+	add.Add("k")
+	require.NoError(t, segs.Update("s1", add, set.NewSet(), 1))
+	state := redisstate.BootState{SkippedSegments: []string{"s2"}}
+
+	r := newBootReport(BootDecision{Source: BootSourceRedis, Reason: "x", State: &state}, true, time.Now().Add(-time.Second), splits, rbs, segs)
+	assert.GreaterOrEqual(t, r.BootDurationMs, int64(1000), "the duration is measured from the start time")
+	assert.Equal(t, redisstate.BootReport{Source: "redis", Reason: "x", SkippedSegments: 1, Flags: 1, Segments: 1, BootDurationMs: r.BootDurationMs}, r)
+
+	r = newBootReport(BootDecision{Source: BootSourceSnapshotFile, Reason: "y", State: &state}, true, time.Now(), splits, rbs, segs)
+	assert.Equal(t, 0, r.SkippedSegments, "skipped segments are reported for the redis source only")
+}
+
+// bootReportGetJSON GETs url on the admin port and decodes the JSON body. It returns the HTTP status too, so the
+// health route can be read even when it answers 500 (the body is the same shape either way).
+func bootReportGetJSON(t *testing.T, url string) (int, map[string]any) {
+	t.Helper()
+	resp, err := http.Get(url) //nolint:gosec // local admin port of the test process
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", url, err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("decode %s: %v\nbody: %s", url, err, raw)
+	}
+	return resp.StatusCode, body
+}
+
+// bootReportWaitAdmin polls the admin observability route until it returns JSON with a bootReport. Until the boot
+// finishes the admin port answers plain text ("proxy is starting"), so a bare connection is not enough.
+func bootReportWaitAdmin(t *testing.T, base string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if resp, err := http.Get(base + "/admin/observability"); err == nil { //nolint:gosec // local admin port of the test process
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var body map[string]any
+			if resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &body) == nil && body["bootReport"] != nil {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("admin observability at %s never returned a boot report", base)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// bootReportField returns the bootReport object from a decoded admin body, failing when it is missing.
+func bootReportField(t *testing.T, body map[string]any, key string) map[string]any {
+	t.Helper()
+	obj, ok := body[key].(map[string]any)
+	if !ok {
+		t.Fatalf("%s: want object with bootReport, got %v", key, body)
+	}
+	return obj
+}
+
+// TestBootReportExposedForEachSource boots through start() and reads the boot report from the admin observability
+// and health routes. The success path blocks, so each case runs in a child process.
+func TestBootReportExposedForEachSource(t *testing.T) {
+	cases := []struct {
+		name       string
+		seedRedis  bool
+		snapshotCN int64 // -1 for no snapshot file
+		wantSource string
+		wantFlags  float64
+	}{
+		{name: "redis", seedRedis: true, snapshotCN: -1, wantSource: "redis", wantFlags: 1},
+		{name: "snapshotFile", seedRedis: true, snapshotCN: 5, wantSource: "snapshotFile", wantFlags: 1},
+		{name: "cold", snapshotCN: -1, wantSource: "cold", wantFlags: 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			startRequireRedis(t)
+			if !isolatedStartTest(t) {
+				return
+			}
+			cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+			if c.seedRedis {
+				startSeedRedisFlags(t, cfg)
+			}
+			if c.snapshotCN >= 0 {
+				cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", c.snapshotCN)
+			}
+			logger := &startTestLogger{}
+			done := startInBackground(logger, cfg)
+			waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+
+			base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+			bootReportWaitAdmin(t, base)
+
+			_, obs := bootReportGetJSON(t, base+"/admin/observability")
+			report := bootReportField(t, obs, "bootReport")
+			assert.Equal(t, c.wantSource, report["source"], "observability bootReport.source")
+			assert.EqualValues(t, c.wantFlags, report["flags"], "observability bootReport.flags")
+			assert.Equal(t, true, report["initialSyncComplete"], "observability bootReport.initialSyncComplete")
+			for _, key := range []string{"activeSplits", "activeSegments", "activeFlagSets", "proxyEndpointStats"} {
+				assert.Contains(t, obs, key, "existing observability key must stay")
+			}
+			if c.seedRedis || c.name == "cold" {
+				assert.Contains(t, obs, "redisState", "redisState is present when redis is enabled")
+			}
+
+			// Every case here runs with Redis state enabled, so both health routes carry the report.
+			status, health := bootReportGetJSON(t, base+"/health/application")
+			hr := bootReportField(t, health, "redis")
+			assert.Equal(t, c.wantSource, hr["source"], "health bootReport.source")
+			assert.EqualValues(t, c.wantFlags, hr["flags"], "health bootReport.flags")
+			assert.Equal(t, true, hr["initialSyncComplete"], "health bootReport.initialSyncComplete")
+			assert.NotEqual(t, 0, status, "health route answered")
+			_, depsHealth := bootReportGetJSON(t, base+"/health/dependencies")
+			assert.Contains(t, bootReportField(t, depsHealth, "redis"), "source", "dependencies health carries the report")
+		})
+	}
+}
+
+// TestBootReportExposedWithRedisDisabled boots cold with redis disabled. Health shows the report only with Redis state
+// enabled, so the health bodies must have no "redis" key. Observability always carries the report.
+func TestBootReportExposedWithRedisDisabled(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	cfg.Storage.Redis.Enabled = false
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+	bootReportWaitAdmin(t, base)
+	_, obs := bootReportGetJSON(t, base+"/admin/observability")
+	report := bootReportField(t, obs, "bootReport")
+	assert.Equal(t, "cold", report["source"], "boot report source with redis disabled")
+	assert.Equal(t, true, report["initialSyncComplete"])
+
+	for _, path := range []string{"/health/application", "/health/dependencies"} {
+		_, health := bootReportGetJSON(t, base+path)
+		assert.NotContains(t, health, "redis", "%s must not carry the boot report with redis disabled", path)
+	}
+}
+
+// TestBootReportInitialSyncCompleteAfterRetry boots from a snapshot while the cloud fails, then succeeds. The boot
+// report must say the initial sync is not complete while the first sync keeps failing, and complete after it passes.
+func TestBootReportInitialSyncCompleteAfterRetry(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	var cloudHealthy atomic.Bool
+	var failures atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !cloudHealthy.Load() {
+			failures.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		since := r.URL.Query().Get("since")
+		_, _ = fmt.Fprintf(w, `{"splits":[],"since":%s,"till":%s}`, since, since)
+	}))
+	defer cloud.Close()
+
+	cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
+	cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 5)
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+	bootReportWaitAdmin(t, base)
+	deadline := time.Now().Add(30 * time.Second)
+	for failures.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("cloud sync did not fail twice\nlogs:\n%s", logger.dump())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, obs := bootReportGetJSON(t, base+"/admin/observability")
+	report := bootReportField(t, obs, "bootReport")
+	assert.Equal(t, false, report["initialSyncComplete"], "initialSyncComplete while the first sync fails")
+
+	cloudHealthy.Store(true)
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+	_, obs = bootReportGetJSON(t, base+"/admin/observability")
+	report = bootReportField(t, obs, "bootReport")
+	assert.Equal(t, true, report["initialSyncComplete"], "initialSyncComplete after the retry succeeds")
+}
+
+// bootPeekBoltFile builds a bolt snapshot file holding flags and returns its bytes.
+func bootPeekBoltFile(t *testing.T, flags ...dtos.SplitDTO) []byte {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "peek.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	persistent.NewSplitChangesCollection(db, &bootTestLogger{}).Update(flags, nil, 99)
+	require.NoError(t, db.Discard())
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return raw
+}
+
+func TestSnapshotPeekChangeNumber(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	payload := bootPeekBoltFile(t, dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 12})
+	logger := &bootTestLogger{}
+
+	p := &snapshotPeek{payload: payload, logger: logger}
+	cn, err := p.changeNumber()
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, cn)
+	path := p.path
+	require.NotEmpty(t, path)
+	_, err = os.Stat(path)
+	require.NoError(t, err)
+	p.remove()
+	_, err = os.Stat(path)
+	assert.True(t, os.IsNotExist(err), "remove deletes the temporary copy")
+	p.remove()
+	assert.Equal(t, 0, logger.count("warning"))
+
+	kept := &snapshotPeek{payload: payload, logger: logger, keep: true}
+	_, err = kept.changeNumber()
+	require.NoError(t, err)
+	keptPath := kept.path
+	t.Cleanup(func() { _ = os.Remove(keptPath) })
+	kept.remove()
+	_, err = os.Stat(keptPath)
+	require.NoError(t, err, "a kept copy survives remove")
+}
+
+func TestSnapshotPeekWriteFailureIsInitErrorExit4(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	p := &snapshotPeek{payload: []byte("x"), logger: &bootTestLogger{}}
+
+	_, err := p.changeNumber()
+
+	requireBootExitCode(t, err, common.ExitErrorDB)
+	p.remove()
+}
+
+func TestSnapshotPeekGarbagePayloadIsUnusable(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	logger := &bootTestLogger{}
+	p := &snapshotPeek{payload: []byte("not a bolt db"), logger: logger}
+
+	_, err := p.changeNumber()
+
+	require.Error(t, err)
+	require.Error(t, p.err)
+	assert.True(t, logger.has("warning", "snapshot file is not usable"))
+	path := p.path
+	p.remove()
+	_, statErr := os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr), "remove deletes the unusable temporary copy")
+}
+
+func TestPeekSnapshotFlagCNUndecodableFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	persistent.NewSplitChangesCollection(db, &bootTestLogger{}).Update([]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 5}}, nil, 99)
+	require.NoError(t, db.Discard())
+
+	raw, err := bolt.Open(path, 0600, nil)
+	require.NoError(t, err)
+	require.NoError(t, raw.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("SPLIT_CHANGES_COLLECTION")).Put([]byte("bad"), []byte("garbage"))
+	}))
+	require.NoError(t, raw.Close())
+
+	logger := &bootTestLogger{}
+	cn, err := peekSnapshotFlagCN(path, logger)
+	require.NoError(t, err)
+	assert.EqualValues(t, -1, cn, "one undecodable flag compares as -1")
+	assert.True(t, logger.has("warning", "could not be decoded"))
+}
+
+func TestNewBootReportMissingSnapshotIsCold(t *testing.T) {
+	cfg := bootTestConfig("")
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	splits, rbs, segs := newProxyStorages(db, logging.NewLogger(nil), cfg, false)
+	start := time.Now()
+
+	missing := newBootReport(BootDecision{Source: BootSourceSnapshotFile, Reason: "x"}, false, start, splits, rbs, segs)
+	assert.Equal(t, "cold", missing.Source, "a snapshot that restored nothing is a cold boot")
+
+	restored := newBootReport(BootDecision{Source: BootSourceSnapshotFile, Reason: "x"}, true, start, splits, rbs, segs)
+	assert.Equal(t, "snapshotFile", restored.Source)
+
+	redis := newBootReport(BootDecision{Source: BootSourceRedis, Reason: "x"}, false, start, splits, rbs, segs)
+	assert.Equal(t, "redis", redis.Source, "the flag does not affect the redis source")
+}
+
+func TestBootSummaryCorruptOrForeignWithSnapshotLogsOneWarning(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	keys := bootTestKeys(t, cfg)
+	cases := map[string]*bootFakeClient{
+		"corrupt": {keys: keys, meta: bootCorruptMeta(cfg, keys)},
+		"foreign": {keys: keys, meta: bootForeignMeta(cfg, keys)},
+	}
+	for name, client := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, _ := snapCN(1, nil)
+			logger := &bootTestLogger{}
+
+			d, err := bootFreshest(t, client, f, logger)
+			require.NoError(t, err)
+			logBootSummary(logger, cfg, d.Summary())
+
+			assert.Equal(t, 1, logger.count("warning"), "only the decision warning, the summary is Info for a snapshot boot")
+		})
+	}
+}
+
+// A configured snapshot file that restored nothing is reported as cold; the summary must still not warn a second time
+// for a redis problem the decision already warned about, but a cold boot with no snapshot configured still warns.
+func TestLogBootSummaryColdWithConfiguredSnapshotStaysInfo(t *testing.T) {
+	for _, reason := range []string{"corrupt redis state", "foreign redis state", "absent redis state", "redis unreachable at boot"} {
+		logger := &bootTestLogger{}
+		logBootSummary(logger, bootTestConfig("/tmp/snapshot.json"), BootSummary{Source: BootSourceCold, Reason: reason})
+		assert.Equal(t, 0, logger.count("warning"), reason)
+
+		logger = &bootTestLogger{}
+		logBootSummary(logger, bootTestConfig(""), BootSummary{Source: BootSourceCold, Reason: reason})
+		assert.Equal(t, 1, logger.count("warning"), "no snapshot configured: "+reason)
 	}
 }

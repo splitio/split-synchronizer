@@ -235,35 +235,88 @@ func (r *Reader) readWith(ctx context.Context, sink RestoreSink, retain bool) (B
 	}
 }
 
-func (r *Reader) read(ctx context.Context, sink RestoreSink, retain bool) (BootState, error) {
+// ErrMetaTimeout is returned by ReadMeta, wrapped with ErrUnreachable, when the caller's deadline expired before the
+// meta was read. It is not a corrupt state and not an exhausted restore budget.
+var ErrMetaTimeout = errors.New("redis meta read timed out")
+
+// BootMeta is what the meta hash alone says about the stored state. FlagCursor is -1 when there is none.
+type BootMeta struct {
+	Status     BootStatus
+	Reason     string
+	FlagCursor int64
+}
+
+// ReadMeta reads only the meta hash (one HGETALL) and classifies it the way the full read does: absent, foreign,
+// corrupt (no fingerprint, unparsable cursor) or valid. Valid means the meta looks usable; the entities are not read,
+// so the full read can still find the state corrupt or empty. The caller's deadline bounds the whole call; an expired
+// deadline returns BootUnreachable with an error wrapping ErrMetaTimeout and ErrUnreachable. Other unreachable
+// errors wrap ErrUnreachable.
+func (r *Reader) ReadMeta(ctx context.Context) (BootMeta, error) {
+	m, err := r.readMeta(ctx)
+	switch {
+	case err == nil:
+		return BootMeta{Status: m.status, Reason: m.reason, FlagCursor: m.flagCursor}, nil
+	case errors.Is(err, ErrBudgetExhausted):
+		return BootMeta{Status: BootUnreachable, Reason: err.Error(), FlagCursor: noCursor}, fmt.Errorf("%w: %w", ErrUnreachable, ErrMetaTimeout)
+	case errors.Is(err, errCorrupt):
+		return BootMeta{Status: BootCorrupt, Reason: err.Error(), FlagCursor: noCursor}, nil
+	case errors.Is(err, ErrUnreachable):
+		return BootMeta{Status: BootUnreachable, Reason: err.Error(), FlagCursor: noCursor}, err
+	default:
+		return BootMeta{}, err
+	}
+}
+
+// parsedMeta is the meta hash with its status and cursors. status is BootValid when the other fields are usable.
+type parsedMeta struct {
+	status     BootStatus
+	reason     string
+	raw        map[string]string
+	flagCursor int64
+	rbsCursor  int64
+	names      []string
+}
+
+// readMeta is the one meta parser, shared by read and ReadMeta. A non-valid status carries its reason and no cursors.
+func (r *Reader) readMeta(ctx context.Context) (parsedMeta, error) {
 	meta, err := readCall(ctx, r.retryPause, "meta", func(c context.Context) (map[string]string, error) {
 		return r.client.HGetAll(c, r.keys.Meta())
 	})
 	if err != nil {
-		return BootState{}, err
+		return parsedMeta{}, err
 	}
 	if len(meta) == 0 {
-		return BootState{Status: BootAbsent, Reason: "no redis state", FlagCursor: noCursor, RuleBasedSegmentCursor: noCursor}, nil
+		return parsedMeta{status: BootAbsent, reason: "no redis state", flagCursor: noCursor, rbsCursor: noCursor}, nil
 	}
 	fingerprint, ok := meta[FingerprintField]
 	if !ok {
-		return BootState{}, corruptf("meta has no fingerprint")
+		return parsedMeta{}, corruptf("meta has no fingerprint")
 	}
 	if fingerprint != r.fingerprint {
-		return BootState{Status: BootForeign, Reason: "fingerprint differs", FlagCursor: noCursor, RuleBasedSegmentCursor: noCursor}, nil
+		return parsedMeta{status: BootForeign, reason: "fingerprint differs", flagCursor: noCursor, rbsCursor: noCursor}, nil
 	}
-
-	// The cursors are read before the entity data on purpose: a write landing in between leaves cursor <= data, which
-	// only re-syncs a little extra and never skips a change.
 	flagCursor, err := optionalCursor(meta, r.keys.FlagCursorField())
 	if err != nil {
-		return BootState{}, err
+		return parsedMeta{}, err
 	}
 	rbsCursor, err := optionalCursor(meta, r.keys.RuleBasedSegmentCursorField())
 	if err != nil {
+		return parsedMeta{}, err
+	}
+	return parsedMeta{status: BootValid, reason: "valid", raw: meta, flagCursor: flagCursor, rbsCursor: rbsCursor, names: segmentNamesOf(meta)}, nil
+}
+
+func (r *Reader) read(ctx context.Context, sink RestoreSink, retain bool) (BootState, error) {
+	m, err := r.readMeta(ctx)
+	if err != nil {
 		return BootState{}, err
 	}
-	names := segmentNamesOf(meta)
+	if m.status != BootValid {
+		return BootState{Status: m.status, Reason: m.reason, FlagCursor: noCursor, RuleBasedSegmentCursor: noCursor}, nil
+	}
+	// The cursors are read before the entity data on purpose: a write landing in between leaves cursor <= data, which
+	// only re-syncs a little extra and never skips a change.
+	meta, flagCursor, rbsCursor, names := m.raw, m.flagCursor, m.rbsCursor, m.names
 
 	var flags []dtos.SplitDTO
 	err = r.retryTorn(ctx, func() error {

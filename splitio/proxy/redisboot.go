@@ -79,8 +79,27 @@ func redisBootFingerprint(cfg *pconf.Main) string {
 	return util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
 }
 
+// bootMetaTimeout is the one total deadline of the meta-only read that decides between the snapshot file and redis.
+// It is a variable so tests can shorten it.
+var bootMetaTimeout = 10 * time.Second
+
+// bootOption changes how resolveRedisBootInto decides. Without options the redis state is read in full and wins when valid.
+type bootOption func(*bootOptions)
+
+type bootOptions struct {
+	// snapshotCN returns the highest flag change number of the usable snapshot file. It is called lazily, only after a
+	// valid redis meta. An error that is a *common.InitError aborts the boot; any other error means the snapshot file
+	// cannot be opened, so redis is tried whatever its cursor is.
+	snapshotCN func() (int64, error)
+}
+
+// withSnapshotCN makes the boot compare the redis flags.till with the snapshot change number and pick the newer source.
+func withSnapshotCN(f func() (int64, error)) bootOption {
+	return func(o *bootOptions) { o.snapshotCN = f }
+}
+
 // resolveRedisBootInto reads redis state and picks the boot source. It runs after the snapshot file check: a usable
-// snapshot file wins and this read is skipped, otherwise a valid state is served. Absent, corrupt, foreign or entity-less states are never served and fall back to
+// snapshot file is compared with the redis meta first (see withSnapshotCN) and redis is read in full only when newer; otherwise a valid state is served. Absent, corrupt, foreign or entity-less states are never served and fall back to
 // the snapshot file or cold start. Unreachable redis is not fatal at boot: with redis enabled the cloud is always an
 // alternative here (offline mode treats any non-redis decision as unusable, see bootOfflineRedis), so the proxy falls back to the snapshot file
 // or cold start and the redis writer keeps retrying. "Redis required" now applies to the writer only. The sink may hold
@@ -98,7 +117,11 @@ func redisBootFingerprint(cfg *pconf.Main) string {
 // Shutdown: the process manager grace period must exceed the redis-state stop timeout (redis-state-stop-timeout-ms)
 // plus the other shutdown stops. A crash can leave temporary splitio_*.db files in the temp directory (the in-memory
 // boot database); they are safe to delete.
-func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open bootClientOpener, sink redisstate.RestoreSink) (BootDecision, error) {
+func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open bootClientOpener, sink redisstate.RestoreSink, options ...bootOption) (BootDecision, error) {
+	var opts bootOptions
+	for _, o := range options {
+		o(&opts)
+	}
 	if !cfg.Storage.Redis.Enabled {
 		return fallbackBootDecision(cfg, nil, "redis state is disabled"), nil
 	}
@@ -124,6 +147,47 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 	reader, err := redisstate.NewReader(client, keys, redisBootFingerprint(cfg))
 	if err != nil {
 		return BootDecision{}, common.NewInitError(fmt.Errorf("error creating redis state reader: %w", err), common.ExitInvalidConfiguration)
+	}
+
+	// With a usable snapshot file only the meta is read first, under one total deadline, and the snapshot wins unless
+	// redis is valid and strictly newer.
+	// TODO(FME-22635): refuse the redis source on an evicting maxmemory-policy once the probe exists.
+	var snapCN int64
+	snapCNKnown := false
+	if opts.snapshotCN != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), bootMetaTimeout)
+		meta, merr := reader.ReadMeta(ctx)
+		cancel()
+		if merr != nil {
+			if errors.Is(merr, redisstate.ErrMetaTimeout) {
+				logger.Warning(fmt.Sprintf("redis meta not read within %s, using the snapshot file", bootMetaTimeout))
+			} else {
+				logger.Warning(fmt.Sprintf("redis state could not be read at boot (%v), using the snapshot file; the redis writer keeps retrying in the background", merr))
+			}
+			state := redisstate.BootState{Status: redisstate.BootUnreachable, FlagCursor: -1, RuleBasedSegmentCursor: -1}
+			return fallbackBootDecision(cfg, &state, "redis unreachable at boot"), nil
+		}
+		if meta.Status != redisstate.BootValid {
+			state := redisstate.BootState{Status: meta.Status, Reason: meta.Reason, FlagCursor: meta.FlagCursor, RuleBasedSegmentCursor: -1}
+			if meta.Status == redisstate.BootAbsent {
+				logger.Info(fmt.Sprintf("no redis state found (%s), using the snapshot file", meta.Reason))
+				return fallbackBootDecision(cfg, &state, "absent redis state"), nil
+			}
+			return decideFromState(cfg, logger, state)
+		}
+		cn, cerr := opts.snapshotCN()
+		var initErr *common.InitializationError
+		if errors.As(cerr, &initErr) {
+			return BootDecision{}, cerr
+		}
+		if cerr == nil {
+			snapCN, snapCNKnown = cn, true
+			if meta.FlagCursor <= cn {
+				state := redisstate.BootState{Status: meta.Status, Reason: meta.Reason, FlagCursor: meta.FlagCursor, RuleBasedSegmentCursor: -1}
+				logger.Info(fmt.Sprintf("redis flags.till %d is not newer than snapshot change number %d, using the snapshot file", meta.FlagCursor, cn))
+				return fallbackBootDecision(cfg, &state, reasonRedisNotNewer), nil
+			}
+		}
 	}
 
 	// No overall deadline; the reader bounds each call and its read budget.
@@ -152,8 +216,20 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 		}
 		return fallbackBootDecision(cfg, &state, "redis unreachable at boot"), nil
 	}
-	return decideFromState(cfg, logger, state)
+	if snapCNKnown && state.Status == redisstate.BootValid && state.FlagCursor <= snapCN {
+		// The full read reads the meta again and found it no longer newer: the snapshot file wins.
+		logger.Info(fmt.Sprintf("redis flags.till %d is not newer than snapshot change number %d, using the snapshot file", state.FlagCursor, snapCN))
+		return fallbackBootDecision(cfg, nil, reasonRedisNotNewer), nil
+	}
+	decision, err := decideFromState(cfg, logger, state)
+	if err == nil && snapCNKnown && decision.Source == BootSourceRedis {
+		decision.Reason = fmt.Sprintf("redis flags.till %d is newer than snapshot change number %d", state.FlagCursor, snapCN)
+	}
+	return decision, err
 }
+
+// reasonRedisNotNewer is the boot reason when a valid redis state is not newer than the usable snapshot file.
+const reasonRedisNotNewer = "redis state is not newer than the snapshot file"
 
 // recordingSink forwards to the restore sink and keeps the first error it returned, so a failed restore can be told
 // apart from a failed read.
@@ -289,7 +365,12 @@ func (d BootDecision) Summary() BootSummary {
 // unless the redis state was turned off or skipped on purpose, or a valid snapshot file was used instead of it.
 func logBootSummary(logger logging.LoggerInterface, cfg *pconf.Main, s BootSummary) {
 	msg := fmt.Sprintf("redis boot summary: source=%s reason=%q skippedSegments=%d", s.Source, s.Reason, s.SkippedSegments)
-	intentional := s.Reason == "force-fresh-startup" || s.Reason == "redis state is disabled" || s.Reason == "valid snapshot file"
+	// A snapshot file that was configured but restored nothing is reported as cold (see start); the redis state problem
+	// was already warned about once by the decision, so the summary stays Info for it too.
+	snapshotFallback := s.Source == BootSourceSnapshotFile || (s.Source == BootSourceCold && cfg.Initialization.Snapshot != "")
+	intentional := s.Reason == "force-fresh-startup" || s.Reason == "redis state is disabled" || s.Reason == "valid snapshot file" || s.Reason == reasonRedisNotNewer ||
+		(snapshotFallback && (s.Reason == "absent redis state" || s.Reason == "redis unreachable at boot" ||
+			s.Reason == "corrupt redis state" || s.Reason == "foreign redis state"))
 	if s.Source != BootSourceRedis && cfg.Storage.Redis.Enabled && !intentional {
 		logger.Warning(msg)
 		return

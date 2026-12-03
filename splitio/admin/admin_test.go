@@ -14,6 +14,8 @@ import (
 	"github.com/splitio/go-split-commons/v10/storage/mocks"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 )
 
 type warningRecorder struct {
@@ -194,6 +196,63 @@ func TestNewServerRouteAuthBehaviour(t *testing.T) {
 
 			if resp.Code != tc.wantStatus {
 				t.Errorf("GET /info/ping status = %d, want %d", resp.Code, tc.wantStatus)
+			}
+		})
+	}
+}
+
+// healthStubMonitor reports a healthy application for the health route.
+type healthStubMonitor struct{}
+
+func (healthStubMonitor) GetHealthStatus() application.HealthDto {
+	return application.HealthDto{Healthy: true}
+}
+func (healthStubMonitor) NotifyEvent(int) {}
+func (healthStubMonitor) Reset(int, int)  {}
+func (healthStubMonitor) Start()          {}
+func (healthStubMonitor) Stop()           {}
+
+// healthStubRedisState is a StatusReporter stub; only its presence matters to the health route.
+type healthStubRedisState struct{}
+
+func (healthStubRedisState) Status() redisstate.Status { return redisstate.Status{Healthy: true} }
+
+// healthStubBootReport is a BootReporter stub with a fixed boot report.
+type healthStubBootReport struct{}
+
+func (healthStubBootReport) BootReport() redisstate.BootReport {
+	return redisstate.BootReport{Source: "redis", Reason: "stub"}
+}
+
+func TestAdminHealthBootReportGatedOnRedisState(t *testing.T) {
+	cases := map[string]struct {
+		redisState redisstate.StatusReporter
+		wantRedis  bool
+	}{
+		"redis state disabled": {redisState: nil, wantRedis: false},
+		"redis state enabled":  {redisState: healthStubRedisState{}, wantRedis: true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := &warningRecorder{}
+			opts := newTestServerOptions(rec, "", "")
+			opts.HcAppMonitor = healthStubMonitor{}
+			opts.Storages.RedisState = c.redisState
+			opts.Storages.BootReport = healthStubBootReport{}
+			srv, err := NewServer(opts)
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			resp := httptest.NewRecorder()
+			srv.server.Handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/health/application", nil))
+
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status %d, want 200", resp.Code)
+			}
+			body := resp.Body.String()
+			if got := strings.Contains(body, `"redis"`); got != c.wantRedis {
+				t.Fatalf("redis key present=%v, want %v; body: %s", got, c.wantRedis, body)
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/telemetry"
 	"github.com/splitio/go-toolkit/v5/backoff"
 	"github.com/splitio/go-toolkit/v5/logging"
+	bolt "go.etcd.io/bbolt"
 )
 
 // Start initialize in proxy mode
@@ -77,6 +79,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error parsing client key from provided apikey: %w", err), common.ExitInvalidApikey)
 	}
+
+	bootStart := time.Now()
 
 	// Initialization of DB
 	var dbpath = persistent.BoltInMemoryMode
@@ -129,9 +133,10 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		}
 	}()
 
-	// Boot order: a usable snapshot file wins and redis is not read; otherwise the redis boot read runs. With redis
-	// enabled an unusable snapshot file is logged and falls through to the redis read, and is fatal only when redis
-	// has no usable state either. An absent file is no snapshot when redis is enabled.
+	// Boot order: a usable snapshot file is compared with redis by change number (only the redis meta is read first)
+	// and the newer source wins; equal keeps the snapshot. With redis enabled an unusable snapshot file is logged and
+	// falls through to the redis read, and is fatal only when redis has no usable state either. An absent file is no
+	// snapshot when redis is enabled.
 	snapFile := cfg.Initialization.Snapshot
 	redisRead := bootAdminServer != nil
 	var snapPayload []byte
@@ -148,14 +153,32 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", snapErr))
 	}
 
-	var boot BootDecision
+	// Redis is compared with the snapshot file by change number, lazily: the snapshot file is written to a temporary
+	// file and read only after redis returned a valid meta. The temporary file is removed unless the snapshot wins.
+	peek := &snapshotPeek{payload: snapPayload, logger: logger}
+	defer peek.remove()
+
+	var bootOpts []bootOption
 	if snapUsable && redisRead {
-		boot = BootDecision{Source: BootSourceSnapshotFile, Reason: "valid snapshot file"}
-	} else {
-		boot, err = resolveRedisBootInto(cfg, logger, newBootReadClient, sink)
-		if err != nil {
-			return err
-		}
+		bootOpts = append(bootOpts, withSnapshotCN(peek.changeNumber))
+	}
+	boot, err := resolveRedisBootInto(cfg, logger, newBootReadClient, sink, bootOpts...)
+	if err != nil {
+		return err
+	}
+	if peek.err != nil {
+		// The snapshot file could not be opened: it is not usable, the redis decision above stands.
+		snapUsable = false
+		snapErr = peek.err
+	}
+	if boot.Source == BootSourceSnapshotFile && !snapUsable {
+		// A configured but missing, ignored or unopenable snapshot file restores nothing: the effective source is cold, for
+		// the boot log, the boot admin and the report alike.
+		boot.Source = BootSourceCold
+	}
+	if boot.Source == BootSourceRedis || snapErr != nil {
+		// The snapshot copy is not opened by this boot: remove it now, not at shutdown.
+		peek.remove()
 	}
 	summary := boot.Summary()
 	bootAdminServer.setSummary(summary)
@@ -165,7 +188,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 	bootAdminServer.setPhase(bootPhaseInitialSync)
 	if boot.Source == BootSourceRedis {
-		// Valid Redis state wins only over an unusable snapshot file; a usable file was taken before the redis read.
+		// Redis wins over an unusable snapshot file, or over a usable one when its flags.till is newer.
 		haveLocalState = redisBootIsLocalState(boot)
 	} else if snapFile != "" {
 		if snapErr != nil {
@@ -175,9 +198,14 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 			logger.Warning("snapshot cfg (apikey, version, flagsets) does not match the provided one. Ignoring snapshot and starting with empty storage.")
 		}
 		if snapUsable {
-			dbpath, err = snapshot.WritePayloadToTmpFile(snapPayload)
-			if err != nil {
-				return fmt.Errorf("error writing temporary snapshot file: %w", err)
+			if peek.path != "" {
+				dbpath = peek.path
+			} else {
+				dbpath, err = snapshot.WritePayloadToTmpFile(snapPayload)
+				if err != nil {
+					return common.NewInitError(fmt.Errorf("error writing temporary snapshot file: %w", err), common.ExitErrorDB)
+				}
+				peek.path = dbpath
 			}
 			haveLocalState = true
 			logger.Debug("Database created from snapshot at", dbpath)
@@ -189,6 +217,9 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 		}
+		// The temporary snapshot copy is now the live database; from here it is kept. A failed open above leaves it to
+		// the deferred removal.
+		peek.keep = peek.path != "" && peek.path == dbpath
 	}
 
 	// Set up the http proxy caching.
@@ -221,6 +252,10 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if afterRestoreHook != nil {
 		afterRestoreHook(splitStorage)
 	}
+	// The boot report is shown after boot by the admin observability and health routes. It is always set on this
+	// path, whatever the boot source.
+	bootReport := &redisstate.BootReportHolder{}
+	bootReport.Set(newBootReport(boot, haveLocalState, bootStart, splitStorage, ruleBasedStorage, segmentStorage))
 	// In lease mode the writer source stays closed until this process completes its first cloud sync, whatever the
 	// boot source (D11). The writer acquires the lease only after the gate opens, so a stale snapshot or Bolt boot never
 	// writes to Redis and never blocks a fresher proxy. With Redis disabled the gate is unused.
@@ -331,6 +366,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	/// specified refresh period)
 	before := time.Now()
 	err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+		bootReport.MarkInitialSyncComplete()
 		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
 		logger.Info("Synchronizer tasks started")
 		// Opens the writer gate. In lease mode the writer's own Start resync runs against the populated source, because the
@@ -375,6 +411,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if redisWriter != nil {
 		storages.RedisState = redisWriter
 	}
+	storages.BootReport = bootReport
 
 	// --------------------------- ADMIN DASHBOARD ------------------------------
 	cfgForAdmin := *cfg
@@ -509,6 +546,111 @@ func redisBootIsLocalState(boot BootDecision) bool {
 
 // errSnapshotConfigMismatch reports a snapshot made for another apikey, flag spec version or flag sets filter.
 var errSnapshotConfigMismatch = errors.New("snapshot cfg (apikey, version, flagsets) does not match the provided one")
+
+// newBootReport builds the boot report from the decision and the restored storages. Skipped segments are not counted
+// in the segment count, and are reported only for the redis source.
+func newBootReport(boot BootDecision, restoredLocalState bool, start time.Time, splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) redisstate.BootReport {
+	report := redisstate.BootReport{
+		Source:         string(boot.Source),
+		Reason:         boot.Reason,
+		Flags:          len(splits.SplitNames()),
+		Segments:       len(segs.NamesAndCount()),
+		BootDurationMs: time.Since(start).Milliseconds(),
+	}
+	if boot.Source == BootSourceSnapshotFile && !restoredLocalState {
+		// A configured but missing or ignored snapshot file restored nothing: the boot is cold.
+		report.Source = string(BootSourceCold)
+	}
+	if names, err := rbs.RuleBasedSegmentNames(); err == nil {
+		report.RuleBasedSegments = len(names)
+	} else {
+		report.RuleBasedSegments = -1
+	}
+	if boot.Source == BootSourceRedis {
+		report.SkippedSegments = boot.Summary().SkippedSegments
+	}
+	return report
+}
+
+// snapshotPeek holds the temporary copy of the snapshot file used to read its change number before redis is compared.
+// The copy is removed unless keep is set, which start sets once the real database opened on it.
+type snapshotPeek struct {
+	payload []byte
+	logger  logging.LoggerInterface
+	path    string // temporary file, empty until written
+	keep    bool
+	err     error // why the snapshot file cannot be opened, nil otherwise
+}
+
+// changeNumber writes the payload to a temporary file and returns the snapshot's highest flag change number. A write
+// failure is an init error (exit ErrorDB); a file that cannot be opened is remembered in err and returned.
+func (p *snapshotPeek) changeNumber() (int64, error) {
+	path, werr := snapshot.WritePayloadToTmpFile(p.payload)
+	p.path = path
+	if werr != nil {
+		return 0, common.NewInitError(fmt.Errorf("error writing temporary snapshot file: %w", werr), common.ExitErrorDB)
+	}
+	cn, perr := peekSnapshotFlagCN(path, p.logger)
+	if perr != nil {
+		p.logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", perr))
+		p.err = perr
+		return 0, perr
+	}
+	return cn, nil
+}
+
+// remove deletes the temporary copy unless it is kept. A failure is logged, not fatal (Windows cannot remove an open file).
+func (p *snapshotPeek) remove() {
+	if p.path == "" || p.keep {
+		return
+	}
+	if rerr := os.Remove(p.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		p.logger.Warning(fmt.Sprintf("error removing the temporary snapshot file %s: %v", p.path, rerr))
+	}
+	p.path = ""
+}
+
+// errCountLogger counts the errors the snapshot collection logs, so undecodable flags are not silently skipped.
+type errCountLogger struct {
+	logging.LoggerInterface
+	errors int
+}
+
+func (l *errCountLogger) Error(msg ...interface{}) { l.errors++ }
+
+// peekSnapshotFlagCN opens the snapshot database read-only and returns its highest flag change number, archived flags
+// included, like the storage does at preload: 0 or more for a readable bucket, -1 when the flags cannot be read. An
+// error means the database cannot be opened. The database is closed before return, so the real open can reuse the path.
+func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, error) {
+	db, err := persistent.NewBoltWrapper(path, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	if err != nil {
+		return -1, err
+	}
+	defer func() {
+		if cerr := db.Discard(); cerr != nil {
+			logger.Warning(fmt.Sprintf("error closing the snapshot database after reading its change number: %v", cerr))
+		}
+	}()
+	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil)}
+	all, err := persistent.NewSplitChangesCollection(db, counter).FetchAll()
+	if err != nil {
+		if !errors.Is(err, persistent.ErrorBucketNotFound) {
+			logger.Warning(fmt.Sprintf("snapshot flags unreadable, comparing as -1: %v", err))
+		}
+		return -1, nil
+	}
+	if counter.errors > 0 {
+		logger.Warning(fmt.Sprintf("%d feature flags in the snapshot file could not be decoded, comparing as -1", counter.errors))
+		return -1, nil
+	}
+	var cn int64
+	for i := range all {
+		if all[i].ChangeNumber > cn {
+			cn = all[i].ChangeNumber
+		}
+	}
+	return cn, nil
+}
 
 // loadBootSnapshot decodes and checks the configured snapshot file and returns its payload. It logs nothing. A missing
 // file is returned wrapping snapshot.ErrNonexistantFile.
