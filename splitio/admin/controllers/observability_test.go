@@ -329,6 +329,63 @@ func TestProxyObservabilityIncludesRedisState(t *testing.T) {
 	}
 }
 
+type fakeLeaseReporter struct {
+	fakeRedisStateReporter
+	lease redisstate.LeaseInfo
+}
+
+func (f *fakeLeaseReporter) Lease() redisstate.LeaseInfo { return f.lease }
+
+func TestObservabilityRedisStateIncludesLease(t *testing.T) {
+	t.Run("lease is added beside the existing keys", func(t *testing.T) {
+		reporter := &fakeLeaseReporter{
+			fakeRedisStateReporter: fakeRedisStateReporter{status: redisstate.Status{Healthy: true, PendingChanges: 7}},
+			lease:                  redisstate.LeaseInfo{Holder: true, Fence: 3, LastRenewUnixMs: 1700000002000},
+		}
+		state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
+		if state["healthy"] != true || state["pendingChanges"] != float64(7) {
+			t.Errorf("existing redisState keys must stay at the top level. Actual %v", state)
+		}
+		lease, ok := state["lease"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("redisState.lease should be an object. Actual %T", state["lease"])
+		}
+		want := map[string]interface{}{"holder": true, "fence": float64(3), "lastRenewUnixMs": float64(1700000002000)}
+		for k, v := range want {
+			if lease[k] != v {
+				t.Errorf("lease.%s should be %v. Actual %v", k, v, lease[k])
+			}
+		}
+	})
+
+	t.Run("owner is never serialized, in holder, standby and self-fenced views", func(t *testing.T) {
+		for name, tc := range map[string]redisstate.LeaseInfo{
+			"holder":      {Holder: true, Fence: 3, LastRenewUnixMs: 1700000002000},
+			"standby":     {},
+			"self-fenced": {Holder: false, Fence: 0, LastRenewUnixMs: 0},
+		} {
+			reporter := &fakeLeaseReporter{fakeRedisStateReporter: fakeRedisStateReporter{status: redisstate.Status{Healthy: true}}, lease: tc}
+			lease := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})["lease"].(map[string]interface{})
+			if _, ok := lease["owner"]; ok {
+				t.Errorf("%s: lease.owner must be absent. Actual %v", name, lease)
+			}
+			if len(lease) != 3 {
+				t.Errorf("%s: lease should have only holder, fence and lastRenewUnixMs. Actual %v", name, lease)
+			}
+			if lease["holder"] != tc.Holder || lease["fence"] != float64(tc.Fence) || lease["lastRenewUnixMs"] != float64(tc.LastRenewUnixMs) {
+				t.Errorf("%s: lease should match %+v. Actual %v", name, tc, lease)
+			}
+		}
+	})
+
+	t.Run("a reporter without lease info omits the key", func(t *testing.T) {
+		state := proxyObservabilityBody(t, &fakeRedisStateReporter{status: redisstate.Status{Healthy: true}})["redisState"].(map[string]interface{})
+		if _, ok := state["lease"]; ok {
+			t.Error("lease should be absent when the reporter has none")
+		}
+	})
+}
+
 func TestProxyObservabilityWithoutRedisStateUnchanged(t *testing.T) {
 	result := proxyObservabilityBody(t, nil)
 

@@ -186,6 +186,7 @@ func setupRedisState(cfg *pconf.Main, logger logging.LoggerInterface, splits *st
 		return nil, common.NewInitError(fmt.Errorf("error instantiating redis state client: %w", err), common.ExitRedisInitializationFailed)
 	default:
 		logger.Error(fmt.Sprintf("redis state: Redis is not reachable, the proxy keeps running and retries in the background: %v", err))
+		s.setStartupFault()
 	}
 	go s.run()
 	return s, nil
@@ -204,6 +205,7 @@ func newRedisStateSupervisor(cfg *pconf.Main, logger logging.LoggerInterface, sp
 		owner:        newLeaseOwner(),
 		leaseTTL:     time.Duration(cfg.Storage.Redis.LeaseTtlMs) * time.Millisecond,
 		resetPending: cfg.Initialization.ForceFreshStartup,
+		standby:      true, // not a fault before the role loop reports its first state
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
 	}
@@ -258,9 +260,13 @@ type redisStateSupervisor struct {
 	stopOnce sync.Once
 	done     chan struct{} // closed when the role loop has returned
 
-	mtx      sync.Mutex
-	lastErr  string
-	mismatch bool
+	mtx          sync.Mutex
+	lastErr      string
+	mismatch     bool
+	stopped      bool                 // guarded by mtx: this proxy's own writer stopped and no acquire attempt has run since
+	standby      bool                 // guarded by mtx: the last non-writer state is expected, not a fault
+	startupFault bool                 // guarded by mtx: Redis was unreachable at startup and no acquire attempt has run since
+	lease        redisstate.LeaseInfo // guarded by mtx
 }
 
 // detach removes the writer from the storages so they stop queuing changes for a writer that is gone.
@@ -279,6 +285,89 @@ func (s *redisStateSupervisor) Status() redisstate.Status {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	return redisstate.Status{LastError: s.lastErr, EnvironmentMismatch: s.mismatch}
+}
+
+// Lease returns this proxy's view of its writer lease. Holder is false while it is not the writer.
+func (s *redisStateSupervisor) Lease() redisstate.LeaseInfo {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	return s.lease
+}
+
+// setLease records the lease of the current term. renewed is the role clock time the lease was last extended.
+func (s *redisStateSupervisor) setLease(fence int64, renewed time.Time) {
+	s.mtx.Lock()
+	s.lease = redisstate.LeaseInfo{Holder: true, Fence: fence, LastRenewUnixMs: renewed.UnixMilli()}
+	s.mtx.Unlock()
+}
+
+// setLeaseUnlessFenced is setLease for a renew. When the self-fence timer already fenced the term, the lease info
+// stays cleared. The check and the write share one critical section with clearLease, so a renew that returns while
+// Abort is still blocked cannot bring the lease back.
+func (s *redisStateSupervisor) setLeaseUnlessFenced(t *term, renewed time.Time) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	if t.fencedNow.Load() {
+		return
+	}
+	s.lease = redisstate.LeaseInfo{Holder: true, Fence: t.token, LastRenewUnixMs: renewed.UnixMilli()}
+}
+
+// clearLease records that this proxy no longer holds the lease.
+func (s *redisStateSupervisor) clearLease() {
+	s.mtx.Lock()
+	s.lease = redisstate.LeaseInfo{}
+	s.mtx.Unlock()
+}
+
+// The only texts /health/dependencies can show for the Redis mirror. That route has no authentication, so it never
+// carries the error text (it can name Redis hosts and ports). The detail stays in the logs and in /admin/observability.
+const (
+	healthReasonWriterFailing = "redis writes are failing"
+	healthReasonMismatch      = "redis state belongs to another environment"
+	healthReasonNoLease       = "cannot take the writer lease"
+	healthReasonUnreachable   = "redis was unreachable at startup"
+	healthReasonStopped       = "the redis writer stopped"
+)
+
+// DependencyHealth reports whether the Redis state mirror is healthy, for /health/dependencies. The active writer is
+// healthy when its Status is. A proxy that is not the writer is healthy when that is expected (waiting for the first
+// cloud sync, or another proxy holds the lease) and unhealthy when Redis was unreachable at startup and nothing has
+// been tried since, or when it could not take the lease for another reason. The message is one of the fixed reasons.
+func (s *redisStateSupervisor) DependencyHealth() (healthy bool, message string) {
+	if h := s.writer.Load(); h != nil {
+		st := h.w.Status()
+		switch {
+		case st.Healthy:
+			return true, ""
+		case st.EnvironmentMismatch:
+			return false, healthReasonMismatch
+		default:
+			return false, healthReasonWriterFailing
+		}
+	}
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	switch {
+	case s.startupFault:
+		return false, healthReasonUnreachable
+	case s.standby:
+		return true, ""
+	case s.mismatch:
+		return false, healthReasonMismatch
+	case s.stopped:
+		return false, healthReasonStopped
+	default:
+		return false, healthReasonNoLease
+	}
+}
+
+// setStartupFault records that Redis could not be reached while the supervisor was being built. Any real result of the
+// role loop (a non-writer state other than waiting, or becoming the writer) ends it.
+func (s *redisStateSupervisor) setStartupFault() {
+	s.mtx.Lock()
+	s.startupFault = true
+	s.mtx.Unlock()
 }
 
 // Writer returns the active Writer, or nil while this proxy is not the writer.

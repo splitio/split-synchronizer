@@ -10,6 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
+	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
+	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services/counter"
 )
 
 type monitorMock struct {
@@ -88,5 +90,51 @@ func TestApplicationHealthCheckEndpointOk(t *testing.T) {
 	var result application.HealthDto
 	if err := json.Unmarshal(responseBody, &result); err != nil {
 		t.Error("there should be no error ", err)
+	}
+}
+
+type degradedCounter struct{}
+
+func (degradedCounter) NotifyHit(int, string) {}
+func (degradedCounter) Start()                {}
+func (degradedCounter) Stop()                 {}
+func (degradedCounter) IsHealthy() counter.HealthyResult {
+	return counter.HealthyResult{URL: "redis", Severity: counter.Degraded, Healthy: false, LastMessage: "redis down"}
+}
+
+func TestDependenciesDegradedRedisKeepsApplicationHealthy(t *testing.T) {
+	appHC := &monitorMock{statusCall: func() application.HealthDto { return application.HealthDto{Healthy: true} }}
+	deps := &services.MonitorImp{Counters: []counter.ServicesCounterInterface{degradedCounter{}}}
+
+	ctrl := NewHealthCheckController(logging.NewLogger(nil), appHC, deps)
+	router := gin.New()
+	ctrl.Register(router)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/dependencies", nil))
+	if rec.Code != 200 {
+		t.Fatalf("dependencies status code should be 200. Actual %d", rec.Code)
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["serviceStatus"] != "degraded" {
+		t.Errorf("serviceStatus should be degraded. Actual %v", raw["serviceStatus"])
+	}
+	item := raw["dependencies"].([]interface{})[0].(map[string]interface{})
+	for _, key := range []string{"service", "healthy", "message"} {
+		if _, ok := item[key]; !ok {
+			t.Errorf("item should keep the %q field", key)
+		}
+	}
+	if len(item) != 3 {
+		t.Errorf("item should keep its existing shape. Actual %v", item)
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/application", nil))
+	if rec.Code != 200 {
+		t.Errorf("application status code should stay 200. Actual %d", rec.Code)
 	}
 }

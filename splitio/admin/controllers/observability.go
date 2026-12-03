@@ -70,9 +70,30 @@ func (c *ProxyObservabilityController) observability(ctx *gin.Context) {
 	if c.redisState != nil {
 		status := c.redisState.Status()
 		status.LastError = truncateStatusError(status.LastError, maxRedisStateErrorBytes)
-		body["redisState"] = status
+		body["redisState"] = redisStateBody{Status: status, Lease: leaseOf(c.redisState)}
 	}
 	ctx.JSON(200, body)
+}
+
+// leaseReporter is implemented by a Redis state reporter that also knows its writer lease.
+type leaseReporter interface {
+	Lease() redisstate.LeaseInfo
+}
+
+// redisStateBody is the redisState section. The embedded Status keeps its own top-level keys; lease sits beside them.
+type redisStateBody struct {
+	redisstate.Status
+	Lease *redisstate.LeaseInfo `json:"lease,omitempty"`
+}
+
+// leaseOf returns the lease info of r, or nil when r does not report one.
+func leaseOf(r redisstate.StatusReporter) *redisstate.LeaseInfo {
+	lr, ok := r.(leaseReporter)
+	if !ok {
+		return nil
+	}
+	l := lr.Lease()
+	return &l
 }
 
 // maxRedisStateErrorBytes bounds the error text exposed on the endpoint, since it can carry raw network error text.

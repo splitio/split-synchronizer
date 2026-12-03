@@ -200,3 +200,12 @@ func boolArg(b bool) string {
 	}
 	return "0"
 }
+
+// LeaseInfo is what this proxy knows about its own writer lease, for the admin observability endpoint. Fence is the
+// fencing token of the current term: acquire bumps it once per term, so it is also the term number. The lease owner
+// id is not part of it: it is built from the host name and process id, and this endpoint must not show them.
+type LeaseInfo struct {
+	Holder          bool  `json:"holder"`
+	Fence           int64 `json:"fence"`
+	LastRenewUnixMs int64 `json:"lastRenewUnixMs"`
+}

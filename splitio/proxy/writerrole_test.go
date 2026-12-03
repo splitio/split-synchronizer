@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -176,23 +177,29 @@ type releaseCall struct {
 
 // fakeLease is a scriptable leaseAPI. Each method pops one scripted error per call, when one is queued.
 type fakeLease struct {
-	mu          sync.Mutex
-	token       int64
-	acquireErrs []error
-	renewErrs   []error
-	releaseErrs []error
-	renewGate   *gate
-	panicRenew  bool
-	gates       []*gate
-	acquires    []acquireCall
-	renews      int
-	releases    []releaseCall
-	closes      int
+	mu           sync.Mutex
+	token        int64
+	acquireErrs  []error
+	renewErrs    []error
+	releaseErrs  []error
+	renewGate    *gate
+	releaseGate  *gate
+	panicRenew   bool
+	panicAcquire bool
+	gates        []*gate
+	acquires     []acquireCall
+	renews       int
+	renewsDone   int
+	releases     []releaseCall
+	closes       int
 }
 
 func (f *fakeLease) Acquire(_ context.Context, _ redisstate.Keys, owner, fingerprint string, _ time.Duration, newTerm, forceFresh bool) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.panicAcquire {
+		panic("injected acquire panic")
+	}
 	call := acquireCall{owner: owner, fingerprint: fingerprint, newTerm: newTerm, forceFresh: forceFresh}
 	if len(f.acquireErrs) > 0 {
 		call.err = f.acquireErrs[0]
@@ -221,6 +228,7 @@ func (f *fakeLease) Renew(_ context.Context, _ redisstate.Keys, _ string, _ time
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.renewsDone++
 	if len(f.renewErrs) > 0 {
 		err := f.renewErrs[0]
 		f.renewErrs = f.renewErrs[1:]
@@ -230,6 +238,13 @@ func (f *fakeLease) Renew(_ context.Context, _ redisstate.Keys, _ string, _ time
 }
 
 func (f *fakeLease) Release(_ context.Context, _ redisstate.Keys, owner string, token int64) error {
+	f.mu.Lock()
+	g := f.releaseGate
+	f.releaseGate = nil
+	f.mu.Unlock()
+	if g != nil {
+		<-g.ch
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, releaseCall{owner: owner, token: token})
@@ -288,6 +303,13 @@ func (f *fakeLease) acquireCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.acquires)
+}
+
+// renewsReturned counts the Renew calls that came back from their gate, with or without an error.
+func (f *fakeLease) renewsReturned() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renewsDone
 }
 
 func (f *fakeLease) renewCount() int {
@@ -390,6 +412,9 @@ type fakeWriter struct {
 	aborts     atomic.Int32
 	resyncs    atomic.Int32
 	dead       atomic.Bool
+	unhealthy  atomic.Bool
+	mismatch   atomic.Bool
+	abortGate  atomic.Pointer[gate]
 
 	mu          sync.Mutex
 	startSource redisstate.Source
@@ -418,11 +443,22 @@ func (w *fakeWriter) Stop() {
 	}
 }
 
-func (w *fakeWriter) Abort()                    { w.aborts.Add(1); w.script.releaseHold() }
-func (w *fakeWriter) Reset() error              { return w.script.nextReset() }
-func (w *fakeWriter) Dead() bool                { return w.dead.Load() }
-func (w *fakeWriter) Status() redisstate.Status { return redisstate.Status{Healthy: true} }
-func (w *fakeWriter) RequestResync()            { w.resyncs.Add(1) }
+func (w *fakeWriter) Abort() {
+	w.aborts.Add(1)
+	if g := w.abortGate.Load(); g != nil {
+		<-g.ch
+	}
+	w.script.releaseHold()
+}
+func (w *fakeWriter) Reset() error { return w.script.nextReset() }
+func (w *fakeWriter) Dead() bool   { return w.dead.Load() }
+func (w *fakeWriter) Status() redisstate.Status {
+	if w.unhealthy.Load() {
+		return redisstate.Status{LastError: "redis down", EnvironmentMismatch: w.mismatch.Load()}
+	}
+	return redisstate.Status{Healthy: true}
+}
+func (w *fakeWriter) RequestResync() { w.resyncs.Add(1) }
 
 func (w *fakeWriter) source() redisstate.Source {
 	w.mu.Lock()
@@ -909,6 +945,25 @@ func TestWriterRoleStepDownClearsWriterStartedDuringStepDown(t *testing.T) {
 
 // TestWriterRolePanicStepsDownFully covers PR review comment 4: a panic in the role loop detaches the facades, clears
 // the published writer, aborts the Writer and releases the lease, so Status does not report a live writer.
+// A panic before any term exists leaves a dead role loop: the public reason says the writer stopped, not that the
+// lease cannot be taken.
+func TestWriterRolePanicWithoutTermReportsStopped(t *testing.T) {
+	h := newRoleHarness(t, false, false)
+	h.lease.mu.Lock()
+	h.lease.panicAcquire = true
+	h.lease.mu.Unlock()
+	h.gate.open()
+	select {
+	case <-h.sup.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("role loop did not exit after the panic")
+	}
+	assert.True(t, strings.HasPrefix(h.sup.Status().LastError, "not writer: role loop stopped"))
+	healthy, msg := h.sup.DependencyHealth()
+	assert.False(t, healthy)
+	assert.Equal(t, healthReasonStopped, msg)
+}
+
 func TestWriterRolePanicStepsDownFully(t *testing.T) {
 	h := newRoleHarness(t, false, true)
 	h.awaitStarted(1)
@@ -1198,3 +1253,333 @@ func TestTwoSupervisorsOneRedisSingleWriter(t *testing.T) {
 	assert.Equal(t, before, after, "the stale token changed nothing")
 	assert.Equal(t, newWriter.owner, admin.Get(ctx, keys.Lease()).Val(), "the lease still belongs to the new holder")
 }
+
+func TestDependencyHealthStandbyHealthyFaultsDegraded(t *testing.T) {
+	t.Run("waiting for the first cloud sync is healthy", func(t *testing.T) {
+		h := newRoleHarness(t, false, false)
+		eventually(t, func() bool { return h.sup.Status().LastError != "" }, "waiting state reported")
+		healthy, _ := h.sup.DependencyHealth()
+		assert.True(t, healthy)
+	})
+
+	t.Run("another proxy holds the lease is healthy", func(t *testing.T) {
+		h := newRoleHarness(t, false, false)
+		h.lease.failAcquire(redisstate.ErrLeaseHeld)
+		h.gate.open()
+		eventually(t, func() bool { return h.sup.Status().LastError == "not writer" }, "lease held reported")
+		healthy, _ := h.sup.DependencyHealth()
+		assert.True(t, healthy)
+	})
+
+	t.Run("an acquire error is unhealthy with the error as message", func(t *testing.T) {
+		h := newRoleHarness(t, false, false)
+		h.lease.failAcquire(errors.New("network melted 42"))
+		h.gate.open()
+		eventually(t, func() bool { return strings.Contains(h.sup.Status().LastError, "network melted 42") }, "acquire error reported")
+		healthy, msg := h.sup.DependencyHealth()
+		assert.False(t, healthy)
+		assert.Equal(t, healthReasonNoLease, msg)
+		assert.NotContains(t, msg, "network melted", "the unauthenticated route never carries the error text")
+	})
+
+	t.Run("a foreign fingerprint refusal is unhealthy", func(t *testing.T) {
+		h := newRoleHarness(t, false, false)
+		h.lease.failAcquire(redisstate.ErrEnvironmentMismatch)
+		h.gate.open()
+		eventually(t, func() bool { return h.sup.Status().EnvironmentMismatch }, "refusal reported")
+		healthy, _ := h.sup.DependencyHealth()
+		assert.False(t, healthy)
+	})
+
+	t.Run("the active writer follows its own status", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		healthy, _ := h.sup.DependencyHealth()
+		assert.True(t, healthy)
+
+		h.writerAt(0).unhealthy.Store(true)
+		healthy, msg := h.sup.DependencyHealth()
+		assert.False(t, healthy)
+		assert.Equal(t, healthReasonWriterFailing, msg)
+	})
+
+	t.Run("a lease lost after being the writer is unhealthy until the next state", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		h.lease.failRenew(errors.New("transient"), errors.New("transient"))
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.sup.Status().LastError != "" }, "step down reported")
+		healthy, _ := h.sup.DependencyHealth()
+		assert.False(t, healthy)
+	})
+}
+
+// A startup Redis failure survives the "waiting for first cloud sync" state and ends with the first real result.
+func TestStartupFaultEndsWithTheFirstRealState(t *testing.T) {
+	for name, tc := range map[string]struct {
+		acquireErr  error
+		wantHealthy bool
+		wantMessage string
+	}{
+		"another proxy holds the lease":    {acquireErr: redisstate.ErrLeaseHeld, wantHealthy: true},
+		"acquire fails for another reason": {acquireErr: errors.New("boom"), wantMessage: healthReasonNoLease},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newRoleHarness(t, false, false)
+			eventually(t, func() bool { return h.sup.Status().LastError != "" }, "waiting state reported")
+			h.sup.setStartupFault()
+			healthy, msg := h.sup.DependencyHealth()
+			assert.False(t, healthy)
+			assert.Equal(t, healthReasonUnreachable, msg)
+
+			h.lease.failAcquire(tc.acquireErr)
+			h.gate.open()
+			eventually(t, func() bool { return h.lease.acquireCount() == 1 }, "acquire attempted")
+			eventually(t, func() bool { _, m := h.sup.DependencyHealth(); return m != healthReasonUnreachable }, "fault replaced")
+			healthy, msg = h.sup.DependencyHealth()
+			assert.Equal(t, tc.wantHealthy, healthy)
+			assert.Equal(t, tc.wantMessage, msg)
+		})
+	}
+}
+
+// The step-down publishes the non-writer state and drops the lease info before it waits on the lease release, so a
+// poll during that wait does not see a healthy standby or a lease that is already given up.
+func TestStepDownIsVisibleBeforeTheLeaseReleaseReturns(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	require.True(t, h.sup.Lease().Holder)
+
+	release := newGate()
+	h.lease.mu.Lock()
+	h.lease.releaseGate = release
+	h.lease.mu.Unlock()
+	h.lease.failRenew(errors.New("transient"), errors.New("transient"))
+	h.clock.Advance(2 * time.Second)
+
+	eventually(t, func() bool { return !h.sup.Lease().Holder }, "lease info cleared while the release is still blocked")
+	assert.Empty(t, h.lease.releaseCalls(), "the release has not returned yet")
+	healthy, msg := h.sup.DependencyHealth()
+	assert.False(t, healthy)
+	assert.Equal(t, healthReasonStopped, msg)
+	close(release.ch)
+}
+
+// A stopped writer reports that it stopped, not that the lease cannot be taken, and keeps the mismatch of its status.
+func TestStoppedWriterKeepsItsMismatchAndReason(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	w := h.writerAt(0)
+	w.unhealthy.Store(true)
+	w.dead.Store(true)
+
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step down on dead writer")
+	healthy, msg := h.sup.DependencyHealth()
+	assert.False(t, healthy)
+	assert.Equal(t, healthReasonStopped, msg, "a stopped writer is not a lease problem")
+	assert.False(t, h.sup.Status().EnvironmentMismatch)
+
+	t.Run("environment mismatch survives the stop", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		w.unhealthy.Store(true)
+		w.mismatch.Store(true)
+		w.dead.Store(true)
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step down on dead writer")
+		healthy, msg := h.sup.DependencyHealth()
+		assert.False(t, healthy)
+		assert.Equal(t, healthReasonMismatch, msg)
+		assert.True(t, h.sup.Status().EnvironmentMismatch)
+	})
+}
+
+// When the self-fence timer aborts a writer whose renew is stuck, the fenced state and the cleared lease are visible
+// before the renew returns and the role loop reaches the step down.
+func TestSelfFenceIsVisibleWhileRenewIsStuck(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	w := h.writerAt(0)
+	require.True(t, h.sup.Lease().Holder)
+	// Abort blocks like a worker stuck in a Redis call, so the state must be published before it is called.
+	abortGate := newGate()
+	w.abortGate.Store(abortGate)
+	hung := h.lease.blockNextRenew()
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
+
+	assert.False(t, h.sup.Lease().Holder, "lease info is already cleared while Abort is blocked")
+	assert.Empty(t, h.lease.releaseCalls(), "the role loop has not stepped down yet")
+	healthy, msg := h.sup.DependencyHealth()
+	assert.False(t, healthy)
+	assert.Equal(t, healthReasonStopped, msg)
+
+	// The stuck renew returns while Abort is still blocked: it must not bring the lease info back.
+	hung.open()
+	eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "stuck renew returned")
+	settle()
+	assert.False(t, h.sup.Lease().Holder, "a late renew does not restore the lease while Abort is blocked")
+	close(abortGate.ch)
+}
+
+// A forced Reset that finishes after the self-fence published the stopped state must not make the writer active again,
+// even while the renew is stuck and the role loop cannot reach the step down.
+func TestResetFinishingAfterSelfFenceDoesNotRepublishTheWriter(t *testing.T) {
+	h := newRoleHarness(t, true, false)
+	h.script.holdReset()
+	h.gate.open()
+	eventually(t, func() bool { return h.script.resetCount() == 1 }, "Reset in progress")
+	w := h.writerAt(0)
+	abortGate := newGate()
+	w.abortGate.Store(abortGate)
+	hung := h.lease.blockNextRenew()
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
+	healthy, msg := h.sup.DependencyHealth()
+	require.False(t, healthy)
+	require.Equal(t, healthReasonStopped, msg)
+
+	h.script.releaseHold() // the Reset finishes while the renew is stuck
+	settle()
+	assert.Nil(t, h.active(), "the fenced term must not publish its writer")
+	healthy, msg = h.sup.DependencyHealth()
+	assert.False(t, healthy)
+	assert.Equal(t, healthReasonStopped, msg)
+	assert.False(t, h.sup.Lease().Holder)
+	// The renew returns while Abort is still blocked, so the role loop reads the Reset result before t.fenced closes.
+	hung.open()
+	eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "stuck renew returned")
+	settle()
+	assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the original cause stays")
+	assert.Empty(t, h.lease.releaseCalls(), "no step down before Abort returns")
+	close(abortGate.ch)
+	eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step down after Abort returns")
+	assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the step down keeps the first stop cause")
+	assert.NotContains(t, h.sup.Status().LastError, "starting the writer")
+	assert.Equal(t, 0, h.logCount("redis state: stepping down: starting the writer: the term was fenced before the writer started"))
+}
+
+// Later stops of the same term (a lease-lost renew, a failed late Reset) go through stepDown, which must keep the
+// self-fence cause that was published first.
+func TestFirstStopCauseSurvivesLaterStepDowns(t *testing.T) {
+	t.Run("a late lease-lost renew", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		abortGate := newGate()
+		w.abortGate.Store(abortGate)
+		h.lease.failRenew(redisstate.ErrLeaseLost)
+		hung := h.lease.blockNextRenew()
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
+		require.Contains(t, h.sup.Status().LastError, "lease deadline passed")
+
+		hung.open() // the renew answers lease lost while Abort is blocked
+		eventually(t, func() bool { return w.aborts.Load() == 2 }, "step down reached its own Abort")
+		assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the first stop cause stays")
+		assert.Equal(t, 1, h.logCount("redis state: not writer: lease deadline passed, writer aborted"), "logged once")
+		close(abortGate.ch)
+	})
+
+	t.Run("a late Reset error", func(t *testing.T) {
+		h := newRoleHarness(t, true, false)
+		h.script.failReset(errors.New("reset boom"))
+		h.script.holdReset()
+		h.gate.open()
+		eventually(t, func() bool { return h.script.resetCount() == 1 }, "Reset in progress")
+		w := h.writerAt(0)
+		abortGate := newGate()
+		w.abortGate.Store(abortGate)
+		hung := h.lease.blockNextRenew()
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
+
+		h.script.releaseHold() // the Reset fails while Abort is blocked
+		hung.open()
+		eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "stuck renew returned")
+		settle()
+		assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the first stop cause stays")
+		assert.NotContains(t, h.sup.Status().LastError, "reset boom")
+		close(abortGate.ch)
+	})
+}
+
+// leaseJSON serializes the lease the way /admin/observability does.
+func leaseJSON(t *testing.T, l redisstate.LeaseInfo) map[string]interface{} {
+	t.Helper()
+	raw, err := json.Marshal(l)
+	require.NoError(t, err)
+	var out map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &out))
+	return out
+}
+
+// The lease view never carries the owner id (host name and process id): not as the holder, not as a standby, not
+// after the self-fence, and the fence and renew time are right while it holds.
+func TestLeaseViewNeverShowsTheOwner(t *testing.T) {
+	t.Run("holder, then self-fenced", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		start := h.clock.Now()
+		h.awaitStarted(1)
+		got := leaseJSON(t, h.sup.Lease())
+		assert.NotContains(t, got, "owner")
+		assert.Equal(t, map[string]interface{}{"holder": true, "fence": float64(1), "lastRenewUnixMs": float64(start.UnixMilli())}, got)
+
+		hung := h.lease.blockNextRenew()
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return !h.sup.Lease().Holder }, "self-fence cleared the lease")
+		fenced := leaseJSON(t, h.sup.Lease())
+		assert.NotContains(t, fenced, "owner")
+		assert.Equal(t, map[string]interface{}{"holder": false, "fence": float64(0), "lastRenewUnixMs": float64(0)}, fenced)
+		hung.open()
+	})
+
+	t.Run("standby", func(t *testing.T) {
+		h := newRoleHarness(t, false, false)
+		h.lease.failAcquire(redisstate.ErrLeaseHeld)
+		h.gate.open()
+		eventually(t, func() bool { return h.sup.Status().LastError == "not writer" }, "standby reported")
+		got := leaseJSON(t, h.sup.Lease())
+		assert.NotContains(t, got, "owner")
+		assert.Equal(t, false, got["holder"])
+	})
+}
+
+func TestLeaseInfoFollowsAcquireRenewAndStepDown(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	start := h.clock.Now()
+	h.awaitStarted(1)
+
+	got := h.sup.Lease()
+	assert.Equal(t, redisstate.LeaseInfo{Holder: true, Fence: 1, LastRenewUnixMs: start.UnixMilli()}, got)
+
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "first renew")
+	eventually(t, func() bool { return h.sup.Lease().LastRenewUnixMs == start.Add(2*time.Second).UnixMilli() }, "renew time moved")
+	assert.Equal(t, int64(1), h.sup.Lease().Fence)
+
+	h.lease.failRenew(errors.New("transient"), errors.New("transient"))
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return !h.sup.Lease().Holder }, "lease cleared on step down")
+	assert.Equal(t, redisstate.LeaseInfo{}, h.sup.Lease())
+	assert.Equal(t, 1, h.logCount("redis state: lease acquired, fence 1"), "the fence is logged once per acquisition")
+
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.sup.Lease().Fence == 2 }, "next term has a higher fence")
+	assert.True(t, h.sup.Lease().Holder)
+}
+
+// The admin observability controller finds the lease through this method set.
+var _ interface{ Lease() redisstate.LeaseInfo } = (*redisStateSupervisor)(nil)

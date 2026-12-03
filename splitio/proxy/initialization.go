@@ -248,6 +248,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	splitsConfig, segmentsConfig, lsConfig := getAppCounterConfigs()
 	appMonitor := hcApplication.NewMonitorImp(splitsConfig, segmentsConfig, &lsConfig, nil, logger)
 	servicesMonitor := hcServices.NewMonitorImp(getServicesCountersConfig(*advanced), logger)
+	registerRedisHealthIfWriter(servicesMonitor, redisWriter)
 
 	// Creating Workers and Tasks
 	telemetryRecorder := api.NewHTTPTelemetryRecorder(cfg.Apikey, *advanced, logger)
