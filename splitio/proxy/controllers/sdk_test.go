@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	psmocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/mocks"
@@ -698,9 +699,99 @@ func TestMySegments(t *testing.T) {
 	splitStorage.AssertExpectations(t)
 	splitFetcher.AssertExpectations(t)
 	segmentStorage.AssertExpectations(t)
+
+	t.Run("nil_empty", func(t *testing.T) {
+		splitFetcher := &mocks.MockSplitFetcher{}
+		var splitStorage psmocks.ProxySplitStorageMock
+		var segmentStorage psmocks.ProxySegmentStorageMock
+		segmentStorage.On("SegmentsFor", "someKey").
+			Return([]string(nil), nil).
+			Once()
+
+		var rbsStorage psmocks.MockProxyRuleBasedSegmentStorage
+		rbsStorage.On("ChangesSince", int64(-1)).Return(&dtos.RuleBasedSegmentsDTO{}).Once()
+
+		resp := httptest.NewRecorder()
+		ctx, router := gin.CreateTestContext(resp)
+
+		logger := logging.NewLogger(nil)
+
+		group := router.Group("/api")
+		controller := NewSdkServerController(logger, splitFetcher, &splitStorage, &segmentStorage, &rbsStorage, flagsets.NewMatcher(false, nil), &largeSegmentStorageMock, specs.FLAG_V1_2)
+		controller.Register(group)
+
+		ctx.Request, _ = http.NewRequest(http.MethodGet, "/api/mySegments/someKey", nil)
+		ctx.Request.Header.Set("Authorization", "Bearer [redacted]")
+		ctx.Request.Header.Set("SplitSDKVersion", "go-1.1.1")
+		ctx.Request.Header.Set("SplitSDKMachineIp", "1.2.3.4")
+		ctx.Request.Header.Set("SplitSDKMachineName", "ip-1-2-3-4")
+		router.ServeHTTP(resp, ctx.Request)
+		assert.Equal(t, http.StatusOK, resp.Code)
+		assert.Equal(t, `{"mySegments":[]}`, resp.Body.String())
+
+		splitStorage.AssertExpectations(t)
+		splitFetcher.AssertExpectations(t)
+		segmentStorage.AssertExpectations(t)
+	})
 }
 
 func TestMySegmentsError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name     string
+		segments []string
+	}{
+		{name: "nil_result", segments: nil},
+		{name: "partial_result", segments: []string{"segment1"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			splitFetcher := &mocks.MockSplitFetcher{}
+			var splitStorage psmocks.ProxySplitStorageMock
+			var segmentStorage psmocks.ProxySegmentStorageMock
+			segmentStorage.On("SegmentsFor", "someKey").
+				Return(test.segments, errors.New("something")).
+				Once()
+
+			var rbsStorage psmocks.MockProxyRuleBasedSegmentStorage
+			rbsStorage.On("ChangesSince", int64(-1)).Return(&dtos.RuleBasedSegmentsDTO{}).Once()
+
+			var largeSegmentStorageMock largeSegmentStorageMock
+
+			resp := httptest.NewRecorder()
+			ctx, router := gin.CreateTestContext(resp)
+
+			logger := logging.NewLogger(nil)
+
+			group := router.Group("/api")
+			var surrogateSet bool
+			group.Use(func(ctx *gin.Context) {
+				ctx.Next()
+				_, surrogateSet = ctx.Get(caching.SurrogateContextKey)
+			})
+			controller := NewSdkServerController(logger, splitFetcher, &splitStorage, &segmentStorage, &rbsStorage, flagsets.NewMatcher(false, nil), &largeSegmentStorageMock, specs.FLAG_V1_2)
+			controller.Register(group)
+
+			ctx.Request, _ = http.NewRequest(http.MethodGet, "/api/mySegments/someKey", nil)
+			ctx.Request.Header.Set("Authorization", "Bearer someApiKey")
+			ctx.Request.Header.Set("SplitSDKVersion", "go-1.1.1")
+			ctx.Request.Header.Set("SplitSDKMachineIp", "1.2.3.4")
+			ctx.Request.Header.Set("SplitSDKMachineName", "ip-1-2-3-4")
+			router.ServeHTTP(resp, ctx.Request)
+			assert.Equal(t, http.StatusInternalServerError, resp.Code)
+			assert.Equal(t, "{}", resp.Body.String())
+			assert.False(t, surrogateSet)
+
+			splitStorage.AssertExpectations(t)
+			splitFetcher.AssertExpectations(t)
+			segmentStorage.AssertExpectations(t)
+		})
+	}
+}
+
+func TestMySegmentsErrorIsNotCached(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	splitFetcher := &mocks.MockSplitFetcher{}
@@ -709,28 +800,38 @@ func TestMySegmentsError(t *testing.T) {
 	segmentStorage.On("SegmentsFor", "someKey").
 		Return([]string(nil), errors.New("something")).
 		Once()
+	segmentStorage.On("SegmentsFor", "someKey").
+		Return([]string{"segment1"}, nil).
+		Once()
 
 	var rbsStorage psmocks.MockProxyRuleBasedSegmentStorage
 	rbsStorage.On("ChangesSince", int64(-1)).Return(&dtos.RuleBasedSegmentsDTO{}).Once()
 
 	var largeSegmentStorageMock largeSegmentStorageMock
 
-	resp := httptest.NewRecorder()
-	ctx, router := gin.CreateTestContext(resp)
-
 	logger := logging.NewLogger(nil)
-
+	router := gin.New()
 	group := router.Group("/api")
+	group.Use(caching.MakeProxyCache().Handle)
 	controller := NewSdkServerController(logger, splitFetcher, &splitStorage, &segmentStorage, &rbsStorage, flagsets.NewMatcher(false, nil), &largeSegmentStorageMock, specs.FLAG_V1_2)
 	controller.Register(group)
 
-	ctx.Request, _ = http.NewRequest(http.MethodGet, "/api/mySegments/someKey", nil)
-	ctx.Request.Header.Set("Authorization", "Bearer someApiKey")
-	ctx.Request.Header.Set("SplitSDKVersion", "go-1.1.1")
-	ctx.Request.Header.Set("SplitSDKMachineIp", "1.2.3.4")
-	ctx.Request.Header.Set("SplitSDKMachineName", "ip-1-2-3-4")
-	router.ServeHTTP(resp, ctx.Request)
-	assert.Equal(t, 500, resp.Code)
+	firstResp := httptest.NewRecorder()
+	firstReq, _ := http.NewRequest(http.MethodGet, "/api/mySegments/someKey", nil)
+	router.ServeHTTP(firstResp, firstReq)
+	assert.Equal(t, http.StatusInternalServerError, firstResp.Code)
+	assert.Zero(t, firstResp.Body.Len())
+
+	secondResp := httptest.NewRecorder()
+	secondReq, _ := http.NewRequest(http.MethodGet, "/api/mySegments/someKey", nil)
+	router.ServeHTTP(secondResp, secondReq)
+	assert.Equal(t, http.StatusOK, secondResp.Code)
+
+	var ms MSC
+	err := json.Unmarshal(secondResp.Body.Bytes(), &ms)
+	assert.Nil(t, err)
+	assert.Equal(t, MSC{MySegments: []dtos.MySegmentDTO{{Name: "segment1"}}}, ms)
+	segmentStorage.AssertNumberOfCalls(t, "SegmentsFor", 2)
 
 	splitStorage.AssertExpectations(t)
 	splitFetcher.AssertExpectations(t)
