@@ -14,6 +14,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-toolkit/v5/logging"
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
+	cconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
@@ -257,17 +258,32 @@ func TestSnapshotHashMatchNoWarningAndUsesSnapshot(t *testing.T) {
 
 func TestStartWithCacheFactoryUsesConfiguredSize(t *testing.T) {
 	for _, offline := range []bool{false, true} {
-		for _, size := range []int64{1000000, 2} {
-			t.Run(fmt.Sprintf("offline_%t_size_%d", offline, size), func(t *testing.T) {
+		for _, testCase := range []struct {
+			name     string
+			prepare  func(*pconf.Main)
+			wantSize int64
+		}{
+			{name: "defaults", prepare: func(cfg *pconf.Main) {
+				if err := cconf.PopulateDefaults(cfg); err != nil {
+					t.Fatal(err)
+				}
+			}, wantSize: 0},
+			{name: "zero", prepare: func(cfg *pconf.Main) {}, wantSize: 0},
+			{name: "explicit boundary", prepare: func(cfg *pconf.Main) {
+				cfg.Server.SetHTTPCacheSize(100000)
+			}, wantSize: 100000},
+		} {
+			t.Run(fmt.Sprintf("offline_%t_%s", offline, testCase.name), func(t *testing.T) {
 				cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}
-				cfg.Server.CacheSize = size
+				testCase.prepare(cfg)
+				cfg.Offline = offline
 				var calls []int64
 				err := startWithCacheFactory(logging.NewLogger(nil), cfg, func(size int64) (*gincache.Middleware, error) {
 					calls = append(calls, size)
 					return nil, nil
 				})
-				if len(calls) != 1 || calls[0] != size {
-					t.Fatalf("cache factory calls = %v, want [%d]", calls, size)
+				if len(calls) != 1 || calls[0] != testCase.wantSize {
+					t.Fatalf("cache factory calls = %v, want [%d]", calls, testCase.wantSize)
 				}
 				if err == nil {
 					t.Fatal("expected initialization to stop at mode-specific validation")

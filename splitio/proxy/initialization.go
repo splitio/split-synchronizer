@@ -51,7 +51,7 @@ func startWithCacheFactory(logger logging.LoggerInterface, cfg *pconf.Main, make
 
 	// Set up the http proxy caching.
 	// We need it fairly early since it's passed to the synchronizers, so that they can evict entries when a change is processed
-	httpCache, err := makeCache(cfg.Server.CacheSize)
+	httpCache, err := makeCache(cfg.Server.SelectedHTTPCacheSize())
 	if err != nil {
 		return common.NewInitError(err, common.ExitInvalidConfiguration)
 	}

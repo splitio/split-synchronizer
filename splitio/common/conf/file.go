@@ -48,6 +48,10 @@ func PopulateConfigFromFile(path string, target interface{}) error {
 	return nil
 }
 
+type defaultConfigPreparer interface {
+	PrepareDefaultConfig()
+}
+
 // WriteDefaultConfigFile writes the default config defition to a JSON file
 func WriteDefaultConfigFile(name string, definition interface{}) error {
 	if name == "" {
@@ -56,6 +60,9 @@ func WriteDefaultConfigFile(name string, definition interface{}) error {
 
 	if err := PopulateDefaults(definition); err != nil {
 		return fmt.Errorf("error populating defaults: %w", err)
+	}
+	if preparer, ok := definition.(defaultConfigPreparer); ok {
+		preparer.PrepareDefaultConfig()
 	}
 
 	data, err := json.MarshalIndent(definition, "", "  ")

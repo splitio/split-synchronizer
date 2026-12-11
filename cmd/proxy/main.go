@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 
@@ -18,11 +19,19 @@ const (
 	exitCodeConfigError = 1
 )
 
-func parseCliArgs() *cconf.CliFlags {
-	return cconf.ParseCliArgs(&conf.Main{})
+func parseCliArgs() (*cconf.CliFlags, *int64) {
+	cliArgs := cconf.ParseCliArgs(&conf.Main{})
+	var explicitCacheSize *int64
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "http-cache-size" {
+			value := f.Value.(flag.Getter).Get().(int64)
+			explicitCacheSize = &value
+		}
+	})
+	return cliArgs, explicitCacheSize
 }
 
-func setupConfig(cliArgs *cconf.CliFlags) (*conf.Main, error) {
+func setupConfig(cliArgs *cconf.CliFlags, explicitCacheSize *int64) (*conf.Main, error) {
 	proxyConf := conf.Main{}
 	cconf.PopulateDefaults(&proxyConf)
 
@@ -34,6 +43,9 @@ func setupConfig(cliArgs *cconf.CliFlags) (*conf.Main, error) {
 	}
 
 	cconf.PopulateFromArguments(&proxyConf, cliArgs.RawConfig)
+	if explicitCacheSize != nil {
+		proxyConf.Server.SetHTTPCacheSize(*explicitCacheSize)
+	}
 
 	var err error
 	proxyConf.FlagSetsFilter, err = cconf.ValidateFlagsets(proxyConf.FlagSetsFilter)
@@ -44,7 +56,7 @@ func main() {
 	fmt.Println(splitio.ASCILogo)
 	fmt.Printf("\nSplit Proxy - Version: %s (%s) \n", splitio.Version, splitio.CommitVersion)
 
-	cliArgs := parseCliArgs()
+	cliArgs, explicitCacheSize := parseCliArgs()
 	if *cliArgs.VersionInfo { //already printed, we can now exit
 		os.Exit(exitCodeSuccess)
 	}
@@ -58,7 +70,7 @@ func main() {
 		os.Exit(exitCodeSuccess)
 	}
 
-	cfg, err := setupConfig(cliArgs)
+	cfg, err := setupConfig(cliArgs, explicitCacheSize)
 	if err != nil {
 		var fsErr cconf.FlagSetValidationError
 		if errors.As(err, &fsErr) {

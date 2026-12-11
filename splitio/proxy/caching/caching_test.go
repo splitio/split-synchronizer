@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
 
 	"github.com/gin-gonic/gin"
@@ -40,46 +41,98 @@ func TestMySegmentsSurrogates(t *testing.T) {
 	assert.Equal(t, []string(nil), MakeSurrogateForMySegments([]dtos.MySegmentDTO{{Name: "segment1"}, {Name: "segment2"}}))
 }
 
-func TestMakeProxyCacheDefaults(t *testing.T) {
-	if cache := MakeProxyCache(); cache == nil {
-		t.Fatal("legacy constructor returned a nil cache")
-	}
-	normalized, err := normalizeCacheSize(cacheSize)
-	if err != nil || normalized != cacheSize {
-		t.Fatalf("normalizeCacheSize(cacheSize) = %d, %v; want %d, nil", normalized, err, cacheSize)
-	}
+type cacheFactorySpy struct {
+	options    []gincache.Options
+	middleware *gincache.Middleware
+}
 
-	normalized, err = normalizeCacheSize(0)
-	if err != nil || normalized != cacheSize {
-		t.Fatalf("normalizeCacheSize(0) = %d, %v; want %d, nil", normalized, err, cacheSize)
+func installCacheFactorySpy(t *testing.T) *cacheFactorySpy {
+	t.Helper()
+	spy := &cacheFactorySpy{middleware: &gincache.Middleware{}}
+	previous := ginCacheFactory
+	ginCacheFactory = func(options *gincache.Options) *gincache.Middleware {
+		spy.options = append(spy.options, *options)
+		return spy.middleware
+	}
+	t.Cleanup(func() { ginCacheFactory = previous })
+	return spy
+}
+
+func TestMakeProxyCacheDefaults(t *testing.T) {
+	spy := installCacheFactorySpy(t)
+	if cache := MakeProxyCache(); cache != spy.middleware {
+		t.Fatal("legacy constructor did not use the cache factory")
 	}
 	cache, err := MakeProxyCacheWithSize(0)
-	if err != nil {
-		t.Fatalf("MakeProxyCacheWithSize(0) returned an error: %v", err)
+	if err != nil || cache != spy.middleware {
+		t.Fatalf("MakeProxyCacheWithSize(0) = %v, %v", cache, err)
 	}
-	if cache == nil {
-		t.Fatal("zero-sized constructor returned a nil cache")
+	if len(spy.options) != 2 {
+		t.Fatalf("factory calls = %d, want 2", len(spy.options))
+	}
+	for _, options := range spy.options {
+		if options.Size != cacheSize || !options.SuccessfulOnly {
+			t.Fatalf("factory options = %+v, want Size=%d and SuccessfulOnly", options, cacheSize)
+		}
+	}
+}
+
+func TestMakeProxyCacheWithSizeUsesExactAllocationHint(t *testing.T) {
+	spy := installCacheFactorySpy(t)
+	for _, size := range []int64{1, 2, 100000} {
+		cache, err := MakeProxyCacheWithSize(size)
+		if err != nil || cache != spy.middleware {
+			t.Fatalf("MakeProxyCacheWithSize(%d) = %v, %v", size, cache, err)
+		}
+	}
+	if len(spy.options) != 3 {
+		t.Fatalf("factory calls = %d, want 3", len(spy.options))
+	}
+	for idx, size := range []int{1, 2, 100000} {
+		if spy.options[idx].Size != size || !spy.options[idx].SuccessfulOnly {
+			t.Fatalf("options[%d] = %+v, want Size=%d and SuccessfulOnly", idx, spy.options[idx], size)
+		}
 	}
 }
 
 func TestMakeProxyCacheWithSizeRejectsInvalidSizes(t *testing.T) {
-	cache, err := MakeProxyCacheWithSize(-1)
-	if err == nil || cache != nil {
-		t.Fatalf("MakeProxyCacheWithSize(-1) = %v, %v; want nil, error", cache, err)
+	spy := installCacheFactorySpy(t)
+	for _, testCase := range []struct {
+		size        int64
+		wantMessage []string
+	}{
+		{size: -1, wantMessage: []string{"http cache size must be non-negative"}},
+		{size: 100001, wantMessage: []string{"httpCacheSize", "100000"}},
+		{size: 1000000, wantMessage: []string{"httpCacheSize", "100000"}},
+	} {
+		cache, err := MakeProxyCacheWithSize(testCase.size)
+		if err == nil || cache != nil {
+			t.Fatalf("MakeProxyCacheWithSize(%d) = %v, %v; want nil, error", testCase.size, cache, err)
+		}
+		for _, message := range testCase.wantMessage {
+			assert.Contains(t, err.Error(), message)
+		}
 	}
-	assert.Contains(t, err.Error(), "http cache size must be non-negative")
+	if len(spy.options) != 0 {
+		t.Fatalf("invalid sizes reached factory %d times", len(spy.options))
+	}
 
 	maxInt := int64(^uint(0) >> 1)
 	normalized, err := normalizeCacheSize(maxInt)
-	if err != nil || normalized != int(maxInt) {
-		t.Fatalf("normalizeCacheSize(MaxInt) = %d, %v; want %d, nil", normalized, err, maxInt)
+	if err == nil || normalized != 0 {
+		t.Fatalf("normalizeCacheSize(MaxInt) = %d, %v; want maximum error", normalized, err)
 	}
+	assert.Contains(t, err.Error(), "httpCacheSize")
+	assert.Contains(t, err.Error(), "100000")
 	if maxInt < int64(^uint64(0)>>1) {
 		normalized, err = normalizeCacheSize(int64(uint64(maxInt) + 1))
-		if err == nil {
-			t.Fatalf("normalizeCacheSize(MaxInt+1) = %d, nil; want range error", normalized)
+		if err == nil || normalized != 0 {
+			t.Fatalf("normalizeCacheSize(MaxInt+1) = %d, %v; want range error", normalized, err)
 		}
 		assert.Contains(t, err.Error(), "http cache size exceeds platform int range")
+	}
+	if len(spy.options) != 0 {
+		t.Fatalf("range checks reached factory %d times", len(spy.options))
 	}
 }
 

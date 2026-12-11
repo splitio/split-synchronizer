@@ -2,10 +2,12 @@ package caching
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 
 	"github.com/gin-gonic/gin"
 )
@@ -30,7 +32,14 @@ const (
 	segmentPrefix = "se::"
 )
 
-const cacheSize = 1000000
+const (
+	cacheSize            = pconf.DefaultHTTPCacheSize
+	maxExplicitCacheSize = 100000
+)
+
+type cacheFactory func(options *gincache.Options) *gincache.Middleware
+
+var ginCacheFactory cacheFactory = gincache.New
 
 // MakeSurrogateForSegmentChanges creates a surrogate key for the segment being queried
 func MakeSurrogateForSegmentChanges(segmentName string) string {
@@ -53,33 +62,40 @@ func MakeMySegmentsEntries(key string) []string {
 
 // MakeProxyCache creates and configures a split-proxy-ready cache
 func MakeProxyCache() *gincache.Middleware {
-	return makeProxyCache(cacheSize)
+	return makeProxyCache(cacheSize, ginCacheFactory)
 }
 
 // MakeProxyCacheWithSize creates a split-proxy-ready cache with the configured entry capacity.
 func MakeProxyCacheWithSize(size int64) (*gincache.Middleware, error) {
+	return makeProxyCacheWithFactory(size, ginCacheFactory)
+}
+
+func makeProxyCacheWithFactory(size int64, factory cacheFactory) (*gincache.Middleware, error) {
 	normalized, err := normalizeCacheSize(size)
 	if err != nil {
 		return nil, err
 	}
-	return makeProxyCache(normalized), nil
+	return makeProxyCache(normalized, factory), nil
 }
 
 func normalizeCacheSize(size int64) (int, error) {
 	if size < 0 {
 		return 0, errors.New("http cache size must be non-negative")
 	}
-	if size == 0 {
-		size = cacheSize
-	}
 	if size > int64(^uint(0)>>1) {
 		return 0, errors.New("http cache size exceeds platform int range")
+	}
+	if size == 0 {
+		return cacheSize, nil
+	}
+	if size > maxExplicitCacheSize {
+		return 0, fmt.Errorf("httpCacheSize must not exceed %d", maxExplicitCacheSize)
 	}
 	return int(size), nil
 }
 
-func makeProxyCache(size int) *gincache.Middleware {
-	return gincache.New(&gincache.Options{
+func makeProxyCache(size int, factory cacheFactory) *gincache.Middleware {
+	return factory(&gincache.Options{
 		SuccessfulOnly: true, // we're not interested in caching non-200 responses
 		Size:           size,
 		KeyFactory:     keyFactoryFN,

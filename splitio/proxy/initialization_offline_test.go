@@ -178,6 +178,21 @@ func TestStartRejectsNegativeHTTPCacheSize(t *testing.T) {
 	}
 }
 
+func TestStartRejectsExplicitOversizedHTTPCacheSize(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		for _, size := range []int64{100001, 1000000} {
+			t.Run(fmt.Sprintf("offline_%t_size_%d", offline, size), func(t *testing.T) {
+				cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}
+				cfg.Server.CacheSize = size
+				err := Start(logging.NewLogger(nil), cfg)
+				assertInvalidConfiguration(t, err)
+				assert.Contains(t, err.Error(), "httpCacheSize")
+				assert.Contains(t, err.Error(), "100000")
+			})
+		}
+	}
+}
+
 func TestOfflineWarnsWhenFlagSetsFilterIsConfigured(t *testing.T) {
 	logger := &mockLogger{}
 	warnOfflineFlagSetsFilter(logger, nil)

@@ -40,7 +40,7 @@ func main() {
 	for _, collected := range collector.collected {
 		replacer := strings.NewReplacer(
 			"{cli}", collected.CliArg,
-			"{env}", *envPrefix + collected.Env,
+			"{env}", *envPrefix+collected.Env,
 			"{json}", collected.JSON,
 			"{desc}", collected.Description,
 			"{type}", collected.Type,
@@ -64,6 +64,9 @@ type OptionCollector struct {
 }
 
 func (o *OptionCollector) Collect(stack Stack, current reflect.StructField, value interface{}) bool {
+	if strings.Split(current.Tag.Get("json"), ",")[0] == "-" {
+		return true
+	}
 
 	var cliOpt string
 	stack.Each(func(f reflect.StructField) bool {
