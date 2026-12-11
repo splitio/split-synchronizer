@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -90,7 +91,7 @@ func (m *mockLogger) Warning(msg ...interface{}) {
 
 func (m *mockLogger) Debug(msg ...interface{}) {}
 func (m *mockLogger) Error(msg ...interface{}) {}
-func (m *mockLogger) Info(msg ...interface{}) {}
+func (m *mockLogger) Info(msg ...interface{})  {}
 
 func TestSnapshotHashMismatchLogsWarningAndIgnoresSnapshot(t *testing.T) {
 	// Create a temporary snapshot file with a specific hash
@@ -251,6 +252,35 @@ func TestSnapshotHashMatchNoWarningAndUsesSnapshot(t *testing.T) {
 	// Verify that snapshot is marked as valid
 	if !snapshotValid {
 		t.Error("snapshot should be marked as valid when hash matches")
+	}
+}
+
+func TestStartWithCacheFactoryUsesConfiguredSize(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		for _, size := range []int64{1000000, 2} {
+			t.Run(fmt.Sprintf("offline_%t_size_%d", offline, size), func(t *testing.T) {
+				cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}
+				cfg.Server.CacheSize = size
+				var calls []int64
+				err := startWithCacheFactory(logging.NewLogger(nil), cfg, func(size int64) (*gincache.Middleware, error) {
+					calls = append(calls, size)
+					return nil, nil
+				})
+				if len(calls) != 1 || calls[0] != size {
+					t.Fatalf("cache factory calls = %v, want [%d]", calls, size)
+				}
+				if err == nil {
+					t.Fatal("expected initialization to stop at mode-specific validation")
+				}
+				expectedError := "error parsing client key"
+				if offline {
+					expectedError = "offline mode requires a snapshot"
+				}
+				if !strings.Contains(err.Error(), expectedError) {
+					t.Fatalf("error = %q, want it to contain %q", err, expectedError)
+				}
+			})
+		}
 	}
 }
 

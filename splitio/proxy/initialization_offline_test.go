@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,6 +164,18 @@ func TestStartRejectsOverridesFileOutsideOfflineMode(t *testing.T) {
 			assert.NotContains(t, err.Error(), wantMsg)
 		}
 	})
+}
+
+func TestStartRejectsNegativeHTTPCacheSize(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offline_%t", offline), func(t *testing.T) {
+			cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}
+			cfg.Server.CacheSize = -1
+			err := Start(logging.NewLogger(nil), cfg)
+			assertInvalidConfiguration(t, err)
+			assert.Contains(t, err.Error(), "http cache size must be non-negative")
+		})
+	}
 }
 
 func TestOfflineWarnsWhenFlagSetsFilterIsConfigured(t *testing.T) {

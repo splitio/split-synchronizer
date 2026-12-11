@@ -26,6 +26,7 @@ import (
 	pTasks "github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
+	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
 	"github.com/splitio/go-split-commons/v10/flagsets"
@@ -40,12 +41,23 @@ import (
 
 // Start initialize in proxy mode
 func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
+	return startWithCacheFactory(logger, cfg, caching.MakeProxyCacheWithSize)
+}
+
+func startWithCacheFactory(logger logging.LoggerInterface, cfg *pconf.Main, makeCache func(int64) (*gincache.Middleware, error)) error {
 	if cfg.Initialization.OverridesFile != "" && !cfg.Offline {
 		return common.NewInitError(errors.New("treatment overrides require offline mode in this version"), common.ExitInvalidConfiguration)
 	}
 
+	// Set up the http proxy caching.
+	// We need it fairly early since it's passed to the synchronizers, so that they can evict entries when a change is processed
+	httpCache, err := makeCache(cfg.Server.CacheSize)
+	if err != nil {
+		return common.NewInitError(err, common.ExitInvalidConfiguration)
+	}
+
 	if cfg.Offline {
-		return startOffline(logger, cfg)
+		return startOffline(logger, cfg, httpCache)
 	}
 
 	clientKey, err := util.GetClientKey(cfg.Apikey)
@@ -87,10 +99,6 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 	}
-
-	// Set up the http proxy caching.
-	// We need it fairly early since it's passed to the synchronizers, so that they can evict entries when a change is processed
-	httpCache := caching.MakeProxyCache()
 
 	// Getting initial config data
 	advanced := cfg.BuildAdvancedConfig()

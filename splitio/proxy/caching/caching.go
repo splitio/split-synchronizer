@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/splitio/gincache"
@@ -52,9 +53,35 @@ func MakeMySegmentsEntries(key string) []string {
 
 // MakeProxyCache creates and configures a split-proxy-ready cache
 func MakeProxyCache() *gincache.Middleware {
+	return makeProxyCache(cacheSize)
+}
+
+// MakeProxyCacheWithSize creates a split-proxy-ready cache with the configured entry capacity.
+func MakeProxyCacheWithSize(size int64) (*gincache.Middleware, error) {
+	normalized, err := normalizeCacheSize(size)
+	if err != nil {
+		return nil, err
+	}
+	return makeProxyCache(normalized), nil
+}
+
+func normalizeCacheSize(size int64) (int, error) {
+	if size < 0 {
+		return 0, errors.New("http cache size must be non-negative")
+	}
+	if size == 0 {
+		size = cacheSize
+	}
+	if size > int64(^uint(0)>>1) {
+		return 0, errors.New("http cache size exceeds platform int range")
+	}
+	return int(size), nil
+}
+
+func makeProxyCache(size int) *gincache.Middleware {
 	return gincache.New(&gincache.Options{
 		SuccessfulOnly: true, // we're not interested in caching non-200 responses
-		Size:           cacheSize,
+		Size:           size,
 		KeyFactory:     keyFactoryFN,
 		// we make each request handler responsible for generating the surrogates.
 		// this way we can use segment names as surrogates for mysegments & segment changes

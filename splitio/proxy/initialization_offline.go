@@ -11,13 +11,13 @@ import (
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	pTasks "github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
+	"github.com/splitio/gincache"
 	commonsflagsets "github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
@@ -72,7 +72,7 @@ func warnOfflineLargeSegments(logger logging.LoggerInterface, names *set.ThreadU
 	logger.Warning("Split Proxy offline mode: the snapshot references large segments [" + strings.Join(items, ",") + "] but large-segment keys are not stored in snapshots. Flags that use them return the default treatment.")
 }
 
-func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
+func startOffline(logger logging.LoggerInterface, cfg *pconf.Main, httpCache *gincache.Middleware) error {
 	snap, payload, err := loadOfflineSnapshot(cfg)
 	if err != nil {
 		return err
@@ -105,8 +105,6 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		cfg.Observability.TimeSliceWidthSecs,
 		int(cfg.Observability.MaxTimeSliceCount),
 	)
-	httpCache := caching.MakeProxyCache()
-
 	// Load and validate before anything starts, so a bad overrides file exits with nothing running.
 	flagOverrides, overridesStamp, err := setupOverrides(logger, cfg.Initialization.OverridesFile, splitStorage, time.Now)
 	if err != nil {

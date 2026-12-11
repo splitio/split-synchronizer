@@ -1,7 +1,9 @@
 package caching
 
 import (
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -36,4 +38,118 @@ func TestMySegmentKeyGeneration(t *testing.T) {
 
 func TestMySegmentsSurrogates(t *testing.T) {
 	assert.Equal(t, []string(nil), MakeSurrogateForMySegments([]dtos.MySegmentDTO{{Name: "segment1"}, {Name: "segment2"}}))
+}
+
+func TestMakeProxyCacheDefaults(t *testing.T) {
+	if cache := MakeProxyCache(); cache == nil {
+		t.Fatal("legacy constructor returned a nil cache")
+	}
+	normalized, err := normalizeCacheSize(cacheSize)
+	if err != nil || normalized != cacheSize {
+		t.Fatalf("normalizeCacheSize(cacheSize) = %d, %v; want %d, nil", normalized, err, cacheSize)
+	}
+
+	normalized, err = normalizeCacheSize(0)
+	if err != nil || normalized != cacheSize {
+		t.Fatalf("normalizeCacheSize(0) = %d, %v; want %d, nil", normalized, err, cacheSize)
+	}
+	cache, err := MakeProxyCacheWithSize(0)
+	if err != nil {
+		t.Fatalf("MakeProxyCacheWithSize(0) returned an error: %v", err)
+	}
+	if cache == nil {
+		t.Fatal("zero-sized constructor returned a nil cache")
+	}
+}
+
+func TestMakeProxyCacheWithSizeRejectsInvalidSizes(t *testing.T) {
+	cache, err := MakeProxyCacheWithSize(-1)
+	if err == nil || cache != nil {
+		t.Fatalf("MakeProxyCacheWithSize(-1) = %v, %v; want nil, error", cache, err)
+	}
+	assert.Contains(t, err.Error(), "http cache size must be non-negative")
+
+	maxInt := int64(^uint(0) >> 1)
+	normalized, err := normalizeCacheSize(maxInt)
+	if err != nil || normalized != int(maxInt) {
+		t.Fatalf("normalizeCacheSize(MaxInt) = %d, %v; want %d, nil", normalized, err, maxInt)
+	}
+	if maxInt < int64(^uint64(0)>>1) {
+		normalized, err = normalizeCacheSize(int64(uint64(maxInt) + 1))
+		if err == nil {
+			t.Fatalf("normalizeCacheSize(MaxInt+1) = %d, nil; want range error", normalized)
+		}
+		assert.Contains(t, err.Error(), "http cache size exceeds platform int range")
+	}
+}
+
+func TestMakeProxyCacheWithSizeCapacity(t *testing.T) {
+	for _, testCase := range []struct {
+		size     int64
+		keyCount int
+	}{
+		{size: 1, keyCount: 2},
+		{size: 2, keyCount: 3},
+	} {
+		t.Run(fmt.Sprintf("size_%d", testCase.size), func(t *testing.T) {
+			assertCacheCapacity(t, testCase.size, testCase.keyCount)
+		})
+	}
+}
+
+func assertCacheCapacity(t *testing.T, size int64, keyCount int) {
+	t.Helper()
+	cache, err := MakeProxyCacheWithSize(size)
+	if err != nil {
+		t.Fatalf("MakeProxyCacheWithSize(%d) returned an error: %v", size, err)
+	}
+
+	handlerCalls := 0
+	failMisses := false
+	router := gin.New()
+	router.Use(cache.Handle)
+	router.GET("/api/splitChanges", func(ctx *gin.Context) {
+		handlerCalls++
+		if failMisses {
+			ctx.String(http.StatusInternalServerError, "miss")
+			return
+		}
+		ctx.String(http.StatusOK, "cached")
+	})
+
+	request := func(key int) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/splitChanges?key=%d", key), nil)
+		router.ServeHTTP(response, req)
+		return response
+	}
+
+	for key := 0; key < keyCount; key++ {
+		if response := request(key); response.Code != http.StatusOK {
+			t.Fatalf("population request %d returned status %d", key, response.Code)
+		}
+	}
+	if handlerCalls != keyCount {
+		t.Fatalf("population handler calls = %d, want %d", handlerCalls, keyCount)
+	}
+
+	failMisses = true
+	cachedResponses := 0
+	misses := 0
+	for key := 0; key < keyCount; key++ {
+		switch response := request(key); response.Code {
+		case http.StatusOK:
+			cachedResponses++
+		case http.StatusInternalServerError:
+			misses++
+		default:
+			t.Fatalf("probe request %d returned unexpected status %d", key, response.Code)
+		}
+	}
+	if cachedResponses != int(size) || misses != keyCount-int(size) {
+		t.Fatalf("probe results = %d cached, %d misses; want %d cached, %d misses", cachedResponses, misses, size, keyCount-int(size))
+	}
+	if handlerCalls != keyCount+misses {
+		t.Fatalf("total handler calls = %d, want %d", handlerCalls, keyCount+misses)
+	}
 }
