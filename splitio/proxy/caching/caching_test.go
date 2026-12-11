@@ -79,17 +79,18 @@ func TestMakeProxyCacheDefaults(t *testing.T) {
 
 func TestMakeProxyCacheWithSizeUsesExactAllocationHint(t *testing.T) {
 	spy := installCacheFactorySpy(t)
-	for _, size := range []int64{1, 2, 100000} {
+	sizes := []int64{1, 2, 100000, 100001, 1000000}
+	for _, size := range sizes {
 		cache, err := MakeProxyCacheWithSize(size)
 		if err != nil || cache != spy.middleware {
 			t.Fatalf("MakeProxyCacheWithSize(%d) = %v, %v", size, cache, err)
 		}
 	}
-	if len(spy.options) != 3 {
-		t.Fatalf("factory calls = %d, want 3", len(spy.options))
+	if len(spy.options) != len(sizes) {
+		t.Fatalf("factory calls = %d, want %d", len(spy.options), len(sizes))
 	}
-	for idx, size := range []int{1, 2, 100000} {
-		if spy.options[idx].Size != size || !spy.options[idx].SuccessfulOnly {
+	for idx, size := range sizes {
+		if spy.options[idx].Size != int(size) || !spy.options[idx].SuccessfulOnly {
 			t.Fatalf("options[%d] = %+v, want Size=%d and SuccessfulOnly", idx, spy.options[idx], size)
 		}
 	}
@@ -102,8 +103,6 @@ func TestMakeProxyCacheWithSizeRejectsInvalidSizes(t *testing.T) {
 		wantMessage []string
 	}{
 		{size: -1, wantMessage: []string{"http cache size must be non-negative"}},
-		{size: 100001, wantMessage: []string{"httpCacheSize", "100000"}},
-		{size: 1000000, wantMessage: []string{"httpCacheSize", "100000"}},
 	} {
 		cache, err := MakeProxyCacheWithSize(testCase.size)
 		if err == nil || cache != nil {
@@ -119,11 +118,9 @@ func TestMakeProxyCacheWithSizeRejectsInvalidSizes(t *testing.T) {
 
 	maxInt := int64(^uint(0) >> 1)
 	normalized, err := normalizeCacheSize(maxInt)
-	if err == nil || normalized != 0 {
-		t.Fatalf("normalizeCacheSize(MaxInt) = %d, %v; want maximum error", normalized, err)
+	if err != nil || normalized != int(maxInt) {
+		t.Fatalf("normalizeCacheSize(MaxInt) = %d, %v; want %d, nil", normalized, err, maxInt)
 	}
-	assert.Contains(t, err.Error(), "httpCacheSize")
-	assert.Contains(t, err.Error(), "100000")
 	if maxInt < int64(^uint64(0)>>1) {
 		normalized, err = normalizeCacheSize(int64(uint64(maxInt) + 1))
 		if err == nil || normalized != 0 {

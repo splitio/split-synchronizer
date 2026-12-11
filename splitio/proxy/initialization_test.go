@@ -267,11 +267,17 @@ func TestStartWithCacheFactoryUsesConfiguredSize(t *testing.T) {
 				if err := cconf.PopulateDefaults(cfg); err != nil {
 					t.Fatal(err)
 				}
-			}, wantSize: 0},
+			}, wantSize: 1000000},
 			{name: "zero", prepare: func(cfg *pconf.Main) {}, wantSize: 0},
-			{name: "explicit boundary", prepare: func(cfg *pconf.Main) {
-				cfg.Server.SetHTTPCacheSize(100000)
-			}, wantSize: 100000},
+			{name: "small", prepare: func(cfg *pconf.Main) {
+				cfg.Server.CacheSize = 2
+			}, wantSize: 2},
+			{name: "large", prepare: func(cfg *pconf.Main) {
+				cfg.Server.CacheSize = 100001
+			}, wantSize: 100001},
+			{name: "explicit default", prepare: func(cfg *pconf.Main) {
+				cfg.Server.CacheSize = 1000000
+			}, wantSize: 1000000},
 		} {
 			t.Run(fmt.Sprintf("offline_%t_%s", offline, testCase.name), func(t *testing.T) {
 				cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}

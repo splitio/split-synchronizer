@@ -166,28 +166,32 @@ func TestStartRejectsOverridesFileOutsideOfflineMode(t *testing.T) {
 	})
 }
 
-func TestStartRejectsNegativeHTTPCacheSize(t *testing.T) {
-	for _, offline := range []bool{false, true} {
-		t.Run(fmt.Sprintf("offline_%t", offline), func(t *testing.T) {
-			cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}
-			cfg.Server.CacheSize = -1
-			err := Start(logging.NewLogger(nil), cfg)
-			assertInvalidConfiguration(t, err)
-			assert.Contains(t, err.Error(), "http cache size must be non-negative")
+func TestStartRejectsInvalidHTTPCacheSize(t *testing.T) {
+	type invalidCacheSize struct {
+		name        string
+		size        int64
+		wantMessage string
+	}
+	testCases := []invalidCacheSize{
+		{name: "negative", size: -1, wantMessage: "http cache size must be non-negative"},
+	}
+	maxInt := int64(^uint(0) >> 1)
+	if maxInt < int64(^uint64(0)>>1) {
+		testCases = append(testCases, invalidCacheSize{
+			name: "platform range", size: int64(uint64(maxInt) + 1), wantMessage: "http cache size exceeds platform int range",
 		})
 	}
-}
 
-func TestStartRejectsExplicitOversizedHTTPCacheSize(t *testing.T) {
 	for _, offline := range []bool{false, true} {
-		for _, size := range []int64{100001, 1000000} {
-			t.Run(fmt.Sprintf("offline_%t_size_%d", offline, size), func(t *testing.T) {
+		for _, testCase := range testCases {
+			t.Run(fmt.Sprintf("offline_%t_%s", offline, testCase.name), func(t *testing.T) {
 				cfg := &pconf.Main{Offline: offline, FlagSpecVersion: "1.3"}
-				cfg.Server.CacheSize = size
+				cfg.Server.CacheSize = testCase.size
 				err := Start(logging.NewLogger(nil), cfg)
 				assertInvalidConfiguration(t, err)
-				assert.Contains(t, err.Error(), "httpCacheSize")
-				assert.Contains(t, err.Error(), "100000")
+				assert.Contains(t, err.Error(), testCase.wantMessage)
+				assert.NotContains(t, err.Error(), "error parsing client key")
+				assert.NotContains(t, err.Error(), "offline mode requires a snapshot")
 			})
 		}
 	}

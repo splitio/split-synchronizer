@@ -2,12 +2,10 @@ package caching
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
-	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 
 	"github.com/gin-gonic/gin"
 )
@@ -32,10 +30,7 @@ const (
 	segmentPrefix = "se::"
 )
 
-const (
-	cacheSize            = pconf.DefaultHTTPCacheSize
-	maxExplicitCacheSize = 100000
-)
+const cacheSize = 1000000
 
 type cacheFactory func(options *gincache.Options) *gincache.Middleware
 
@@ -66,6 +61,8 @@ func MakeProxyCache() *gincache.Middleware {
 }
 
 // MakeProxyCacheWithSize creates a split-proxy-ready cache with the configured entry capacity.
+// Gincache eagerly sizes a map from this value, so large values can increase startup memory.
+// Maximum and default policy is deferred to FME-21814.
 func MakeProxyCacheWithSize(size int64) (*gincache.Middleware, error) {
 	return makeProxyCacheWithFactory(size, ginCacheFactory)
 }
@@ -87,9 +84,6 @@ func normalizeCacheSize(size int64) (int, error) {
 	}
 	if size == 0 {
 		return cacheSize, nil
-	}
-	if size > maxExplicitCacheSize {
-		return 0, fmt.Errorf("httpCacheSize must not exceed %d", maxExplicitCacheSize)
 	}
 	return int(size), nil
 }

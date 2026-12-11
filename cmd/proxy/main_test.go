@@ -15,11 +15,12 @@ import (
 	"time"
 
 	"github.com/splitio/go-toolkit/v5/logging"
-	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	cconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 )
+
+var _ = pconf.Server{nil, "localhost", 3000, 2, cconf.TLS{}}
 
 func cliFlagsForTest(configFile string, rawConfig cconf.ArgMap) *cconf.CliFlags {
 	writeDefaultConfigFile := ""
@@ -41,66 +42,89 @@ func writeProxyConfig(t *testing.T, contents string) string {
 	return path
 }
 
-func TestSetupConfigHTTPCacheSize(t *testing.T) {
-	t.Run("RawConfig membership is not explicit CLI presence", func(t *testing.T) {
-		size := int64(pconf.DefaultHTTPCacheSize)
-		cfg, err := setupConfig(cliFlagsForTest("", cconf.ArgMap{"http-cache-size": &size}), nil)
+func TestSetupConfigHTTPCacheSizeDefaultsAndZero(t *testing.T) {
+	t.Run("unset retains default", func(t *testing.T) {
+		cfg, err := setupConfig(cliFlagsForTest("", nil))
 		if err != nil {
-			t.Fatalf("setupConfig returned an error: %v", err)
+			t.Fatal(err)
 		}
-		if cfg.Server.CacheSize != pconf.DefaultHTTPCacheSize || cfg.Server.CacheSizeSource != pconf.CacheSizeSourceDefault || cfg.Server.SelectedHTTPCacheSize() != 0 {
-			t.Fatalf("cache = %d, source = %d, selected = %d", cfg.Server.CacheSize, cfg.Server.CacheSizeSource, cfg.Server.SelectedHTTPCacheSize())
+		if cfg.Server.CacheSize != 1000000 {
+			t.Fatalf("cache size = %d, want 1000000", cfg.Server.CacheSize)
 		}
 	})
 
-	for _, size := range []int64{0, 100000, 100001, 1000000} {
-		t.Run(fmt.Sprintf("JSON_%d", size), func(t *testing.T) {
-			path := writeProxyConfig(t, fmt.Sprintf(`{"server":{"httpCacheSize":%d}}`, size))
-			cfg, err := setupConfig(cliFlagsForTest(path, nil), nil)
+	for _, testCase := range []struct {
+		name     string
+		contents string
+		want     int64
+	}{
+		{name: "JSON null retains default", contents: `{"server":{"httpCacheSize":null}}`, want: 1000000},
+		{name: "JSON zero remains zero", contents: `{"server":{"httpCacheSize":0}}`, want: 0},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := writeProxyConfig(t, testCase.contents)
+			cfg, err := setupConfig(cliFlagsForTest(path, nil))
 			if err != nil {
-				t.Fatalf("setupConfig returned an error: %v", err)
+				t.Fatal(err)
 			}
-			wantSelected := size
-			if size == 0 {
-				wantSelected = 0
-			}
-			if cfg.Server.CacheSize != size || cfg.Server.CacheSizeSource != pconf.CacheSizeSourceExplicit || cfg.Server.SelectedHTTPCacheSize() != wantSelected {
-				t.Fatalf("cache = %d, source = %d, selected = %d", cfg.Server.CacheSize, cfg.Server.CacheSizeSource, cfg.Server.SelectedHTTPCacheSize())
+			if cfg.Server.CacheSize != testCase.want {
+				t.Fatalf("cache size = %d, want %d", cfg.Server.CacheSize, testCase.want)
 			}
 		})
+	}
+
+	t.Run("CLI zero remains zero", func(t *testing.T) {
+		cfg, err := setupConfig(parseProxyCLIForTest(t, "-http-cache-size=0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Server.CacheSize != 0 {
+			t.Fatalf("cache size = %d, want 0", cfg.Server.CacheSize)
+		}
+	})
+}
+
+func TestSetupConfigHTTPCacheSizePassesThroughCustomValues(t *testing.T) {
+	for _, source := range []string{"JSON", "CLI"} {
+		for _, size := range []int64{2, 100001, 1000000} {
+			t.Run(fmt.Sprintf("%s_%d", source, size), func(t *testing.T) {
+				var cliArgs *cconf.CliFlags
+				if source == "JSON" {
+					path := writeProxyConfig(t, fmt.Sprintf(`{"server":{"httpCacheSize":%d}}`, size))
+					cliArgs = cliFlagsForTest(path, nil)
+				} else {
+					cliArgs = parseProxyCLIForTest(t, fmt.Sprintf("-http-cache-size=%d", size))
+				}
+				cfg, err := setupConfig(cliArgs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.Server.CacheSize != size {
+					t.Fatalf("cache size = %d, want %d", cfg.Server.CacheSize, size)
+				}
+			})
+		}
 	}
 
 	for _, testCase := range []struct {
 		jsonSize int64
 		cliSize  int64
 	}{
-		{jsonSize: 100001, cliSize: 100000},
-		{jsonSize: 100000, cliSize: 100001},
-		{jsonSize: 2, cliSize: 1000000},
+		{jsonSize: 2, cliSize: 100001},
+		{jsonSize: 100001, cliSize: 2},
 	} {
 		t.Run(fmt.Sprintf("CLI_%d_overrides_JSON_%d", testCase.cliSize, testCase.jsonSize), func(t *testing.T) {
 			path := writeProxyConfig(t, fmt.Sprintf(`{"server":{"httpCacheSize":%d}}`, testCase.jsonSize))
-			size := testCase.cliSize
-			cfg, err := setupConfig(cliFlagsForTest(path, cconf.ArgMap{"http-cache-size": &size}), &size)
+			cliSize := testCase.cliSize
+			cfg, err := setupConfig(cliFlagsForTest(path, cconf.ArgMap{"http-cache-size": &cliSize}))
 			if err != nil {
-				t.Fatalf("setupConfig returned an error: %v", err)
+				t.Fatal(err)
 			}
-			if cfg.Server.CacheSize != testCase.cliSize || cfg.Server.CacheSizeSource != pconf.CacheSizeSourceExplicit || cfg.Server.SelectedHTTPCacheSize() != testCase.cliSize {
-				t.Fatalf("cache = %d, source = %d, selected = %d", cfg.Server.CacheSize, cfg.Server.CacheSizeSource, cfg.Server.SelectedHTTPCacheSize())
+			if cfg.Server.CacheSize != testCase.cliSize {
+				t.Fatalf("cache size = %d, want %d", cfg.Server.CacheSize, testCase.cliSize)
 			}
 		})
 	}
-
-	t.Run("absent CLI retains JSON", func(t *testing.T) {
-		path := writeProxyConfig(t, `{"server":{"httpCacheSize":100000}}`)
-		cfg, err := setupConfig(cliFlagsForTest(path, nil), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfg.Server.SelectedHTTPCacheSize() != 100000 || cfg.Server.CacheSizeSource != pconf.CacheSizeSourceExplicit {
-			t.Fatalf("cache = %d, source = %d", cfg.Server.SelectedHTTPCacheSize(), cfg.Server.CacheSizeSource)
-		}
-	})
 }
 
 func TestSetupConfigRejectsInvalidHTTPCacheSize(t *testing.T) {
@@ -108,11 +132,10 @@ func TestSetupConfigRejectsInvalidHTTPCacheSize(t *testing.T) {
 		"wrong type":     `{"server":{"httpCacheSize":"two"}}`,
 		"int64 overflow": `{"server":{"httpCacheSize":9223372036854775808}}`,
 		"unknown field":  `{"server":{"unknown":2}}`,
-		"literal dash":   `{"server":{"-":2}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeProxyConfig(t, contents)
-			cfg, err := setupConfig(cliFlagsForTest(path, nil), nil)
+			cfg, err := setupConfig(cliFlagsForTest(path, nil))
 			if err == nil {
 				t.Fatal("setupConfig should reject invalid httpCacheSize")
 			}
@@ -124,20 +147,9 @@ func TestSetupConfigRejectsInvalidHTTPCacheSize(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("null retains implicit default", func(t *testing.T) {
-		path := writeProxyConfig(t, `{"server":{"httpCacheSize":null}}`)
-		cfg, err := setupConfig(cliFlagsForTest(path, nil), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfg.Server.CacheSize != pconf.DefaultHTTPCacheSize || cfg.Server.CacheSizeSource != pconf.CacheSizeSourceDefault || cfg.Server.SelectedHTTPCacheSize() != 0 {
-			t.Fatalf("cache = %d, source = %d, selected = %d", cfg.Server.CacheSize, cfg.Server.CacheSizeSource, cfg.Server.SelectedHTTPCacheSize())
-		}
-	})
 }
 
-func parseProxyCLIForTest(t *testing.T, args ...string) (*cconf.CliFlags, *int64) {
+func parseProxyCLIForTest(t *testing.T, args ...string) *cconf.CliFlags {
 	t.Helper()
 	previousFlags := flag.CommandLine
 	previousArgs := os.Args
@@ -149,65 +161,6 @@ func parseProxyCLIForTest(t *testing.T, args ...string) (*cconf.CliFlags, *int64
 		os.Args = previousArgs
 	})
 	return parseCliArgs()
-}
-
-func TestParseCLIArgsTracksExplicitHTTPCacheSize(t *testing.T) {
-	for _, testCase := range []struct {
-		name     string
-		args     []string
-		want     int64
-		explicit bool
-	}{
-		{name: "omitted"},
-		{name: "zero", args: []string{"-http-cache-size=0"}, want: 0, explicit: true},
-		{name: "boundary", args: []string{"-http-cache-size=100000"}, want: 100000, explicit: true},
-		{name: "explicit default", args: []string{"-http-cache-size=1000000"}, want: 1000000, explicit: true},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			cliArgs, explicit := parseProxyCLIForTest(t, testCase.args...)
-			if testCase.explicit != (explicit != nil) {
-				t.Fatalf("explicit cache size = %v, want presence %t", explicit, testCase.explicit)
-			}
-			if explicit != nil && *explicit != testCase.want {
-				t.Fatalf("explicit cache size = %d, want %d", *explicit, testCase.want)
-			}
-			cfg, err := setupConfig(cliArgs, explicit)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if testCase.explicit {
-				if cfg.Server.CacheSizeSource != pconf.CacheSizeSourceExplicit || cfg.Server.SelectedHTTPCacheSize() != testCase.want {
-					t.Fatalf("cache = %d, source = %d", cfg.Server.SelectedHTTPCacheSize(), cfg.Server.CacheSizeSource)
-				}
-				for _, offline := range []bool{false, true} {
-					cfg.Offline = offline
-					if testCase.want == 1000000 {
-						assertStartRejectsCacheSize(t, cfg, "httpCacheSize", "100000")
-					} else {
-						assertStartPassesCacheValidation(t, cfg)
-					}
-				}
-			} else if cfg.Server.CacheSizeSource != pconf.CacheSizeSourceDefault || cfg.Server.SelectedHTTPCacheSize() != 0 {
-				t.Fatalf("omitted CLI cache = %d, source = %d", cfg.Server.SelectedHTTPCacheSize(), cfg.Server.CacheSizeSource)
-			}
-		})
-	}
-
-	t.Run("JSON plus explicit default CLI", func(t *testing.T) {
-		path := writeProxyConfig(t, `{"server":{"httpCacheSize":2}}`)
-		cliArgs, explicit := parseProxyCLIForTest(t, "-config="+path, "-http-cache-size=1000000")
-		if explicit == nil || *explicit != 1000000 {
-			t.Fatalf("explicit cache size = %v", explicit)
-		}
-		cfg, err := setupConfig(cliArgs, explicit)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, offline := range []bool{false, true} {
-			cfg.Offline = offline
-			assertStartRejectsCacheSize(t, cfg, "httpCacheSize", "100000")
-		}
-	})
 }
 
 func TestPublicCLIRejectsMalformedHTTPCacheSize(t *testing.T) {
@@ -233,23 +186,6 @@ func TestPublicCLIRejectsMalformedHTTPCacheSize(t *testing.T) {
 	}
 }
 
-func assertStartRejectsCacheSize(t *testing.T, cfg *pconf.Main, messages ...string) {
-	t.Helper()
-	err := proxy.Start(logging.NewLogger(nil), cfg)
-	var initErr *common.InitializationError
-	if !errors.As(err, &initErr) || initErr.ExitCode() != common.ExitInvalidConfiguration {
-		t.Fatalf("Start error = %v, want ExitInvalidConfiguration", err)
-	}
-	for _, message := range messages {
-		if !strings.Contains(err.Error(), message) {
-			t.Fatalf("Start error = %q, want it to contain %q", err, message)
-		}
-	}
-	if strings.Contains(err.Error(), "error parsing client key") || strings.Contains(err.Error(), "offline mode requires a snapshot") {
-		t.Fatalf("cache validation did not fail before mode validation: %v", err)
-	}
-}
-
 func assertStartPassesCacheValidation(t *testing.T, cfg *pconf.Main) {
 	t.Helper()
 	err := proxy.Start(logging.NewLogger(nil), cfg)
@@ -265,35 +201,23 @@ func assertStartPassesCacheValidation(t *testing.T, cfg *pconf.Main) {
 	}
 }
 
-func TestSetupConfigAndStartValidateHTTPCacheSize(t *testing.T) {
+func TestSetupConfigAndStartAcceptSmallHTTPCacheSize(t *testing.T) {
 	for _, source := range []string{"JSON", "CLI"} {
-		for _, size := range []int64{-1, 0, 100000, 100001, 1000000} {
-			t.Run(fmt.Sprintf("%s_%d", source, size), func(t *testing.T) {
-				var configFile string
-				var rawConfig cconf.ArgMap
-				var explicit *int64
+		for _, offline := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_offline_%t", source, offline), func(t *testing.T) {
+				var cliArgs *cconf.CliFlags
 				if source == "JSON" {
-					configFile = writeProxyConfig(t, fmt.Sprintf(`{"server":{"httpCacheSize":%d}}`, size))
+					path := writeProxyConfig(t, `{"server":{"httpCacheSize":2}}`)
+					cliArgs = cliFlagsForTest(path, nil)
 				} else {
-					explicit = new(int64)
-					*explicit = size
-					rawConfig = cconf.ArgMap{"http-cache-size": explicit}
+					cliArgs = parseProxyCLIForTest(t, "-http-cache-size=2")
 				}
-				cfg, err := setupConfig(cliFlagsForTest(configFile, rawConfig), explicit)
+				cfg, err := setupConfig(cliArgs)
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, offline := range []bool{false, true} {
-					cfg.Offline = offline
-					switch {
-					case size < 0:
-						assertStartRejectsCacheSize(t, cfg, "http cache size must be non-negative")
-					case size > 100000:
-						assertStartRejectsCacheSize(t, cfg, "httpCacheSize", "100000")
-					default:
-						assertStartPassesCacheValidation(t, cfg)
-					}
-				}
+				cfg.Offline = offline
+				assertStartPassesCacheValidation(t, cfg)
 			})
 		}
 	}
@@ -316,22 +240,25 @@ func TestGeneratedDefaultConfigHTTPCacheSizeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(generated["server"], &server); err != nil {
 		t.Fatal(err)
 	}
-	if string(server["httpCacheSize"]) != "0" {
-		t.Fatalf("generated httpCacheSize = %s, want 0", server["httpCacheSize"])
+	if string(server["httpCacheSize"]) != "1000000" {
+		t.Fatalf("generated httpCacheSize = %s, want 1000000", server["httpCacheSize"])
 	}
 	if _, ok := server["CacheSizeSource"]; ok || strings.Contains(string(raw), `"-":`) {
 		t.Fatalf("generated config contains provenance metadata: %s", raw)
 	}
 
-	cfg, err := setupConfig(cliFlagsForTest(path, nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Server.SelectedHTTPCacheSize() != 0 || cfg.Server.CacheSizeSource != pconf.CacheSizeSourceExplicit {
-		t.Fatalf("reloaded cache = %d, source = %d", cfg.Server.SelectedHTTPCacheSize(), cfg.Server.CacheSizeSource)
-	}
-	for _, offline := range []bool{false, true} {
-		cfg.Offline = offline
-		assertStartPassesCacheValidation(t, cfg)
+	for name, configPath := range map[string]string{
+		"generated default":           path,
+		"pre-change explicit default": writeProxyConfig(t, `{"server":{"httpCacheSize":1000000}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := setupConfig(cliFlagsForTest(configPath, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Server.CacheSize != 1000000 {
+				t.Fatalf("reloaded cache size = %d, want 1000000", cfg.Server.CacheSize)
+			}
+		})
 	}
 }
