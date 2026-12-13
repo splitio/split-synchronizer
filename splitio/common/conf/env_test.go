@@ -1,6 +1,8 @@
 package conf
 
 import (
+	"flag"
+	"os"
 	"testing"
 
 	"github.com/splitio/go-toolkit/v5/common"
@@ -46,6 +48,62 @@ func TestPopulateFromEnvironment(t *testing.T) {
 	PopulateFromArguments(target, ArgMap{"f2": common.StringRef("CLI")})
 	if target.F2 != "CLI" {
 		t.Error("expected explicit CLI argument to override environment. Got: ", target.F2)
+	}
+}
+
+func TestDefaultValuedOverridesAreApplied(t *testing.T) {
+	t.Setenv("SPLIT_TEST_F0", "42")
+	t.Setenv("SPLIT_TEST_F1", "123")
+	t.Setenv("SPLIT_TEST_F2", "HOLA")
+	t.Setenv("SPLIT_TEST_F3", "false")
+	t.Setenv("SPLIT_TEST_F4", "e1,e2")
+	t.Setenv("SPLIT_TEST_FF1", "CHAU")
+	t.Setenv("SPLIT_TEST_NEST_FF1", "CHAU")
+
+	target := &someConf{
+		F0: 100,
+		F1: 999,
+		F2: "custom",
+		F3: true,
+		F4: []string{"custom"},
+		F5: nestedConf{F1: "custom"},
+		F6: nestedConf{F1: "custom"},
+	}
+	if err := PopulateFromEnvironment(target, "SPLIT_TEST"); err != nil {
+		t.Fatal(err)
+	}
+	if target.F0 != 42 || target.F1 != 123 || target.F2 != "HOLA" || target.F3 || len(target.F4) != 2 || target.F4[0] != "e1" || target.F4[1] != "e2" {
+		t.Error("environment values equal to defaults were not applied: ", target)
+	}
+	if target.F5.F1 != "CHAU" || target.F6.F1 != "CHAU" {
+		t.Error("nested environment values equal to defaults were not applied: ", target)
+	}
+
+	target.F1 = 999
+	PopulateFromArguments(target, ArgMap{"f1": common.Int64Ref(123)})
+	if target.F1 != 123 {
+		t.Error("explicit CLI value equal to the default was not applied: ", target.F1)
+	}
+}
+
+func TestParseCliArgsOnlyIncludesVisitedFlags(t *testing.T) {
+	originalCommandLine := flag.CommandLine
+	originalArgs := os.Args
+	flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
+	os.Args = []string{"test", "-f1=123"}
+	t.Cleanup(func() {
+		flag.CommandLine = originalCommandLine
+		os.Args = originalArgs
+	})
+
+	flags := ParseCliArgs(&someConf{})
+	if len(flags.RawConfig) != 1 {
+		t.Fatal("expected only the explicitly visited flag. Got: ", flags.RawConfig)
+	}
+	target := &someConf{F1: 999, F2: "custom"}
+	PopulateFromArguments(target, flags.RawConfig)
+	if target.F1 != 123 || target.F2 != "custom" {
+		t.Error("visited default value was not applied or an unvisited flag overwrote config: ", target)
 	}
 }
 

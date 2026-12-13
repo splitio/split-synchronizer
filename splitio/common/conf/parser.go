@@ -194,16 +194,15 @@ func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefi
 		}
 
 		attributeType := fmt.Sprintf("%s", typeField.Type)
-		defaultVal := tag.Get(tagDefault)
 		switch attributeType {
 		case typeString:
 			v, ok := cliParametersMap.getString(cliArgName)
-			if ok && v != defaultVal {
+			if ok {
 				val.Field(i).SetString(v)
 			}
 		case typeStringSlice:
 			v, ok := cliParametersMap.getStringSlice(cliArgName)
-			if ok && !strSliceEquals(v, strings.Split(defaultVal, ",")) {
+			if ok {
 				rval := reflect.MakeSlice(typeField.Type, len(v), cap(v))
 				for idx, item := range v {
 					rval.Index(idx).SetString(item)
@@ -212,14 +211,12 @@ func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefi
 			}
 		case typeInt, typeInt64:
 			v, ok := cliParametersMap.getInt64(cliArgName)
-			defaultValInt64, _ := strconv.ParseInt(defaultVal, 10, 64)
-			if ok && v != defaultValInt64 {
+			if ok {
 				val.Field(i).SetInt(v)
 			}
 		case typeBool:
 			v, ok := cliParametersMap.getBool(cliArgName)
-			defaultValBool, _ := strconv.ParseBool(defaultVal)
-			if ok && v != defaultValBool {
+			if ok {
 				val.Field(i).SetBool(v)
 			}
 		}
@@ -280,20 +277,6 @@ func buildPrefix(current string, nested string) string {
 	}
 
 	return fmt.Sprintf("%s-%s", current, nested)
-}
-
-
-func strSliceEquals(s1, s2 []string) bool {
-	if len(s1) != len(s2) {
-		return false
-	}
-
-	for idx := range s1 { // s1 && s2 have equal length, this is safe
-		if s1[idx] != s2[idx] {
-			return false
-		}
-	}
-	return true
 }
 
 func defaultBoolFromString(str string) bool {

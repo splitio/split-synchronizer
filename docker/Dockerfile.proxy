@@ -1,3 +1,5 @@
+ARG RUNTIME_IMAGE=harness0.harness.io/oci/docker_artifacts/hhi/harnessos-alpine:1
+
 # Build stage
 FROM golang:1.26.12-trixie AS builder
 
@@ -13,7 +15,7 @@ RUN bash -c 'set -e; if [[ "${FIPS_MODE}" = "enabled" ]]; \
     fi'
 
 # Runner stage
-FROM harness0.harness.io/oci/docker_artifacts/hhi/harnessos-alpine:1 AS runner
+FROM ${RUNTIME_IMAGE} AS runner
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /code/split-proxy /usr/bin/split-proxy

@@ -23,5 +23,12 @@ func ParseCliArgs(definition interface{}) *CliFlags {
 	}
 
 	flag.Parse()
+	allArguments := flags.RawConfig
+	flags.RawConfig = make(ArgMap)
+	flag.Visit(func(f *flag.Flag) {
+		if value, ok := allArguments[f.Name]; ok {
+			flags.RawConfig[f.Name] = value
+		}
+	})
 	return flags
 }
