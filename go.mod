@@ -1,6 +1,6 @@
-module github.com/splitio/split-synchronizer/v5
+module github.com/splitio/split-synchronizer/v6
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/gin-contrib/cors v1.6.0

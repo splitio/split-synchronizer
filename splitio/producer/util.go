@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
-	"github.com/splitio/split-synchronizer/v5/splitio/producer/conf"
-	hcAppCounter "github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application/counter"
-	hcServicesCounter "github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services/counter"
-	"github.com/splitio/split-synchronizer/v5/splitio/util"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/impressionlistener"
+	"github.com/splitio/split-synchronizer/v6/splitio/producer/conf"
+	hcAppCounter "github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/application/counter"
+	hcServicesCounter "github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/services/counter"
+	"github.com/splitio/split-synchronizer/v6/splitio/util"
 
 	config "github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/provisional"

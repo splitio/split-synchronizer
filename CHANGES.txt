@@ -1,3 +1,11 @@
+6.0.0 (Dec 13, 2026)
+- Standard and FIPS split-sync and split-proxy images now use the Harness Alpine base image, with no bash entrypoint or installed runtime packages.
+- Environment variables are applied natively by both executables using their existing CLI metadata. JSON configuration remains supported; precedence is defaults, config file, environment variables, then explicit CLI arguments.
+- The images no longer ship a shell. Customers extending an image or using custom commands must package those tools separately. The container user remains UID/GID 1000.
+- Replaced legacy BoringCrypto with Go's native FIPS 140-3 module v1.26.0 for Linux and macOS builds. Windows FIPS builds retain their CNG-based implementation.
+- Updated Go to 1.26.12. Standard and FIPS container binaries are statically linked and stripped.
+- Updated the Go module path to github.com/splitio/split-synchronizer/v6 for the 6.0.0 major release.
+
 5.14.1 (Nov 20, 2026)
 - Fixed vulnerabilities:
    - Updated golang builder image to 1.26.11-trixie (go directive in go.mod too), resolving CVE-2026-97054 (stdlib)

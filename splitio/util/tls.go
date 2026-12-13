@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/conf"
 )
 
 var (

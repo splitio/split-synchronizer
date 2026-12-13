@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
-	ilMock "github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener/mocks"
-	mw "github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks/mocks"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/impressionlistener"
+	ilMock "github.com/splitio/split-synchronizer/v6/splitio/common/impressionlistener/mocks"
+	mw "github.com/splitio/split-synchronizer/v6/splitio/proxy/controllers/middleware"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/internal"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/tasks"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/tasks/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 

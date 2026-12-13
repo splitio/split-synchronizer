@@ -3,9 +3,9 @@ package controllers
 import (
 	"fmt"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/admin/common"
-	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
-	pstorage "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v6/splitio/admin/common"
+	"github.com/splitio/split-synchronizer/v6/splitio/provisional/observability"
+	pstorage "github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
 
 	"github.com/splitio/go-toolkit/v5/logging"
 

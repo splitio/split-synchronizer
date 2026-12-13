@@ -3,7 +3,7 @@ package controllers
 import (
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/admin/views/dashboard"
+	"github.com/splitio/split-synchronizer/v6/splitio/admin/views/dashboard"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/storage/mocks"

@@ -4,7 +4,7 @@ import (
 	"crypto/tls"
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/conf"
 )
 
 func TestTLSConfigForServer(t *testing.T) {

@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/optimized"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v6/splitio/provisional/observability"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/optimized"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"

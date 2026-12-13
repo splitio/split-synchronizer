@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/splitio/go-split-commons/v10/service/api/specs"
-	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/snapshot"
 )
 
 // checkSnapshot validates checksum and flag spec metadata.

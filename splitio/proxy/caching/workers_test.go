@@ -3,7 +3,7 @@ package caching
 import (
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching/mocks"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/caching/mocks"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	commons "github.com/splitio/go-split-commons/v10/storage/mocks"

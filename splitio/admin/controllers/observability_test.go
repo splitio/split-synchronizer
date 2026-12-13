@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
-	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	adminCommon "github.com/splitio/split-synchronizer/v6/splitio/admin/common"
+	"github.com/splitio/split-synchronizer/v6/splitio/provisional/observability"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/storage/mocks"

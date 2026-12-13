@@ -3,7 +3,7 @@ package middleware
 import (
 	"time"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
 
 	"github.com/gin-gonic/gin"
 )

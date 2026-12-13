@@ -6,13 +6,13 @@ import (
 	"net/http"
 
 	"github.com/splitio/go-toolkit/v5/logging"
-	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
-	"github.com/splitio/split-synchronizer/v5/splitio/admin/controllers"
-	"github.com/splitio/split-synchronizer/v5/splitio/common"
-	cstorage "github.com/splitio/split-synchronizer/v5/splitio/common/storage"
-	"github.com/splitio/split-synchronizer/v5/splitio/producer/evcalc"
-	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
-	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
+	adminCommon "github.com/splitio/split-synchronizer/v6/splitio/admin/common"
+	"github.com/splitio/split-synchronizer/v6/splitio/admin/controllers"
+	"github.com/splitio/split-synchronizer/v6/splitio/common"
+	cstorage "github.com/splitio/split-synchronizer/v6/splitio/common/storage"
+	"github.com/splitio/split-synchronizer/v6/splitio/producer/evcalc"
+	"github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/application"
+	"github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/services"
 
 	"github.com/gin-gonic/gin"
 )

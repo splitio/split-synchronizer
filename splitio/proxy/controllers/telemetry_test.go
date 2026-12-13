@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks/mocks"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/controllers/middleware"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/internal"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/tasks/mocks"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"

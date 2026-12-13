@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/splitio/split-synchronizer/v5/splitio"
-	"github.com/splitio/split-synchronizer/v5/splitio/common"
-	cconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/log"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio"
+	"github.com/splitio/split-synchronizer/v6/splitio/common"
+	cconf "github.com/splitio/split-synchronizer/v6/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio/log"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/conf"
 )
 
 const (
@@ -33,6 +33,9 @@ func setupConfig(cliArgs *cconf.CliFlags) (*conf.Main, error) {
 		}
 	}
 
+	if err := cconf.PopulateFromEnvironment(&proxyConf, "SPLIT_PROXY"); err != nil {
+		return nil, err
+	}
 	cconf.PopulateFromArguments(&proxyConf, cliArgs.RawConfig)
 
 	var err error

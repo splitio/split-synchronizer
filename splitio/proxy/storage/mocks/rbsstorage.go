@@ -2,7 +2,7 @@ package mocks
 
 import (
 	"github.com/splitio/go-split-commons/v10/dtos"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
 	"github.com/stretchr/testify/mock"
 )
 

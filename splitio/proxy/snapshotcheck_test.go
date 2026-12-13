@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/common"
-	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
-	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/util"
+	"github.com/splitio/split-synchronizer/v6/splitio/common"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/snapshot"
+	pconf "github.com/splitio/split-synchronizer/v6/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio/util"
 )
 
 func TestCheckSnapshot(t *testing.T) {

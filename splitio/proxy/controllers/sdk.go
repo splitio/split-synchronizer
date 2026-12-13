@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/caching"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/flagsets"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/validator"

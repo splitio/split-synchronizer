@@ -54,19 +54,19 @@ build: split-sync split-proxy
 
 ## Build the split-sync executable
 split-sync: $(sources) go.sum
-	$(GO) build $(EXTRA_BUILD_ARGS) -o $@ cmd/synchronizer/main.go
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" $(EXTRA_BUILD_ARGS) -o $@ cmd/synchronizer/main.go
 
 ## Build the split-proxy executable
 split-proxy: $(sources) go.sum
-	$(GO) build $(EXTRA_BUILD_ARGS) -o $@ cmd/proxy/main.go
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" $(EXTRA_BUILD_ARGS) -o $@ cmd/proxy/main.go
 
 ## Build the split-sync executable
 split-sync-fips: $(sources) go.sum
-	GOEXPERIMENT=boringcrypto $(GO) build $(EXTRA_BUILD_ARGS) -o $@ $(ENFORCE_FIPS) cmd/synchronizer/main.go
+	CGO_ENABLED=0 GOFIPS140=v1.26.0 $(GO) build -trimpath -ldflags="-s -w" $(EXTRA_BUILD_ARGS) -o $@ $(ENFORCE_FIPS) cmd/synchronizer/main.go
 
 ## Build the split-proxy executable
 split-proxy-fips: $(sources) go.sum
-	GOEXPERIMENT=boringcrypto $(GO) build $(EXTRA_BUILD_ARGS) -o $@ $(ENFORCE_FIPS) cmd/proxy/main.go
+	CGO_ENABLED=0 GOFIPS140=v1.26.0 $(GO) build -trimpath -ldflags="-s -w" $(EXTRA_BUILD_ARGS) -o $@ $(ENFORCE_FIPS) cmd/proxy/main.go
 
 ## Run the unit tests
 test: $(sources) go.sum
@@ -228,7 +228,7 @@ $(addprefix $(BUILD)/,$(execs)): $(BUILD)/split_%: $(sources) go.sum
 # fips-compliant posix binaries recipe
 $(addprefix $(BUILD_FIPS)/,$(posix_execs)): $(BUILD_FIPS)/split_%: $(sources) go.sum
 	mkdir -p $(BUILD_FIPS)
-	GOEXPERIMENT=boringcrypto CGO_ENABLED=0 GOARCH=$(ARCH) GOOS=$(call parse_os,$@) $(GO) build $(ENFORCE_FIPS) -o $@ cmd/$(call cmdfolder_from_bin,$@)/main.go
+	CGO_ENABLED=0 GOFIPS140=v1.26.0 GOARCH=$(ARCH) GOOS=$(call parse_os,$@) $(GO) build $(ENFORCE_FIPS) -o $@ cmd/$(call cmdfolder_from_bin,$@)/main.go
 
 # fips-compliant windows binaries recipe
 ifeq ($(CURRENT_OS),Darwin) # we're on macos, we need to build using a dockerized linux

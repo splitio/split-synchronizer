@@ -1,6 +1,6 @@
 # Split Synchronizer
 [![build workflow](https://github.com/splitio/split-synchronizer/actions/workflows/ci.yml/badge.svg)](https://github.com/splitio/split-synchronizer/actions)
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/splitio/split-synchronizer/v5)](https://pkg.go.dev/github.com/splitio/split-synchronizer/v5/splitio?tab=doc)
+[![PkgGoDev](https://pkg.go.dev/badge/github.com/splitio/split-synchronizer/v6)](https://pkg.go.dev/github.com/splitio/split-synchronizer/v6/splitio?tab=doc)
 [![Documentation Split Synchronizer](https://img.shields.io/badge/split_proxy-documentation-informational)](https://help.split.io/hc/en-us/articles/360019686092-Split-Synchronizer)
 [![Documentation Splut Proxy](https://img.shields.io/badge/split_sync-documentation-informational)](https://help.split.io/hc/en-us/articles/360019686092-Split-Synchronizer)
 

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/producer/evcalc"
+	"github.com/splitio/split-synchronizer/v6/splitio/producer/evcalc"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/storage/mocks"

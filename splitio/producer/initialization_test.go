@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	cconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/producer/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/util"
+	cconf "github.com/splitio/split-synchronizer/v6/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio/producer/conf"
+	"github.com/splitio/split-synchronizer/v6/splitio/util"
 
 	config "github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/service/mocks"

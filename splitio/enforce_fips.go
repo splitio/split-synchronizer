@@ -1,8 +1,12 @@
-//go:build enforce_fips
-// +build enforce_fips
+//go:build enforce_fips && !windows
+// +build enforce_fips,!windows
 
 package splitio
 
-import (
-	_ "crypto/tls/fipsonly"
-)
+import "crypto/fips140"
+
+func init() {
+	if !fips140.Enabled() {
+		panic("FIPS build started without FIPS 140-3 mode")
+	}
+}

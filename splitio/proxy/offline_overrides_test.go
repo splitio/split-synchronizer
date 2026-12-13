@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v6/splitio/common/snapshot"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	commonsflagsets "github.com/splitio/go-split-commons/v10/flagsets"

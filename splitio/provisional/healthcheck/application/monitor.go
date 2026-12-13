@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application/counter"
+	"github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/application/counter"
 
 	hc "github.com/splitio/go-split-commons/v10/healthcheck/application"
 	"github.com/splitio/go-toolkit/v5/logging"
