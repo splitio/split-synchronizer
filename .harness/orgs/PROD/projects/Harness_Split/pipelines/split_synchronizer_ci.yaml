@@ -36,7 +36,7 @@ pipeline:
                   identifier: Run_Tests
                   spec:
                     connectorRef: dockerhub
-                    image: golang:1.26.11
+                    image: golang:1.26.12
                     shell: Bash
                     command: |-
                       # Start Redis INSIDE the test container so the tests reach it at
