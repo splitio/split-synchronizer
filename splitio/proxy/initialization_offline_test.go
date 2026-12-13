@@ -8,11 +8,11 @@ import (
 	"testing"
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
-	"github.com/splitio/split-synchronizer/v6/splitio/common"
-	"github.com/splitio/split-synchronizer/v6/splitio/common/snapshot"
-	pconf "github.com/splitio/split-synchronizer/v6/splitio/proxy/conf"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	commonsflagsets "github.com/splitio/go-split-commons/v10/flagsets"

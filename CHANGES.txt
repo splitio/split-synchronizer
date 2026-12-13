@@ -4,7 +4,7 @@
 - The images no longer ship a shell. Customers extending an image or using custom commands must package those tools separately. The container user remains UID/GID 1000.
 - Replaced legacy BoringCrypto with Go's native FIPS 140-3 module v1.26.0 for Linux and macOS builds. Windows FIPS builds retain their CNG-based implementation.
 - Updated Go to 1.26.12. Standard and FIPS container binaries are statically linked and stripped.
-- Updated the Go module path to github.com/splitio/split-synchronizer/v6 for the 6.0.0 major release.
+- The Go module path remains github.com/splitio/split-synchronizer/v5. The 6.0.0 version applies to the application and container release, not a Go module major upgrade.
 
 5.14.1 (Nov 20, 2026)
 - Fixed vulnerabilities:

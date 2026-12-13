@@ -5,9 +5,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/common/impressionlistener"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/internal"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/tasks"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"

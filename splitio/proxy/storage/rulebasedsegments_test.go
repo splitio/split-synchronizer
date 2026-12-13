@@ -3,7 +3,7 @@ package storage
 import (
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"

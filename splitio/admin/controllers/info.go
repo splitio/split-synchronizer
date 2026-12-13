@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v6/splitio"
-	"github.com/splitio/split-synchronizer/v6/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio"
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
 
 	"github.com/gin-gonic/gin"
 )

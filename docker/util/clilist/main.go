@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"strings"
 
-	producer "github.com/splitio/split-synchronizer/v6/splitio/producer/conf"
-	proxy "github.com/splitio/split-synchronizer/v6/splitio/proxy/conf"
+	producer "github.com/splitio/split-synchronizer/v5/splitio/producer/conf"
+	proxy "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 )
 
 func main() {

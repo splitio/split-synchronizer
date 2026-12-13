@@ -2,7 +2,7 @@ package mocks
 
 import (
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/mock"
 )
 

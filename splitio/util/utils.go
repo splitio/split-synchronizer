@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/splitio/split-synchronizer/v6/splitio"
+	"github.com/splitio/split-synchronizer/v5/splitio"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/hasher"

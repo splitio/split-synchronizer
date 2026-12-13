@@ -3,7 +3,7 @@ package worker
 import (
 	"fmt"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/producer/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/producer/storage"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/service"

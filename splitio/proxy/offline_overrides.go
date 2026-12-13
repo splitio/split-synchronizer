@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/common"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/overrides"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/overrides"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 
 	"github.com/splitio/go-toolkit/v5/logging"
 )

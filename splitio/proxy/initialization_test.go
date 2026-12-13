@@ -12,10 +12,10 @@ import (
 	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-toolkit/v5/logging"
-	adminCommon "github.com/splitio/split-synchronizer/v6/splitio/admin/common"
-	"github.com/splitio/split-synchronizer/v6/splitio/common/snapshot"
-	pconf "github.com/splitio/split-synchronizer/v6/splitio/proxy/conf"
-	"github.com/splitio/split-synchronizer/v6/splitio/util"
+	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/util"
 )
 
 type syncManagerMock struct {

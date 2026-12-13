@@ -7,8 +7,8 @@ import (
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/service"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
-	hcApplication "github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/application"
-	hcServices "github.com/splitio/split-synchronizer/v6/splitio/provisional/healthcheck/services"
+	hcApplication "github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
+	hcServices "github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
 )
 
 // idleSyncManager satisfies the runtime shutdown path without starting sync.

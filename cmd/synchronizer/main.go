@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/splitio/split-synchronizer/v6/splitio"
-	"github.com/splitio/split-synchronizer/v6/splitio/common"
-	cconf "github.com/splitio/split-synchronizer/v6/splitio/common/conf"
-	"github.com/splitio/split-synchronizer/v6/splitio/log"
-	"github.com/splitio/split-synchronizer/v6/splitio/producer"
-	"github.com/splitio/split-synchronizer/v6/splitio/producer/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio"
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	cconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/log"
+	"github.com/splitio/split-synchronizer/v5/splitio/producer"
+	"github.com/splitio/split-synchronizer/v5/splitio/producer/conf"
 )
 
 const (

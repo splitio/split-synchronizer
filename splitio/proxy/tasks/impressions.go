@@ -3,7 +3,7 @@ package tasks
 import (
 	"fmt"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/internal"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
 
 	"github.com/splitio/go-split-commons/v10/service/api"
 	"github.com/splitio/go-toolkit/v5/common"

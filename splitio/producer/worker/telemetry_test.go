@@ -3,8 +3,8 @@ package worker
 import (
 	"testing"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/producer/storage"
-	storageMocks "github.com/splitio/split-synchronizer/v6/splitio/producer/storage/mocks"
+	"github.com/splitio/split-synchronizer/v5/splitio/producer/storage"
+	storageMocks "github.com/splitio/split-synchronizer/v5/splitio/producer/storage/mocks"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	serviceMocks "github.com/splitio/go-split-commons/v10/service/mocks"

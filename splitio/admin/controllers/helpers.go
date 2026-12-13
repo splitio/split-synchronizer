@@ -8,10 +8,10 @@ import (
 	"github.com/splitio/go-split-commons/v10/storage"
 	"github.com/splitio/go-split-commons/v10/telemetry"
 
-	"github.com/splitio/split-synchronizer/v6/splitio/admin/views/dashboard"
-	"github.com/splitio/split-synchronizer/v6/splitio/producer/evcalc"
-	proxyStorage "github.com/splitio/split-synchronizer/v6/splitio/proxy/storage"
-	"github.com/splitio/split-synchronizer/v6/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/admin/views/dashboard"
+	"github.com/splitio/split-synchronizer/v5/splitio/producer/evcalc"
+	proxyStorage "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 )
 
 func bundleSplitInfo(splitStorage storage.SplitStorageConsumer) []dashboard.SplitSummary {
