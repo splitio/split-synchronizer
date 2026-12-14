@@ -87,3 +87,110 @@ func TestMonitor(t *testing.T) {
 	assertItemsHealthy(t, res.Items, false, true, false)
 	monitor.Stop()
 }
+
+func monitorItemByName(items []ItemDto, name string) (ItemDto, bool) {
+	for _, item := range items {
+		if item.Name == name {
+			return item, true
+		}
+	}
+	return ItemDto{}, false
+}
+
+func waitForMonitorItemHealth(monitor *MonitorImp, name string, healthy bool) bool {
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		item, ok := monitorItemByName(monitor.GetHealthStatus().Items, name)
+		if ok && item.Healthy == healthy {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	item, ok := monitorItemByName(monitor.GetHealthStatus().Items, name)
+	return ok && item.Healthy == healthy
+}
+
+func TestTC05TypedEventsRecoverOnlyTheirTarget(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		eventType  int
+		targetName string
+	}{
+		{name: "splits", eventType: application.Splits, targetName: "Splits"},
+		{name: "segments", eventType: application.Segments, targetName: "Segments"},
+		{name: "large-segments", eventType: application.LargeSegments, targetName: "LargeSegments"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			splitsConfig := counter.ThresholdConfig{Name: "Splits", Period: 3600, Severity: counter.Critical}
+			segmentsConfig := counter.ThresholdConfig{Name: "Segments", Period: 3600, Severity: counter.Critical}
+			largeSegmentsConfig := counter.ThresholdConfig{Name: "LargeSegments", Period: 3600, Severity: counter.Critical}
+			switch testCase.eventType {
+			case application.Splits:
+				splitsConfig.Period = 1
+			case application.Segments:
+				segmentsConfig.Period = 1
+			case application.LargeSegments:
+				largeSegmentsConfig.Period = 1
+			}
+			monitor := NewMonitorImp(splitsConfig, segmentsConfig, &largeSegmentsConfig, nil, logging.NewLogger(nil))
+			monitor.Start()
+			defer monitor.Stop()
+
+			if !waitForMonitorItemHealth(monitor, testCase.targetName, false) {
+				t.Fatalf("%s did not expire", testCase.targetName)
+			}
+			monitor.NotifyEvent(testCase.eventType)
+			if !waitForMonitorItemHealth(monitor, testCase.targetName, true) {
+				t.Errorf("TC-05: %s should recover on its typed event", testCase.targetName)
+			}
+			status := monitor.GetHealthStatus()
+			for _, peer := range []struct {
+				eventType int
+				name      string
+			}{
+				{eventType: application.Splits, name: "Splits"},
+				{eventType: application.Segments, name: "Segments"},
+				{eventType: application.LargeSegments, name: "LargeSegments"},
+			} {
+				if peer.eventType == testCase.eventType {
+					continue
+				}
+				item, ok := monitorItemByName(status.Items, peer.name)
+				if !ok || !item.Healthy {
+					t.Errorf("typed event should leave peer %s healthy and unchanged", peer.name)
+				}
+			}
+			if !status.Healthy {
+				t.Error("overall health should recover when every critical item is healthy")
+			}
+		})
+	}
+}
+
+func TestTC06LargeSegmentsAbsent(t *testing.T) {
+	splitsConfig := counter.ThresholdConfig{Name: "Splits", Period: 1, Severity: counter.Critical}
+	segmentsConfig := counter.ThresholdConfig{Name: "Segments", Period: 3600, Severity: counter.Critical}
+	monitor := NewMonitorImp(splitsConfig, segmentsConfig, nil, nil, logging.NewLogger(nil))
+	monitor.Start()
+	defer monitor.Stop()
+
+	if _, ok := monitorItemByName(monitor.GetHealthStatus().Items, "LargeSegments"); ok {
+		t.Error("LargeSegments should be omitted when its config is nil")
+	}
+	monitor.NotifyEvent(application.LargeSegments)
+	if !waitForMonitorItemHealth(monitor, "Splits", false) {
+		t.Fatal("Splits did not expire")
+	}
+	monitor.NotifyEvent(application.Splits)
+	if !waitForMonitorItemHealth(monitor, "Splits", true) {
+		t.Error("TC-06: Splits should recover when LargeSegments is absent")
+	}
+	status := monitor.GetHealthStatus()
+	segments, ok := monitorItemByName(status.Items, "Segments")
+	if !ok || !segments.Healthy {
+		t.Error("Segments should remain healthy")
+	}
+	if !status.Healthy {
+		t.Error("overall health should recover with Splits and Segments healthy")
+	}
+}

@@ -39,12 +39,20 @@ func (c *ThresholdImp) NotifyHit() {
 		return
 	}
 
-	c.reset <- struct{}{}
-
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	if !c.running.IsSet() {
+		c.logger.Debug(fmt.Sprintf("%s counter  is not running.", c.name))
+		return
+	}
+
+	c.healthy = true
 	c.updateLastHit()
+	select {
+	case c.reset <- struct{}{}:
+	default:
+	}
 
 	c.logger.Debug(fmt.Sprintf("event received for counter '%s'", c.name))
 }
@@ -64,7 +72,10 @@ func (c *ThresholdImp) ResetThreshold(newThreshold int) error {
 	}
 
 	c.period = newThreshold
-	c.reset <- struct{}{}
+	select {
+	case c.reset <- struct{}{}:
+	default:
+	}
 
 	c.logger.Debug(fmt.Sprintf("updated threshold for counter '%s' to %d seconds", c.name, newThreshold))
 
@@ -110,7 +121,6 @@ func (c *ThresholdImp) Start() {
 				c.logger.Error(fmt.Sprintf("counter '%s' has timed out with tolerance=%ds", c.name, c.period))
 				c.healthy = false
 				c.lock.Unlock()
-				return
 			case <-c.reset:
 				c.lock.Lock()
 				timer.Reset(time.Duration(c.period) * time.Second)
