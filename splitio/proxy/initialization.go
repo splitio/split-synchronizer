@@ -632,7 +632,8 @@ func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, err
 		}
 	}()
 	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil)}
-	all, err := persistent.NewSplitChangesCollection(db, counter).FetchAll()
+	collection := persistent.NewSplitChangesCollection(db, counter)
+	all, err := collection.FetchAll()
 	if err != nil {
 		if !errors.Is(err, persistent.ErrorBucketNotFound) {
 			logger.Warning(fmt.Sprintf("snapshot flags unreadable, comparing as -1: %v", err))
@@ -643,13 +644,8 @@ func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, err
 		logger.Warning(fmt.Sprintf("%d feature flags in the snapshot file could not be decoded, comparing as -1", counter.errors))
 		return -1, nil
 	}
-	var cn int64
-	for i := range all {
-		if all[i].ChangeNumber > cn {
-			cn = all[i].ChangeNumber
-		}
-	}
-	return cn, nil
+	_, hasRestoreCap := collection.ServedTillCap()
+	return storage.EffectiveFlagCursor(collection.ChangeNumber(), hasRestoreCap, all), nil
 }
 
 // loadBootSnapshot decodes and checks the configured snapshot file and returns its payload. It logs nothing. A missing

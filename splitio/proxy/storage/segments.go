@@ -44,11 +44,13 @@ func (s *ProxySegmentStorageImpl) CapServedTill(name string, cn int64) {
 	s.tillCap.set(name, cn)
 }
 
-// LiftServedTillCaps lifts every till cap set by CapServedTill after the persisted caps are cleared.
+// LiftServedTillCaps lifts every till cap set by CapServedTill after the persisted caps are cleared. A failed clear is
+// logged and the in-memory caps are lifted anyway, matching the flag and rule-based segment implementations: leaving
+// them set would serve a stale till for every later request.
 func (s *ProxySegmentStorageImpl) LiftServedTillCaps() error {
 	if disk, ok := s.db.(*persistent.SegmentChangesCollectionImpl); ok {
 		if err := disk.ClearServedTillCaps(); err != nil {
-			return fmt.Errorf("error clearing persisted segment restore caps: %w", err)
+			s.logger.Error("error clearing persisted segment restore caps: ", err)
 		}
 	}
 	s.tillCap.lift()

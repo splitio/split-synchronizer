@@ -30,7 +30,31 @@ type SegmentChangesItem struct {
 	ChangeNumber int64
 	// ServedTillCap is non-nil only for a Redis restore whose committed cursor must survive Bolt reconstruction.
 	ServedTillCap *int64
-	Keys          map[string]SegmentKey
+	// HasServedTillCap preserves a zero cap: Gob flattens a pointer to its value and omits the zero value, so a
+	// non-nil pointer to zero would decode as nil without this marker.
+	HasServedTillCap bool
+	Keys             map[string]SegmentKey
+}
+
+func (i *SegmentChangesItem) hasServedTillCap() bool {
+	return i.HasServedTillCap || i.ServedTillCap != nil
+}
+
+func (i *SegmentChangesItem) servedTillCap() int64 {
+	if i.ServedTillCap != nil {
+		return *i.ServedTillCap
+	}
+	return 0
+}
+
+func (i *SegmentChangesItem) setServedTillCap(cn int64) {
+	i.ServedTillCap = &cn
+	i.HasServedTillCap = true
+}
+
+func (i *SegmentChangesItem) clearServedTillCap() {
+	i.ServedTillCap = nil
+	i.HasServedTillCap = false
 }
 
 type SegmentChangesCollection interface {
@@ -62,8 +86,8 @@ func (c *SegmentChangesCollectionImpl) initialize() error {
 	caps := make(map[string]int64)
 	for _, segment := range all {
 		cn := segment.ChangeNumber
-		if segment.ServedTillCap != nil {
-			caps[segment.Name] = *segment.ServedTillCap
+		if segment.hasServedTillCap() {
+			caps[segment.Name] = segment.servedTillCap()
 		} else {
 			for _, key := range segment.Keys {
 				if key.ChangeNumber > cn {
@@ -175,8 +199,14 @@ func (c *SegmentChangesCollectionImpl) Restore(item SegmentChangesItem) error {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
 
+	// Normalize the presence marker before encoding so a caller-provided pointer to zero survives Gob.
+	if item.hasServedTillCap() {
+		item.setServedTillCap(item.servedTillCap())
+	} else {
+		item.clearServedTillCap()
+	}
 	till := item.ChangeNumber
-	if item.ServedTillCap == nil {
+	if !item.hasServedTillCap() {
 		for _, key := range item.Keys {
 			if key.ChangeNumber > till {
 				till = key.ChangeNumber
@@ -189,10 +219,10 @@ func (c *SegmentChangesCollectionImpl) Restore(item SegmentChangesItem) error {
 	}
 	c.mutex.Lock()
 	c.segmentsTill[item.Name] = till
-	if item.ServedTillCap == nil {
+	if !item.hasServedTillCap() {
 		delete(c.servedTillCaps, item.Name)
 	} else {
-		c.servedTillCaps[item.Name] = *item.ServedTillCap
+		c.servedTillCaps[item.Name] = item.servedTillCap()
 	}
 	c.mutex.Unlock()
 	return nil
@@ -208,7 +238,7 @@ func (c *SegmentChangesCollectionImpl) SetRestoreCursor(name string, cn int64) e
 		return fmt.Errorf("reading segment %s before restoring its cursor: %w", name, err)
 	}
 	item.ChangeNumber = cn
-	item.ServedTillCap = &cn
+	item.setServedTillCap(cn)
 	if err := c.saveRecord(name, item); err != nil {
 		return fmt.Errorf("saving segment %s restore cursor: %w", name, err)
 	}
@@ -301,7 +331,7 @@ func ApplyRestoreCursors(
 			}
 			cn := segmentCursors[name]
 			item.ChangeNumber = cn
-			item.ServedTillCap = &cn
+			item.setServedTillCap(cn)
 			encoded, err := encodeItem(item)
 			if err != nil {
 				return err
@@ -349,7 +379,7 @@ func (c *SegmentChangesCollectionImpl) ClearServedTillCaps() error {
 		if err != nil {
 			return fmt.Errorf("reading segment %s before clearing its restore cap: %w", name, err)
 		}
-		item.ServedTillCap = nil
+		item.clearServedTillCap()
 		if err := c.saveRecord(name, item); err != nil {
 			return fmt.Errorf("clearing segment %s restore cap: %w", name, err)
 		}

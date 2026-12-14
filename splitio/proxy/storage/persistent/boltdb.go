@@ -543,7 +543,8 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 	dbpath := path
 	temporary := path == BoltInMemoryMode
 	if temporary {
-		// Reserve a unique name, then let Bolt create it so validation errors cannot leak a file.
+		// Keep the exclusively created file: closing and unlinking it would let another process in the shared temp
+		// directory claim the path before Bolt opens it. It is removed on every failure path until the wrapper owns it.
 		file, err := os.CreateTemp(os.TempDir(), inMemoryDBName+"-*.db")
 		if err != nil {
 			return nil, fmt.Errorf("creating temporary database: %w", err)
@@ -553,10 +554,13 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 			_ = os.Remove(dbpath)
 			return nil, fmt.Errorf("closing temporary database: %w", err)
 		}
-		if err := os.Remove(dbpath); err != nil {
-			return nil, fmt.Errorf("preparing temporary database: %w", err)
-		}
 	}
+	cleanupTemp := temporary
+	defer func() {
+		if cleanupTemp {
+			_ = os.Remove(dbpath)
+		}
+	}()
 
 	var resolvedOptions bolt.Options
 	if options != nil {
@@ -592,12 +596,6 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 
 	wrapper.wrapped, err = bolt.Open(dbpath, 0644, &resolvedOptions)
 	if err != nil {
-		if wrapper.temp {
-			// bolt may have created the throwaway file before failing; a missing file is fine
-			if rmErr := os.Remove(dbpath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				err = fmt.Errorf("%w (also failed to remove %s: %v)", err, dbpath, rmErr)
-			}
-		}
 		return nil, fmt.Errorf("error opening db: %w", err)
 	}
 	info, err = os.Stat(dbpath)
@@ -610,5 +608,6 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 		return nil, err
 	}
 	openBoltPaths.byPath[canonical] = boltPathRegistration{owner: wrapper, info: info}
+	cleanupTemp = false
 	return wrapper, nil
 }

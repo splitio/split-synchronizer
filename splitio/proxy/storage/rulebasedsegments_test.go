@@ -264,7 +264,8 @@ func TestRuleBasedSegmentUpdateQueuesRedisOnBoltFailure(t *testing.T) {
 	assert.Equal(t, 0, w.resyncs, "no Bolt-based resync is requested")
 	cn, err := rbs.ChangeNumber()
 	assert.Nil(t, err)
-	assert.Equal(t, int64(5), cn, "the in-memory snapshot is updated as before")
+	assert.Equal(t, int64(-1), cn, "a failed write must not publish a cursor the next fetch would skip")
+	assert.Empty(t, rbs.All(), "the failed batch is not served locally until it is persisted")
 }
 
 // An older result that arrives last must not replace the newer state.

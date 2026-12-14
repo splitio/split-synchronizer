@@ -3,10 +3,11 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -70,11 +71,13 @@ func goldenRequest(t *testing.T, client *http.Client, method, url string, body [
 	return resp.StatusCode, responseBody, resp.Header
 }
 
-func goldenJSON(t *testing.T, value interface{}) []byte {
+// legacySDKBody reads a checked-in response body. The expectation must not be built from the DTOs that produce the
+// response, or a JSON tag change would move both sides of the assertion together.
+func legacySDKBody(t *testing.T, name string) []byte {
 	t.Helper()
-	encoded, err := json.Marshal(value)
+	body, err := os.ReadFile(filepath.Join("testdata", name))
 	require.NoError(t, err)
-	return encoded
+	return body
 }
 
 func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
@@ -140,7 +143,7 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 	client := proxyServer.Client()
 	auth := map[string]string{"Authorization": "Bearer test-key"}
 
-	expectedLocal := goldenJSON(t, localChangesToRuleChanges(localChanges, localRB))
+	expectedLocal := legacySDKBody(t, "legacy_sdk_local.golden")
 	status, firstBody, headers := goldenRequest(t, client, http.MethodGet, proxyServer.URL+"/api/splitChanges?since=-1&rbSince=-1&s=1.3", nil, auth)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, expectedLocal, firstBody)
@@ -153,7 +156,7 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 
 	status, upstreamBody, _ := goldenRequest(t, client, http.MethodGet, proxyServer.URL+"/api/splitChanges?since=3&rbSince=4&s=1.3", nil, auth)
 	assert.Equal(t, http.StatusOK, status)
-	assert.Equal(t, goldenJSON(t, upstreamChanges), upstreamBody)
+	assert.Equal(t, legacySDKBody(t, "legacy_sdk_upstream.golden"), upstreamBody)
 
 	impressions := []byte(`[{"f":"flag","i":[{"k":"user","t":"on","m":1,"c":7,"r":"label","b":"bucket","pt":2,"properties":"{\"p\":1}"}]}]`)
 	status, impressionBody, _ := goldenRequest(t, client, http.MethodPost, proxyServer.URL+"/api/testImpressions/bulk", impressions, map[string]string{
@@ -201,18 +204,8 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 
 		status, body, _ := goldenRequest(t, offlineServer.Client(), http.MethodGet, offlineServer.URL+"/api/splitChanges?since=3&rbSince=4&s=1.3", nil, auth)
 		assert.Equal(t, http.StatusOK, status)
-		assert.Equal(t, goldenJSON(t, dtos.RuleChangesDTO{
-			FeatureFlags:      dtos.FeatureFlagsDTO{Since: 3, Till: 7, Splits: localChanges.Splits},
-			RuleBasedSegments: dtos.RuleBasedSegmentsDTO{Since: 4, Till: 7, RuleBasedSegments: localRB.RuleBasedSegments},
-		}), body)
+		assert.Equal(t, legacySDKBody(t, "legacy_sdk_offline.golden"), body)
 		offlineSplits.AssertExpectations(t)
 		offlineRB.AssertExpectations(t)
 	})
-}
-
-func localChangesToRuleChanges(flags *dtos.SplitChangesDTO, ruleBased *dtos.RuleBasedSegmentsDTO) dtos.RuleChangesDTO {
-	return dtos.RuleChangesDTO{
-		FeatureFlags:      dtos.FeatureFlagsDTO{Since: flags.Since, Till: flags.Till, Splits: flags.Splits},
-		RuleBasedSegments: *ruleBased,
-	}
 }

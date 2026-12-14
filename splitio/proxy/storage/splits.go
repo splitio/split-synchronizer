@@ -36,7 +36,7 @@ type ProxySplitStorageImpl struct {
 	historic      optimized.HistoricChanges
 	logger        logging.LoggerInterface
 	oldestKnownCN int64
-	mtx           sync.Mutex
+	mtx           sync.RWMutex
 	writeMtx      sync.Mutex            // serializes the publish-plus-Bolt sequence of candidate writers
 	redis         redisstate.FlagWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
@@ -96,28 +96,29 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 
 	// No flagsets and fetching from -1, return the current snapshot
 	if since == -1 && len(flagSets) == 0 {
-		p.mtx.Lock()
+		p.mtx.RLock()
 		cn, err := p.snapshot.ChangeNumber()
 		if err != nil {
-			p.mtx.Unlock()
+			p.mtx.RUnlock()
 			return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 		}
 		all := p.snapshot.All()
-		p.mtx.Unlock()
+		p.mtx.RUnlock()
 		return &dtos.SplitChangesDTO{Since: since, Till: cn, Splits: all}, nil
 	}
 
 	// The cutoff, history selection and snapshot fetch share one p.mtx acquisition so a concurrent ReplaceAll
-	// cannot mix old history with new snapshot content in the same response.
-	p.mtx.Lock()
+	// cannot mix old history with new snapshot content in the same response. Readers use RLock so independent
+	// cache-missing requests stay concurrent.
+	p.mtx.RLock()
 	if since != -1 && since < p.oldestKnownCN {
-		p.mtx.Unlock()
+		p.mtx.RUnlock()
 		return nil, ErrSinceParamTooOld
 	}
 
 	cn, err := p.snapshot.ChangeNumber()
 	if err != nil {
-		p.mtx.Unlock()
+		p.mtx.RUnlock()
 		return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 	}
 	views := p.historic.GetUpdatedSince(since, flagSets)
@@ -145,7 +146,7 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 		}
 		all = append(all, *split)
 	}
-	p.mtx.Unlock()
+	p.mtx.RUnlock()
 
 	till = p.tillCap.apply("", till, since)
 	return &dtos.SplitChangesDTO{Since: since, Till: till, Splits: all}, nil
@@ -161,36 +162,44 @@ func (p *ProxySplitStorageImpl) KillLocally(splitName string, defaultTreatment s
 // (Redis refuses it too). An equal change number is applied. The interface has no error return, so a failed
 // local store write is logged and the change is still queued for Redis (see below).
 func (p *ProxySplitStorageImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, changeNumber int64) {
+	p.writeMtx.Lock()
+	defer p.writeMtx.Unlock()
+
 	if current, err := p.snapshot.ChangeNumber(); err == nil && changeNumber < current {
 		p.logger.Debug(fmt.Sprintf("ignoring feature flag update with change number %d, the stored change number is %d", changeNumber, current))
 		return
 	}
 
-	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
-
 	if len(toAdd) == 0 && len(toRemove) == 0 {
-		// A valid empty page only advances the cursors; entities and history are unchanged and nothing is enqueued.
+		// A valid empty page only advances the cursor. Persist it before publishing: the sync loop reads the
+		// in-memory cursor, so a failed write must leave it behind and let the same page be retried.
+		if err := p.db.UpdateWithError(nil, nil, changeNumber); err != nil {
+			p.logger.Error(fmt.Sprintf("error persisting feature flags at change number %d: %v", changeNumber, err))
+			return
+		}
 		p.mtx.Lock()
+		p.setStartingPointLocked(changeNumber)
 		err := p.snapshot.SetChangeNumber(changeNumber)
 		p.mtx.Unlock()
 		if err != nil {
 			p.logger.Error(fmt.Sprintf("error updating feature flag snapshot change number: %v", err))
 		}
-		if err := p.db.UpdateWithError(nil, nil, changeNumber); err != nil {
-			p.logger.Error(fmt.Sprintf("error persisting feature flags at change number %d: %v", changeNumber, err))
-		}
 		return
 	}
 
+	// Persist before publishing the cursor. The fetch loop chooses its next `since` from the in-memory cursor, so
+	// publishing a cursor that Bolt did not commit would let the next fetch skip the page that failed to persist.
+	// Bolt I/O still runs outside p.mtx, so incremental readers continue while the transaction is stalled.
+	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
+
 	p.mtx.Lock()
-	p.snapshot.Update(toAdd, toRemove, changeNumber)
-	p.historic.Update(toAdd, toRemove, changeNumber)
+	if errDB == nil {
+		p.setStartingPointLocked(changeNumber)
+		p.snapshot.Update(toAdd, toRemove, changeNumber)
+		p.historic.Update(toAdd, toRemove, changeNumber)
+	}
 	redis := p.redis
 	p.mtx.Unlock()
-
-	// Local publication and durable acknowledgment are separate. Bolt encoding and disk I/O never hold the
-	// serving-state lock, so incremental readers can continue while this transaction is stalled.
-	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 
 	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable copy.
 	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
@@ -201,9 +210,6 @@ func (p *ProxySplitStorageImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.Sp
 	}
 
 	// enqueue to the Redis writer outside the lock so the sink never blocks storage readers.
-	// The enqueue runs after the lock is released and assumes a single writer: the sync manager calls Update
-	// from one goroutine, so enqueues keep the snapshot order. A second concurrent caller would need the
-	// enqueue moved under an ordered lock.
 	if redis != nil {
 		redis.PutFlags(toAdd, toRemove, changeNumber)
 	}
@@ -224,14 +230,16 @@ func (p *ProxySplitStorageImpl) UpdateCandidate(toAdd []dtos.SplitDTO, toRemove 
 		return nil
 	}
 
-	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
+	if err := p.db.UpdateWithError(toAdd, toRemove, changeNumber); err != nil {
+		return err
+	}
 
 	p.mtx.Lock()
+	p.setStartingPointLocked(changeNumber)
 	p.snapshot.Update(toAdd, toRemove, changeNumber)
 	p.historic.Update(toAdd, toRemove, changeNumber)
 	p.mtx.Unlock()
-
-	return p.db.UpdateWithError(toAdd, toRemove, changeNumber)
+	return nil
 }
 
 // ChangeNumber returns the current change number
@@ -241,15 +249,15 @@ func (p *ProxySplitStorageImpl) ChangeNumber() (int64, error) {
 
 // OldestKnownCN returns the oldest cursor covered by retained feature flag history.
 func (p *ProxySplitStorageImpl) OldestKnownCN() int64 {
-	p.mtx.Lock()
-	defer p.mtx.Unlock()
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.oldestKnownCN
 }
 
 // ExportHistory returns an independent copy of all retained feature history.
 func (p *ProxySplitStorageImpl) ExportHistory() []optimized.FeatureView {
-	p.mtx.Lock()
-	defer p.mtx.Unlock()
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.historic.Export()
 }
 
@@ -262,8 +270,8 @@ func (p *ProxySplitStorageImpl) RestoreHistory(views []optimized.FeatureView) {
 
 // HistoryBytes returns a conservative in-memory size estimate without copying history.
 func (p *ProxySplitStorageImpl) HistoryBytes() int64 {
-	p.mtx.Lock()
-	defer p.mtx.Unlock()
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.historic.SizeBytes()
 }
 
@@ -321,12 +329,17 @@ func (p *ProxySplitStorageImpl) GetAllFlagSetNames() []string {
 
 func (p *ProxySplitStorageImpl) setStartingPoint(cn int64) {
 	p.mtx.Lock()
+	p.setStartingPointLocked(cn)
+	p.mtx.Unlock()
+}
+
+// setStartingPointLocked is setStartingPoint for callers already holding p.mtx for writing.
+func (p *ProxySplitStorageImpl) setStartingPointLocked(cn int64) {
 	// will be executed only the first time this method is called or when
 	// an older change is registered
 	if p.oldestKnownCN == -1 || cn < p.oldestKnownCN {
 		p.oldestKnownCN = cn
 	}
-	p.mtx.Unlock()
 }
 
 // ReplaceAll replaces the snapshot, the history and the flag cursor with splits at changeNumber. Entities absent from
@@ -392,14 +405,9 @@ func snapshotFromDisk(
 	}
 
 	var filtered []dtos.SplitDTO
-	var cn = src.ChangeNumber()
 	_, hasRestoreCap := src.ServedTillCap()
+	cn := EffectiveFlagCursor(src.ChangeNumber(), hasRestoreCap, all)
 	for idx := range all {
-
-		// Legacy snapshots have no committed restore cursor, so retain the max-entity fallback.
-		if thisCN := all[idx].ChangeNumber; !hasRestoreCap && thisCN > cn {
-			cn = thisCN
-		}
 		if all[idx].Status == "ACTIVE" {
 			filtered = append(filtered, all[idx])
 		}
@@ -409,6 +417,21 @@ func snapshotFromDisk(
 	historic.Update(all, nil, cn)
 	if !hasRestoreCap {
 		src.SetChangeNumber(cn)
+	}
+	return cn
+}
+
+// EffectiveFlagCursor is the cursor a snapshot will resume from. A persisted restore cursor wins; legacy snapshots
+// without one keep the max-entity fallback. The boot-source peek and preload both use it so they cannot disagree.
+func EffectiveFlagCursor(stored int64, hasRestoreCap bool, all []dtos.SplitDTO) int64 {
+	cn := stored
+	if hasRestoreCap {
+		return cn
+	}
+	for idx := range all {
+		if all[idx].ChangeNumber > cn {
+			cn = all[idx].ChangeNumber
+		}
 	}
 	return cn
 }
