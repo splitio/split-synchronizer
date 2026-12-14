@@ -1719,6 +1719,33 @@ func TestSnapshotFlagChangeNumber(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSnapshotFlagMetadataFailureRetainsItsCause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).Update(
+		[]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 7}}, nil, 7,
+	)
+	require.NoError(t, db.Discard())
+
+	raw, err := bolt.Open(path, 0644, nil)
+	require.NoError(t, err)
+	require.NoError(t, raw.Update(func(tx *bolt.Tx) error {
+		metadata, err := tx.CreateBucketIfNotExists([]byte("SPLIT_CHANGES_COLLECTION_CURSOR"))
+		require.NoError(t, err)
+		return metadata.Put([]byte("changeNumber"), []byte{1})
+	}))
+	require.NoError(t, raw.Close())
+
+	logger := &bootTestLogger{}
+	cn, err := peekSnapshotFlagCN(path, logger)
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), cn)
+	assert.True(t, logger.has("warning", "error loading feature flag cursor"), "the warning must retain the metadata operation")
+	assert.True(t, logger.has("warning", "invalid changeNumber length 1"), "the warning must retain the underlying cause")
+	assert.False(t, logger.has("warning", "could not be decoded"), "metadata failures are not entity decode failures")
+}
+
 func TestNewBootReportCountsAndSkipped(t *testing.T) {
 	cfg := bootTestConfig("")
 	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)

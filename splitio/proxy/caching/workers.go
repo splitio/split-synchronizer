@@ -102,7 +102,14 @@ func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.Segme
 
 	// The commons updater skips incremental empty pages and reads the storage cursor before its next request.
 	// Commit the cursor here so the next request advances instead of fetching the same page repeatedly.
-	if err := f.storage.Update(name, set.NewSet(), set.NewSet(), changes.Till); err != nil {
+	update := f.storage.Update
+	if unlogged, ok := f.storage.(interface {
+		UpdateWithoutLogging(string, *set.ThreadUnsafeSet, *set.ThreadUnsafeSet, int64) error
+	}); ok {
+		// The polling worker logs the returned error; do not emit a second storage error on this path.
+		update = unlogged.UpdateWithoutLogging
+	}
+	if err := update(name, set.NewSet(), set.NewSet(), changes.Till); err != nil {
 		return nil, fmt.Errorf("persisting empty segment page %q at change number %d: %w", name, changes.Till, err)
 	}
 	return changes, nil

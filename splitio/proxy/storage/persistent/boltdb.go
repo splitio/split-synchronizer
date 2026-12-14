@@ -214,6 +214,35 @@ type encodedChange struct {
 	value []byte
 }
 
+const (
+	cursorMetadataSuffix = "_CURSOR"
+	changeNumberField    = "changeNumber"
+	servedTillCapField   = "servedTillCap"
+)
+
+func (c *BoltDBCollectionWrapper) saveMetadataInt64Tx(tx *bolt.Tx, field string, value int64) error {
+	metadata, err := tx.CreateBucketIfNotExists([]byte(c.name + cursorMetadataSuffix))
+	if err != nil {
+		return err
+	}
+	encoded, err := binary.Append(make([]byte, 0, 8), binary.BigEndian, value)
+	if err != nil {
+		return err
+	}
+	return metadata.Put([]byte(field), encoded)
+}
+
+func (c *BoltDBCollectionWrapper) saveChangeNumberTx(tx *bolt.Tx, changeNumber int64) error {
+	return c.saveMetadataInt64Tx(tx, changeNumberField, changeNumber)
+}
+
+func (c *BoltDBCollectionWrapper) saveRestoreCursorTx(tx *bolt.Tx, changeNumber int64) error {
+	if err := c.saveChangeNumberTx(tx, changeNumber); err != nil {
+		return err
+	}
+	return c.saveMetadataInt64Tx(tx, servedTillCapField, changeNumber)
+}
+
 // saveChangesBatch stores all entity records and the collection cursor in one transaction.
 func (c *BoltDBCollectionWrapper) saveChangesBatch(items []encodedChange, changeNumber int64) error {
 	c.db.Lock()
@@ -229,24 +258,16 @@ func (c *BoltDBCollectionWrapper) saveChangesBatch(items []encodedChange, change
 			}
 		}
 
-		metadata, err := tx.CreateBucketIfNotExists([]byte(c.name + "_CURSOR"))
-		if err != nil {
-			return err
-		}
-		encodedCursor, err := binary.Append(make([]byte, 0, 8), binary.BigEndian, changeNumber)
-		if err != nil {
-			return err
-		}
-		return metadata.Put([]byte("changeNumber"), encodedCursor)
+		return c.saveChangeNumberTx(tx, changeNumber)
 	})
 }
 
 func (c *BoltDBCollectionWrapper) loadChangeNumber() (int64, bool, error) {
-	return c.loadMetadataInt64("changeNumber")
+	return c.loadMetadataInt64(changeNumberField)
 }
 
 func (c *BoltDBCollectionWrapper) loadServedTillCap() (int64, bool, error) {
-	return c.loadMetadataInt64("servedTillCap")
+	return c.loadMetadataInt64(servedTillCapField)
 }
 
 func (c *BoltDBCollectionWrapper) loadMetadataInt64(field string) (int64, bool, error) {
@@ -255,7 +276,7 @@ func (c *BoltDBCollectionWrapper) loadMetadataInt64(field string) (int64, bool, 
 	var value int64
 	var found bool
 	err := c.db.View(func(tx *bolt.Tx) error {
-		metadata := tx.Bucket([]byte(c.name + "_CURSOR"))
+		metadata := tx.Bucket([]byte(c.name + cursorMetadataSuffix))
 		if metadata == nil {
 			return nil
 		}
@@ -280,20 +301,7 @@ func (c *BoltDBCollectionWrapper) saveRestoreCursor(changeNumber int64) error {
 	c.db.Lock()
 	defer c.db.Unlock()
 	return c.db.Update(func(tx *bolt.Tx) error {
-		metadata, err := tx.CreateBucketIfNotExists([]byte(c.name + "_CURSOR"))
-		if err != nil {
-			return err
-		}
-		for _, field := range []string{"changeNumber", "servedTillCap"} {
-			encoded, err := binary.Append(make([]byte, 0, 8), binary.BigEndian, changeNumber)
-			if err != nil {
-				return err
-			}
-			if err := metadata.Put([]byte(field), encoded); err != nil {
-				return err
-			}
-		}
-		return nil
+		return c.saveRestoreCursorTx(tx, changeNumber)
 	})
 }
 
@@ -301,11 +309,11 @@ func (c *BoltDBCollectionWrapper) clearServedTillCap() error {
 	c.db.Lock()
 	defer c.db.Unlock()
 	return c.db.Update(func(tx *bolt.Tx) error {
-		metadata := tx.Bucket([]byte(c.name + "_CURSOR"))
+		metadata := tx.Bucket([]byte(c.name + cursorMetadataSuffix))
 		if metadata == nil {
 			return nil
 		}
-		return metadata.Delete([]byte("servedTillCap"))
+		return metadata.Delete([]byte(servedTillCapField))
 	})
 }
 

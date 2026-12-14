@@ -181,8 +181,17 @@ func (s *ProxySegmentStorageImpl) SegmentContainsKey(segmentName string, key str
 	return false, nil
 }
 
-// Update method
+// Update applies a segment change and logs persistence failures for commons callers that discard the returned error.
 func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+	return s.update(name, toAdd, toRemove, changeNumber, true)
+}
+
+// UpdateWithoutLogging applies a segment change for a caller that propagates and logs the returned error itself.
+func (s *ProxySegmentStorageImpl) UpdateWithoutLogging(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+	return s.update(name, toAdd, toRemove, changeNumber, false)
+}
+
+func (s *ProxySegmentStorageImpl) update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64, logFailure bool) error {
 	s.writeMtx.Lock()
 	defer s.writeMtx.Unlock()
 
@@ -206,11 +215,11 @@ func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet
 		(*redis).PutSegment(name, stringsFrom(toAdd), stringsFrom(toRemove), changeNumber)
 	}
 	if errDB != nil {
-		// The commons updater discards the returned error, so log it once.
-		if !errors.Is(errDB, persistent.ErrSegmentUnreadable) {
-			// the persistent layer already logged an unreadable record
+		if logFailure && !errors.Is(errDB, persistent.ErrSegmentUnreadable) {
+			// The persistent layer already logged an unreadable record.
 			s.logger.Error(fmt.Sprintf("error persisting segment %s at change number %d%s: %v", name, changeNumber, queuedNote(redis != nil), errDB))
-		} else if redis != nil {
+		}
+		if errors.Is(errDB, persistent.ErrSegmentUnreadable) && redis != nil {
 			// Only the unreadable-record case asks for a resync: Bolt dropped the record with its cursor, so the
 			// segment check must repair what the delta cannot. Other Bolt failures request none, because a
 			// Bolt-based resync could rewrite the enqueued segment from older Bolt state until the in-memory resync lands.

@@ -2,7 +2,6 @@ package persistent
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -121,16 +120,7 @@ func (c *RBChangesCollection) ReplaceAllWithError(rbs []dtos.RuleBasedSegmentDTO
 				return fmt.Errorf("saving %q: %w", item.key, err)
 			}
 		}
-		metadata, err := tx.CreateBucketIfNotExists([]byte(wrapper.name + "_CURSOR"))
-		if err != nil {
-			return err
-		}
-		var cursorBacking [8]byte
-		cursorBytes, err := binary.Append(cursorBacking[:0], binary.BigEndian, cn)
-		if err != nil {
-			return fmt.Errorf("encoding cursor: %w", err)
-		}
-		return metadata.Put([]byte("changeNumber"), cursorBytes)
+		return wrapper.saveChangeNumberTx(tx, cn)
 	})
 	if err != nil {
 		return fmt.Errorf("replacing rule-based segments and cursor: %w", err)
@@ -242,18 +232,14 @@ func (c *RBChangesCollection) SetRestoreCursor(cn int64) error {
 	if err := wrapper.saveRestoreCursor(cn); err != nil {
 		return fmt.Errorf("saving rule-based segment restore cursor: %w", err)
 	}
-	c.changeNumber = cn
-	c.servedTillCap = cn
-	c.hasServedTillCap = true
+	c.restoreCursorCommittedLocked(cn)
 	return nil
 }
 
-func (c *RBChangesCollection) restoreCursorCommitted(cn int64) {
-	c.mutex.Lock()
+func (c *RBChangesCollection) restoreCursorCommittedLocked(cn int64) {
 	c.changeNumber = cn
 	c.servedTillCap = cn
 	c.hasServedTillCap = true
-	c.mutex.Unlock()
 }
 
 // ServedTillCap returns the persisted restore cap, if one exists.

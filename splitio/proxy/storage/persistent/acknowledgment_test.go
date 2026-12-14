@@ -3,6 +3,7 @@ package persistent
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
@@ -309,6 +310,54 @@ func TestPersistenceAcknowledgmentAndCursorAtomicity(t *testing.T) {
 		<-setDone
 		assert.Equal(t, int64(9), segments.ChangeNumber("seg"), "a higher SetChangeNumber must not be overwritten by a lower in-flight update")
 	})
+
+	t.Run("restore cursors serialize with an in-flight segment update", func(t *testing.T) {
+		db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Discard() })
+		wrapper := &blockingBoltWrapper{BoltDBWrapper: db, entered: make(chan struct{}), release: make(chan struct{})}
+		splits := NewSplitChangesCollection(wrapper, logging.NewLogger(nil))
+		rbs := NewRBChangesCollection(wrapper, logging.NewLogger(nil))
+		segments := NewSegmentChangesCollection(wrapper, logging.NewLogger(nil))
+		require.NoError(t, segments.Update("seg", set.NewSet("k1"), set.NewSet(), 5))
+
+		wrapper.holdNextUpdate = true
+		updateDone := make(chan error, 1)
+		go func() {
+			updateDone <- segments.Update("seg", set.NewSet("k2"), set.NewSet(), 7)
+		}()
+		<-wrapper.entered
+
+		applyDone := make(chan struct{})
+		var applyErr error
+		go func() {
+			applyErr = ApplyRestoreCursors(splits, rbs, segments, -1, -1, map[string]int64{"seg": 20})
+			close(applyDone)
+		}()
+		select {
+		case <-applyDone:
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(wrapper.release)
+
+		require.NoError(t, <-updateDone)
+		<-applyDone
+		require.NoError(t, applyErr)
+		assert.Equal(t, int64(20), segments.ChangeNumber("seg"), "the later restore must not be overwritten by an older in-flight update")
+		item, err := segments.Fetch("seg")
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), item.ChangeNumber)
+		assert.Equal(t, int64(20), item.servedTillCap())
+		assert.ElementsMatch(t, []string{"k1", "k2"}, segmentKeyNames(item.Keys))
+	})
+}
+
+func segmentKeyNames(keys map[string]SegmentKey) []string {
+	names := make([]string, 0, len(keys))
+	for _, key := range keys {
+		names = append(names, key.Name)
+	}
+	return names
 }
 
 func splitNames(splits []dtos.SplitDTO) []string {

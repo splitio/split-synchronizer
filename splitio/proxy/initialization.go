@@ -610,13 +610,20 @@ func (p *snapshotPeek) remove() {
 	p.path = ""
 }
 
-// errCountLogger counts the errors the snapshot collection logs, so undecodable flags are not silently skipped.
+// errCountLogger retains constructor metadata errors and counts entity decode errors during FetchAll.
 type errCountLogger struct {
 	logging.LoggerInterface
-	errors int
+	errors   int
+	messages []string
+	capture  bool
 }
 
-func (l *errCountLogger) Error(msg ...interface{}) { l.errors++ }
+func (l *errCountLogger) Error(msg ...interface{}) {
+	l.errors++
+	if l.capture {
+		l.messages = append(l.messages, fmt.Sprint(msg...))
+	}
+}
 
 // peekSnapshotFlagCN opens the snapshot database read-only and returns its highest flag change number, archived flags
 // included, like the storage does at preload: 0 or more for a readable bucket, -1 when the flags cannot be read. An
@@ -631,8 +638,14 @@ func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, err
 			logger.Warning(fmt.Sprintf("error closing the snapshot database after reading its change number: %v", cerr))
 		}
 	}()
-	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil)}
+	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil), capture: true}
 	collection := persistent.NewSplitChangesCollection(db, counter)
+	if counter.errors > 0 {
+		logger.Warning(fmt.Sprintf("snapshot feature flag metadata unreadable, comparing as -1: %s", strings.Join(counter.messages, "; ")))
+		return -1, nil
+	}
+	counter.capture = false
+	counter.messages = nil
 	all, err := collection.FetchAll()
 	if err != nil {
 		if !errors.Is(err, persistent.ErrorBucketNotFound) {

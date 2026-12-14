@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -99,6 +100,35 @@ func TestFailedRuleBasedSegmentWriteDoesNotAdvanceOrPublish(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"persisted", "missed"}, rbsNames(all))
 }
+
+func TestFailedRuleBasedSegmentEmptyPageLogsTheCause(t *testing.T) {
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	wrapper := &toggledBoltWrapper{BoltDBWrapper: db}
+	logger := &storageReviewLogger{}
+	rbs := NewProxyRuleBasedSegmentsStorage(wrapper, logger, false)
+	require.NoError(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "persisted", ChangeNumber: 7, Status: "ACTIVE"}}, nil, 7))
+
+	wrapper.down = true
+	err = rbs.Update(nil, nil, 9)
+	require.Error(t, err)
+	require.Len(t, logger.errors, 1, "the commons caller discards this error, so storage must log it")
+	assert.Contains(t, logger.errors[0], "change number 9")
+	assert.Contains(t, logger.errors[0], "injected local store failure")
+}
+
+type storageReviewLogger struct {
+	errors []string
+}
+
+func (l *storageReviewLogger) Error(msg ...interface{}) {
+	l.errors = append(l.errors, fmt.Sprint(msg...))
+}
+func (*storageReviewLogger) Warning(...interface{}) {}
+func (*storageReviewLogger) Info(...interface{})    {}
+func (*storageReviewLogger) Debug(...interface{})   {}
+func (*storageReviewLogger) Verbose(...interface{}) {}
 
 func mustCN(t *testing.T, splits *ProxySplitStorageImpl) int64 {
 	t.Helper()

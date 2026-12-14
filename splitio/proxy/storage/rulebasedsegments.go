@@ -293,6 +293,8 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 		// A valid empty page only advances the cursor. Persist it before publishing so a failed write leaves
 		// the in-memory cursor behind and lets the same page be retried.
 		if err := p.db.UpdateWithError(nil, nil, changeNumber); err != nil {
+			// The commons updater discards the returned error, so this path must log the failure too.
+			p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d: %v", changeNumber, err))
 			return fmt.Errorf("error persisting rule-based segments: %w", err)
 		}
 		p.mtx.Lock()

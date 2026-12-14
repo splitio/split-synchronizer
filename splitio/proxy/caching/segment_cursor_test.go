@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestSegmentSyncPersistsIncrementalEmptyPages(t *testing.T) {
@@ -108,6 +109,54 @@ func TestCursorAdvancingSegmentFetcherOnlyPersistsIncrementalEmptyPages(t *testi
 	}
 	segmentStorage.AssertExpectations(t)
 }
+
+func TestCursorAdvancingSegmentFetcherLeavesFailureLoggingToItsCaller(t *testing.T) {
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	wrapper := &cursorFailingBoltWrapper{BoltDBWrapper: db}
+	logger := &cursorReviewLogger{}
+	segments := proxystorage.NewProxySegmentStorage(wrapper, logger, false)
+	require.NoError(t, segments.Update("segment-1", set.NewSet("key-1"), set.NewSet(), 10))
+
+	wrapper.down = true
+	require.Error(t, segments.Update("segment-1", set.NewSet(), set.NewSet(), 11))
+	assert.Equal(t, 1, logger.errors, "the existing commons path discards errors and keeps storage-level logging")
+
+	logger.errors = 0
+	fetcher := cursorAdvancingSegmentFetcher{
+		storage: segments,
+		wrapped: fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+			return &dtos.SegmentChangesDTO{Name: name, Since: 10, Till: 11}, nil
+		}},
+	}
+	changes, err := fetcher.Fetch("segment-1", service.MakeSegmentRequestParams().WithChangeNumber(10))
+	assert.Nil(t, changes)
+	assert.Error(t, err, "the polling worker receives and logs the propagated failure")
+	assert.Zero(t, logger.errors, "the propagated path must not also log inside storage")
+}
+
+type cursorFailingBoltWrapper struct {
+	*persistent.BoltDBWrapper
+	down bool
+}
+
+func (w *cursorFailingBoltWrapper) Update(f func(tx *bolt.Tx) error) error {
+	if w.down {
+		return errors.New("injected local store failure")
+	}
+	return w.BoltDBWrapper.Update(f)
+}
+
+type cursorReviewLogger struct {
+	errors int
+}
+
+func (l *cursorReviewLogger) Error(...interface{}) { l.errors++ }
+func (*cursorReviewLogger) Warning(...interface{}) {}
+func (*cursorReviewLogger) Info(...interface{})    {}
+func (*cursorReviewLogger) Debug(...interface{})   {}
+func (*cursorReviewLogger) Verbose(...interface{}) {}
 
 func TestCursorAdvancingSegmentFetcherReturnsPersistenceFailure(t *testing.T) {
 	var segmentStorage mocks.SegmentStorageMock

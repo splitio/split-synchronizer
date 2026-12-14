@@ -2,7 +2,6 @@ package persistent
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -270,11 +269,12 @@ func ApplyRestoreCursors(
 	if !ok {
 		return errors.New("restoring feature flag cursor requires a Bolt collection")
 	}
+	var ruleWrapper *BoltDBCollectionWrapper
 	if ruleCursor >= 0 {
 		if rbs == nil {
 			return errors.New("restoring rule-based segment cursor requires a Bolt collection")
 		}
-		if _, ok = rbs.collection.(*BoltDBCollectionWrapper); !ok {
+		if ruleWrapper, ok = rbs.collection.(*BoltDBCollectionWrapper); !ok {
 			return errors.New("restoring rule-based segment cursor requires a Bolt collection")
 		}
 	}
@@ -287,32 +287,32 @@ func ApplyRestoreCursors(
 		names = append(names, name)
 	}
 	sort.Strings(names)
+
+	// Keep every modified collection writer-locked across the transaction and its cache updates. Otherwise an
+	// update that fetched a segment before this restore can save its stale record afterward and erase the cursor.
+	if flagCursor >= 0 {
+		splits.mutex.Lock()
+		defer splits.mutex.Unlock()
+	}
+	if ruleCursor >= 0 {
+		rbs.mutex.Lock()
+		defer rbs.mutex.Unlock()
+	}
+	if len(segmentCursors) > 0 {
+		segs.writeMutex.Lock()
+		defer segs.writeMutex.Unlock()
+	}
+
 	db := flagWrapper.db
 	db.Lock()
 	err := db.Update(func(tx *bolt.Tx) error {
-		writeCursor := func(collection string, cn int64) error {
-			metadata, err := tx.CreateBucketIfNotExists([]byte(collection + "_CURSOR"))
-			if err != nil {
-				return err
-			}
-			for _, field := range []string{"changeNumber", "servedTillCap"} {
-				encoded, err := binary.Append(make([]byte, 0, 8), binary.BigEndian, cn)
-				if err != nil {
-					return err
-				}
-				if err = metadata.Put([]byte(field), encoded); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
 		if flagCursor >= 0 {
-			if err := writeCursor(splitChangesCollectionName, flagCursor); err != nil {
+			if err := flagWrapper.saveRestoreCursorTx(tx, flagCursor); err != nil {
 				return err
 			}
 		}
 		if ruleCursor >= 0 {
-			if err := writeCursor(ruleBasedSegmentsChangesCollectionName, ruleCursor); err != nil {
+			if err := ruleWrapper.saveRestoreCursorTx(tx, ruleCursor); err != nil {
 				return err
 			}
 		}
@@ -347,10 +347,10 @@ func ApplyRestoreCursors(
 		return fmt.Errorf("committing restore cursors: %w", err)
 	}
 	if flagCursor >= 0 {
-		splits.restoreCursorCommitted(flagCursor)
+		splits.restoreCursorCommittedLocked(flagCursor)
 	}
 	if ruleCursor >= 0 {
-		rbs.restoreCursorCommitted(ruleCursor)
+		rbs.restoreCursorCommittedLocked(ruleCursor)
 	}
 	for _, name := range names {
 		segs.restoreCursorCommitted(name, segmentCursors[name])
