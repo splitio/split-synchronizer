@@ -30,7 +30,7 @@ type Main struct {
 func (m *Main) BuildAdvancedConfig() *cconf.AdvancedConfig {
 	tmp := conf.InitAdvancedOptions(true) // defaults + url overrides
 	tmp.HTTPTimeout = int(m.Sync.Advanced.HTTPTimeoutMs / 1000)
-	tmp.ImpressionsQueueSize = int(m.Sync.Advanced.ImpressionsBuffer / 1000)
+	tmp.ImpressionsQueueSize = int(m.Sync.Advanced.ImpressionsBuffer)
 	tmp.EventsQueueSize = int(m.Sync.Advanced.EventsBuffer)
 	tmp.StreamingEnabled = m.Sync.Advanced.StreamingEnabled
 	tmp.StreamingForceHTTP1 = m.Sync.Advanced.StreamingForceHTTP1
