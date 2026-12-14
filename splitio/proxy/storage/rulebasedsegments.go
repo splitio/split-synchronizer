@@ -29,6 +29,7 @@ type ProxyRuleBasedSegmentsStorageImpl struct {
 	logger        logging.LoggerInterface
 	oldestKnownCN int64
 	mtx           sync.Mutex
+	writeMtx      sync.Mutex // serializes each complete publish-plus-Bolt sequence of Update and ReplaceAll
 	historic      optimized.HistoricChangesRB
 	redis         redisstate.RuleBasedSegmentWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
@@ -41,6 +42,9 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) CapServedTill(cn int64) {
 
 // LiftServedTillCap removes the till cap set by CapServedTill, so incremental ChangesSince serves the real till again.
 func (p *ProxyRuleBasedSegmentsStorageImpl) LiftServedTillCap() {
+	if err := p.db.ClearServedTillCap(); err != nil {
+		p.logger.Error("error clearing persisted rule-based segment restore cap: ", err)
+	}
 	p.tillCap.lift()
 }
 
@@ -63,23 +67,19 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 	if restoreBackup {
 		initialCN = snapshotFromDiskRB(snapshot, historic, disk, logger)
 	}
-	return &ProxyRuleBasedSegmentsStorageImpl{
+	result := &ProxyRuleBasedSegmentsStorageImpl{
 		snapshot:      *snapshot,
 		db:            disk,
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
 	}
-}
-
-func (p *ProxyRuleBasedSegmentsStorageImpl) sinceIsTooOld(since int64) bool {
-	if since == -1 {
-		return false
+	if restoreBackup {
+		if cn, ok := disk.ServedTillCap(); ok {
+			result.tillCap.set("", cn)
+		}
 	}
-
-	p.mtx.Lock()
-	defer p.mtx.Unlock()
-	return since < p.oldestKnownCN
+	return result
 }
 
 func snapshotFromDiskRB(
@@ -100,10 +100,11 @@ func snapshotFromDiskRB(
 
 	var filtered []dtos.RuleBasedSegmentDTO
 	var cn = src.ChangeNumber()
+	_, hasRestoreCap := src.ServedTillCap()
 	for idx := range all {
 
-		// Make sure the CN matches is at least large as the payloads' max.
-		if thisCN := all[idx].ChangeNumber; thisCN > cn {
+		// Legacy snapshots have no committed restore cursor, so retain the max-entity fallback.
+		if thisCN := all[idx].ChangeNumber; !hasRestoreCap && thisCN > cn {
 			cn = thisCN
 		}
 		if all[idx].Status == constants.SplitStatusActive {
@@ -112,8 +113,10 @@ func snapshotFromDiskRB(
 	}
 
 	dst.Update(filtered, nil, cn)
-	historic.Update(filtered, nil, cn)
-	src.SetChangeNumber(cn)
+	historic.Update(all, nil, cn)
+	if !hasRestoreCap {
+		src.SetChangeNumber(cn)
+	}
 	return cn
 }
 
@@ -129,22 +132,33 @@ func archivedRBDTOForView(view *optimized.RBView) dtos.RuleBasedSegmentDTO {
 func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.RuleBasedSegmentsDTO, error) {
 	// No flagsets and fetching from -1, return the current snapshot
 	if since == -1 {
+		p.mtx.Lock()
 		cn, err := p.snapshot.ChangeNumber()
 		if err != nil {
+			p.mtx.Unlock()
 			return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 		}
 		all := p.snapshot.All()
+		p.mtx.Unlock()
 		return &dtos.RuleBasedSegmentsDTO{Since: since, Till: cn, RuleBasedSegments: all}, nil
 	}
 
-	if p.sinceIsTooOld(since) {
+	// history and snapshot are read under one lock so a concurrent ReplaceAll cannot mix old history with new content
+	p.mtx.Lock()
+	if since < p.oldestKnownCN {
+		p.mtx.Unlock()
 		return nil, ErrSinceParamTooOld
 	}
 
+	cn, err := p.snapshot.ChangeNumber()
+	if err != nil {
+		p.mtx.Unlock()
+		return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
+	}
 	views := p.historic.GetUpdatedSince(since)
 	namesToFetch := make([]string, 0, len(views))
 	all := make([]dtos.RuleBasedSegmentDTO, 0, len(views))
-	var till int64 = since
+	till := max(since, cn)
 	for idx := range views {
 		if t := views[idx].LastUpdated; t > till {
 			till = t
@@ -155,8 +169,10 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 			all = append(all, archivedRBDTOForView(&views[idx]))
 		}
 	}
+	fetched := p.snapshot.FetchMany(namesToFetch)
+	p.mtx.Unlock()
 
-	for name, rbSegments := range p.snapshot.FetchMany(namesToFetch) {
+	for name, rbSegments := range fetched {
 		if rbSegments == nil {
 			p.logger.Warning(fmt.Sprintf(
 				"possible inconsistency between historic & snapshot storages. Rule-based segment `%s` is missing in the latter",
@@ -180,6 +196,13 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangeNumber() (int64, error) {
 	return p.snapshot.ChangeNumber()
 }
 
+// OldestKnownCN returns the oldest cursor covered by retained rule-based segment history.
+func (p *ProxyRuleBasedSegmentsStorageImpl) OldestKnownCN() int64 {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	return p.oldestKnownCN
+}
+
 // Contains checks if the given rule-based segments are present in storage
 func (p *ProxyRuleBasedSegmentsStorageImpl) Contains(rbs []string) bool {
 	return p.snapshot.Contains(rbs)
@@ -195,9 +218,49 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) LargeSegments() *set.ThreadUnsafeSet
 	return p.snapshot.LargeSegments()
 }
 
-// ReplaceAll replaces all rule-based segments in storage
+// ReplaceAll replaces the snapshot, the history and the rule-based segment cursor with rbs at changeNumber. Entities absent from
+// rbs are removed. The Bolt replacement commits before local state is published, so a failed write leaves the
+// previous serving snapshot intact.
 func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegmentDTO, cn int64) error {
-	return p.snapshot.ReplaceAll(rbs, cn)
+	p.writeMtx.Lock()
+	defer p.writeMtx.Unlock()
+
+	incoming := make(map[string]struct{}, len(rbs))
+	for idx := range rbs {
+		incoming[rbs[idx].Name] = struct{}{}
+	}
+
+	historic := optimized.NewHistoricRBChanges(1000)
+	historic.Update(rbs, nil, cn)
+	active := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
+	archived := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
+	for _, rb := range rbs {
+		if rb.Status == constants.SplitStatusActive {
+			active = append(active, rb)
+		} else {
+			archived = append(archived, rb)
+		}
+	}
+
+	if err := p.db.ReplaceAllWithError(rbs, cn); err != nil {
+		return fmt.Errorf("error persisting replaced rule-based segments: %w", err)
+	}
+
+	p.mtx.Lock()
+	var stale []dtos.RuleBasedSegmentDTO
+	for _, rb := range p.snapshot.All() {
+		if _, ok := incoming[rb.Name]; !ok {
+			stale = append(stale, rb)
+		}
+	}
+	if err := p.snapshot.Update(active, append(stale, archived...), cn); err != nil {
+		p.mtx.Unlock()
+		return fmt.Errorf("error replacing rule-based segments snapshot: %w", err)
+	}
+	p.historic = historic
+	p.oldestKnownCN = cn
+	p.mtx.Unlock()
+	return nil
 }
 
 // RuleBasedSegmentNames retrieves the names of all rule-based segments
@@ -217,6 +280,9 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) SetChangeNumber(cn int64) error {
 
 // Update
 func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
+	p.writeMtx.Lock()
+	defer p.writeMtx.Unlock()
+
 	// TODO Add the other logic
 	// A change number below the stored one is ignored, see ProxySplitStorageImpl.Update
 	if current, err := p.snapshot.ChangeNumber(); err == nil && changeNumber < current {
@@ -226,15 +292,31 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
 
 	if len(toAdd) == 0 && len(toRemove) == 0 {
+		// a valid empty page only advances the cursors, the snapshot entities and history are left untouched
+		p.mtx.Lock()
+		err := p.snapshot.SetChangeNumber(changeNumber)
+		p.mtx.Unlock()
+		if err != nil {
+			return fmt.Errorf("error updating rule-based segments snapshot change number: %w", err)
+		}
+		if err := p.db.UpdateWithError(nil, nil, changeNumber); err != nil {
+			return fmt.Errorf("error persisting rule-based segments: %w", err)
+		}
 		return nil
 	}
 
 	p.mtx.Lock()
-	p.snapshot.Update(toAdd, toRemove, changeNumber)
+	if err := p.snapshot.Update(toAdd, toRemove, changeNumber); err != nil {
+		p.mtx.Unlock()
+		return fmt.Errorf("error updating rule-based segments snapshot: %w", err)
+	}
 	p.historic.Update(toAdd, toRemove, changeNumber)
-	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 	redis := p.redis
 	p.mtx.Unlock()
+
+	// Local publication and durable acknowledgment are separate. Bolt encoding and disk I/O never hold the
+	// serving-state lock, so incremental readers can continue while this transaction is stalled.
+	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable copy.
 	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
 	// skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned follow-up:

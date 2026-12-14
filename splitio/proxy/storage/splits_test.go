@@ -149,7 +149,7 @@ func TestSplitStorageWithFlagsets(t *testing.T) {
 	res, err = pss.ChangesSince(-1, []string{"s1"})
 	assert.Nil(t, err)
 	assert.Equal(t, int64(-1), res.Since)
-	assert.Equal(t, int64(1), res.Till)
+	assert.Equal(t, int64(2), res.Till)
 	assert.ElementsMatch(t, []dtos.SplitDTO{
 		{Name: "f1", ChangeNumber: 1, Status: "ACTIVE", Sets: []string{"s1", "s2"}},
 	}, res.Splits)
@@ -357,6 +357,44 @@ func TestChangesSince(t *testing.T) {
 		}
 		assert.ElementsMatch(t, expectedChanges, changes.Splits)
 	}
+}
+
+func TestChangesSinceReplaysRemovalAndIgnoresRollback(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+	w := &recordingFlagWriter{}
+	pss.WithRedisWriter(w)
+
+	f1 := dtos.SplitDTO{Name: "f1", ChangeNumber: 1, Status: "ACTIVE", TrafficTypeName: "ttt"}
+	f2 := dtos.SplitDTO{Name: "f2", ChangeNumber: 2, Status: "ACTIVE", TrafficTypeName: "ttt"}
+	removed := dtos.SplitDTO{Name: "f2", ChangeNumber: 3, Status: "ARCHIVED", TrafficTypeName: "ttt"}
+	pss.Update([]dtos.SplitDTO{f1}, nil, 1)
+	pss.Update([]dtos.SplitDTO{f2}, nil, 2)
+	pss.Update(nil, []dtos.SplitDTO{removed}, 3)
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 2, Status: "ACTIVE", TrafficTypeName: "stale"}}, nil, 2)
+
+	replay, err := pss.ChangesSince(2, nil)
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(3), replay.Till)
+		if assert.Len(t, replay.Splits, 1) {
+			assert.Equal(t, "f2", replay.Splits[0].Name)
+			assert.Equal(t, "ARCHIVED", replay.Splits[0].Status)
+			assert.Equal(t, int64(3), replay.Splits[0].ChangeNumber)
+		}
+	}
+
+	snapshot, err := pss.ChangesSince(-1, nil)
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(3), snapshot.Till)
+		assert.Equal(t, []dtos.SplitDTO{f1}, snapshot.Splits)
+	}
+	cn, err := pss.ChangeNumber()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(3), cn)
+	assert.Equal(t, 3, w.calls, "the lower change number must not be queued for Redis")
+	assert.Equal(t, []dtos.SplitDTO{f1, f2}, w.toAdd)
+	assert.Equal(t, []dtos.SplitDTO{removed}, w.toRemove)
 }
 
 func TestGetAllFlagSetNames(t *testing.T) {

@@ -12,6 +12,9 @@ import (
 type HistoricChanges interface {
 	GetUpdatedSince(since int64, flagSets []string) []FeatureView
 	Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, newCN int64)
+	Export() []FeatureView
+	Restore(views []FeatureView)
+	SizeBytes() int64
 }
 
 type HistoricChangesImpl struct {
@@ -40,6 +43,42 @@ func (h *HistoricChangesImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.Spli
 	h.updateFrom(toRemove)
 	sort.Slice(h.data, func(i, j int) bool { return h.data[i].LastUpdated < h.data[j].LastUpdated })
 	h.mutex.Unlock()
+}
+
+func (h *HistoricChangesImpl) Export() []FeatureView {
+	h.mutex.RLock()
+	views := cloneViews(h.data)
+	h.mutex.RUnlock()
+	return views
+}
+
+func (h *HistoricChangesImpl) Restore(views []FeatureView) {
+	cloned := cloneViews(views)
+	sort.Slice(cloned, func(i, j int) bool { return cloned[i].LastUpdated < cloned[j].LastUpdated })
+	h.mutex.Lock()
+	h.data = cloned
+	h.mutex.Unlock()
+}
+
+func (h *HistoricChangesImpl) SizeBytes() int64 {
+	h.mutex.RLock()
+	defer h.mutex.RUnlock()
+	size := int64(len(h.data)) * 80
+	for idx := range h.data {
+		size += int64(len(h.data[idx].Name) + len(h.data[idx].TrafficTypeName) + len(h.data[idx].FlagSets)*32)
+		for _, flagSet := range h.data[idx].FlagSets {
+			size += int64(len(flagSet.Name))
+		}
+	}
+	return size
+}
+
+func cloneViews(views []FeatureView) []FeatureView {
+	cloned := make([]FeatureView, len(views))
+	for idx := range views {
+		cloned[idx] = views[idx].clone()
+	}
+	return cloned
 }
 
 // public interface ends here

@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -34,6 +35,7 @@ type ProxySegmentStorageImpl struct {
 	db             persistent.SegmentChangesCollection
 	mysegments     optimized.MySegmentsCache
 	redis          atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
+	writeMtx       sync.Mutex                               // serializes each complete segment update across local state and Redis enqueue
 	tillCap        tillCaps
 }
 
@@ -42,9 +44,15 @@ func (s *ProxySegmentStorageImpl) CapServedTill(name string, cn int64) {
 	s.tillCap.set(name, cn)
 }
 
-// LiftServedTillCaps lifts every till cap set by CapServedTill.
-func (s *ProxySegmentStorageImpl) LiftServedTillCaps() {
+// LiftServedTillCaps lifts every till cap set by CapServedTill after the persisted caps are cleared.
+func (s *ProxySegmentStorageImpl) LiftServedTillCaps() error {
+	if disk, ok := s.db.(*persistent.SegmentChangesCollectionImpl); ok {
+		if err := disk.ClearServedTillCaps(); err != nil {
+			return fmt.Errorf("error clearing persisted segment restore caps: %w", err)
+		}
+	}
 	s.tillCap.lift()
+	return nil
 }
 
 // WithRedisWriter sets the writer that mirrors segment key changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
@@ -65,12 +73,18 @@ func NewProxySegmentStorage(db persistent.DBWrapper, logger logging.LoggerInterf
 	if restoreFromBackup {
 		populateCachesFromDisk(cache, nameCountCache, disk, logger)
 	}
-	return &ProxySegmentStorageImpl{
+	result := &ProxySegmentStorageImpl{
 		db:             disk,
 		mysegments:     cache,
 		logger:         logger,
 		nameCountCache: nameCountCache,
 	}
+	if restoreFromBackup {
+		for name, cn := range disk.ServedTillCaps() {
+			result.tillCap.set(name, cn)
+		}
+	}
+	return result
 }
 
 // ChangesSince returns the `segmentChanges` like payload to from a certain CN to the last snapshot
@@ -88,7 +102,7 @@ func (s *ProxySegmentStorageImpl) ChangesSince(name string, since int64) (*dtos.
 
 	added := make([]string, 0)
 	removed := make([]string, 0)
-	till := since
+	till := max(since, item.ChangeNumber)
 
 	// Horrible loop borrowed from sdk-api
 	for _, skey := range item.Keys {
@@ -167,6 +181,9 @@ func (s *ProxySegmentStorageImpl) SegmentContainsKey(segmentName string, key str
 
 // Update method
 func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+	s.writeMtx.Lock()
+	defer s.writeMtx.Unlock()
+
 	// A change number below the stored one for this segment is ignored: an older fetch that finishes last must not
 	// replace newer state. An equal change number is applied.
 	if current := s.db.ChangeNumber(name); changeNumber < current {
