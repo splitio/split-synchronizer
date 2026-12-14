@@ -1,6 +1,8 @@
 package caching
 
 import (
+	"fmt"
+
 	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
@@ -11,6 +13,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/synchronizer/worker/largesegment"
 	"github.com/splitio/go-split-commons/v10/synchronizer/worker/segment"
 	"github.com/splitio/go-split-commons/v10/synchronizer/worker/split"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 )
 
@@ -86,6 +89,25 @@ func (c *CacheAwareSplitSynchronizer) SynchronizeFeatureFlags(ffChange *dtos.Spl
 	return result, err
 }
 
+type cursorAdvancingSegmentFetcher struct {
+	wrapped service.SegmentFetcher
+	storage storage.SegmentStorage
+}
+
+func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+	changes, err := f.wrapped.Fetch(name, options)
+	if err != nil || changes.Since == -1 || changes.Till <= changes.Since || len(changes.Added) > 0 || len(changes.Removed) > 0 {
+		return changes, err
+	}
+
+	// The commons updater skips incremental empty pages and reads the storage cursor before its next request.
+	// Commit the cursor here so the next request advances instead of fetching the same page repeatedly.
+	if err := f.storage.Update(name, set.NewSet(), set.NewSet(), changes.Till); err != nil {
+		return nil, fmt.Errorf("persisting empty segment page %q at change number %d: %w", name, changes.Till, err)
+	}
+	return changes, nil
+}
+
 // CacheAwareSegmentSynchronizer wraps a segment-sync with cache-friendly logic
 type CacheAwareSegmentSynchronizer struct {
 	wrapped        segment.Updater
@@ -106,7 +128,15 @@ func NewCacheAwareSegmentSync(
 	appMonitor application.MonitorProducerInterface,
 ) *CacheAwareSegmentSynchronizer {
 	return &CacheAwareSegmentSynchronizer{
-		wrapped:        segment.NewSegmentUpdater(splitStorage, segmentStorage, ruleBasedStorage, segmentFetcher, logger, runtimeTelemetry, appMonitor),
+		wrapped: segment.NewSegmentUpdater(
+			splitStorage,
+			segmentStorage,
+			ruleBasedStorage,
+			cursorAdvancingSegmentFetcher{wrapped: segmentFetcher, storage: segmentStorage},
+			logger,
+			runtimeTelemetry,
+			appMonitor,
+		),
 		cacheFlusher:   cacheFlusher,
 		splitStorage:   splitStorage,
 		segmentStorage: segmentStorage,
