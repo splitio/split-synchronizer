@@ -1,0 +1,300 @@
+package storage
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/flagsets"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
+	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
+)
+
+type blockingUpdateDB struct {
+	persistent.DBWrapper
+	block       atomic.Bool
+	entered     chan struct{}
+	release     chan struct{}
+	err         error
+	releaseOnce sync.Once
+}
+
+func (b *blockingUpdateDB) unblock() {
+	b.releaseOnce.Do(func() { close(b.release) })
+}
+
+func (b *blockingUpdateDB) Update(fn func(*bolt.Tx) error) error {
+	if b.block.Load() {
+		close(b.entered)
+		<-b.release
+		if b.err != nil {
+			return b.err
+		}
+	}
+	return b.DBWrapper.Update(fn)
+}
+
+func newBlockingUpdateDB(t *testing.T) *blockingUpdateDB {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	return &blockingUpdateDB{DBWrapper: db, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
+	t.Run("feature flag readers proceed during a blocked disk write", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+		storage.Update([]dtos.SplitDTO{{Name: "flag", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10)
+		db.block.Store(true)
+		updateDone := make(chan struct{})
+		go func() {
+			storage.Update([]dtos.SplitDTO{{Name: "new-flag", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
+			close(updateDone)
+		}()
+		<-db.entered
+		defer func() {
+			db.unblock()
+			<-updateDone
+		}()
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := storage.ChangesSince(10, nil)
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			assert.NoError(t, err)
+		case <-time.After(250 * time.Millisecond):
+			t.Error("serving read waited for the blocked disk write")
+		}
+	})
+
+	t.Run("rule based readers proceed and disk failures propagate", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+		require.NoError(t, storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10))
+		db.err = errors.New("injected disk failure")
+		db.block.Store(true)
+		updateDone := make(chan error, 1)
+		go func() {
+			updateDone <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "new-rb", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
+		}()
+		<-db.entered
+		defer db.unblock()
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := storage.ChangesSince(10)
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			assert.NoError(t, err)
+		case <-time.After(250 * time.Millisecond):
+			t.Error("serving read waited for the blocked disk write")
+		}
+
+		db.unblock()
+		require.Error(t, <-updateDone)
+	})
+
+	t.Run("feature flag candidate updates keep serving reads and return disk failures", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+		require.NoError(t, storage.UpdateCandidate([]dtos.SplitDTO{{Name: "flag", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10))
+		db.err = errors.New("injected disk failure")
+		db.block.Store(true)
+		updateDone := make(chan error, 1)
+		go func() {
+			updateDone <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "new-flag", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
+		}()
+		<-db.entered
+		defer db.unblock()
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := storage.ChangesSince(10, nil)
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			assert.NoError(t, err)
+		case <-time.After(250 * time.Millisecond):
+			t.Error("serving read waited for the blocked disk write")
+		}
+
+		db.unblock()
+		err := <-updateDone
+		assert.ErrorContains(t, err, "injected disk failure")
+	})
+
+	t.Run("feature flag empty pages advance both cursors and keep the first-fetch marker", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+		require.NoError(t, storage.UpdateCandidate(nil, nil, 10))
+		cn, err := storage.ChangeNumber()
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), cn)
+		assert.Equal(t, int64(10), storage.oldestKnownCN)
+		assert.Equal(t, int64(10), persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).ChangeNumber())
+
+		require.NoError(t, storage.UpdateCandidate(nil, nil, 11))
+		cn, err = storage.ChangeNumber()
+		require.NoError(t, err)
+		assert.Equal(t, int64(11), cn)
+		assert.Equal(t, int64(10), storage.oldestKnownCN)
+		assert.Equal(t, int64(11), persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).ChangeNumber())
+	})
+
+	t.Run("feature flag candidate writers serialize so the last publisher is persisted", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+		db.block.Store(true)
+		writerA := make(chan error, 1)
+		go func() {
+			writerA <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "a", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
+		}()
+		<-db.entered
+		db.block.Store(false)
+
+		writerB := make(chan error, 1)
+		go func() {
+			writerB <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "b", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12)
+		}()
+		db.unblock()
+		require.NoError(t, <-writerA)
+		require.NoError(t, <-writerB)
+
+		persisted := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+		assert.Equal(t, int64(12), persisted.ChangeNumber())
+		names := make(map[string]bool)
+		all, err := persisted.FetchAll()
+		require.NoError(t, err)
+		for _, split := range all {
+			names[split.Name] = true
+		}
+		assert.True(t, names["a"])
+		assert.True(t, names["b"])
+	})
+
+	t.Run("rule based empty pages advance both cursors and keep the first-fetch marker", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+		require.NoError(t, storage.Update(nil, nil, 10))
+		cn, err := storage.ChangeNumber()
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), cn)
+		assert.Equal(t, int64(10), storage.oldestKnownCN)
+		assert.Equal(t, int64(10), persistent.NewRBChangesCollection(db, logging.NewLogger(nil)).ChangeNumber())
+
+		require.NoError(t, storage.Update(nil, nil, 11))
+		cn, err = storage.ChangeNumber()
+		require.NoError(t, err)
+		assert.Equal(t, int64(11), cn)
+		assert.Equal(t, int64(10), storage.oldestKnownCN)
+		assert.Equal(t, int64(11), persistent.NewRBChangesCollection(db, logging.NewLogger(nil)).ChangeNumber())
+	})
+
+	t.Run("rule based replace-all disk failure returns an error and serving reads proceed", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+		require.NoError(t, storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10))
+		db.err = errors.New("injected disk failure")
+		db.block.Store(true)
+		replaceDone := make(chan error, 1)
+		go func() {
+			replaceDone <- storage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "new-rb", ChangeNumber: 11, Status: "ACTIVE"}}, 11)
+		}()
+		<-db.entered
+		defer db.unblock()
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := storage.ChangesSince(11)
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			assert.NoError(t, err)
+		case <-time.After(250 * time.Millisecond):
+			t.Error("serving read waited for the blocked disk write")
+		}
+
+		db.unblock()
+		err := <-replaceDone
+		assert.ErrorContains(t, err, "injected disk failure")
+	})
+
+	t.Run("rule based writers serialize so the last publisher is persisted", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+		db.block.Store(true)
+		writerA := make(chan error, 1)
+		go func() {
+			writerA <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
+		}()
+		<-db.entered
+		db.block.Store(false)
+
+		writerB := make(chan error, 1)
+		go func() {
+			writerB <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "b", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12)
+		}()
+		db.unblock()
+		require.NoError(t, <-writerA)
+		require.NoError(t, <-writerB)
+
+		persisted := persistent.NewRBChangesCollection(db, logging.NewLogger(nil))
+		assert.Equal(t, int64(12), persisted.ChangeNumber())
+		names := make(map[string]bool)
+		all, err := persisted.FetchAll()
+		require.NoError(t, err)
+		for _, rb := range all {
+			names[rb.Name] = true
+		}
+		assert.True(t, names["a"])
+		assert.True(t, names["b"])
+	})
+
+	t.Run("regular segment readers proceed and disk failures return", func(t *testing.T) {
+		db := newBlockingUpdateDB(t)
+		storage := NewProxySegmentStorage(db, logging.NewLogger(nil), false)
+		require.NoError(t, storage.Update("seg", set.NewSet("k1"), set.NewSet(), 10))
+		require.Equal(t, int64(10), storage.db.ChangeNumber("seg"))
+		db.err = errors.New("injected disk failure")
+		db.block.Store(true)
+		updateDone := make(chan error, 1)
+		go func() {
+			updateDone <- storage.Update("seg", set.NewSet("k2"), set.NewSet(), 11)
+		}()
+		<-db.entered
+		defer db.unblock()
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := storage.ChangesSince("seg", -1)
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			assert.NoError(t, err)
+		case <-time.After(250 * time.Millisecond):
+			t.Error("serving read waited for the blocked disk write")
+		}
+
+		db.unblock()
+		err := <-updateDone
+		assert.ErrorContains(t, err, "injected disk failure")
+		assert.Equal(t, int64(10), storage.db.ChangeNumber("seg"))
+	})
+}

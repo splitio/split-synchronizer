@@ -1,0 +1,816 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/flagsets"
+	commonsstorage "github.com/splitio/go-split-commons/v10/storage"
+	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
+)
+
+type generationFlagStorage struct{ ProxySplitStorage }
+type generationRuleBasedStorage struct{ ProxyRuleBasedSegmentsStorage }
+type generationSegmentStorage struct{ ProxySegmentStorage }
+type generationLargeSegmentStorage struct {
+	commonsstorage.LargeSegmentsStorage
+}
+
+func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
+	flags := &generationFlagStorage{}
+	ruleBased := &generationRuleBasedStorage{}
+	segments := &generationSegmentStorage{}
+	largeSegments := &generationLargeSegmentStorage{}
+	flagSets := []string{"set-b", "set-a"}
+	cursors := GenerationCursors{
+		Splits:            10,
+		RuleBasedSegments: 11,
+		Segments:          map[string]int64{"regular": 12},
+		LargeSegments:     map[string]int64{"large": 13},
+	}
+
+	generation, err := NewGenerationStores(flags, ruleBased, segments, largeSegments, cursors, 4, flagSets)
+	require.NoError(t, err)
+	assert.Same(t, flags, generation.Flags())
+	assert.Same(t, ruleBased, generation.RuleBasedSegments())
+	assert.Same(t, segments, generation.Segments())
+	assert.Same(t, largeSegments, generation.LargeSegments())
+	assert.Equal(t, int64(4), generation.HistoryFloor())
+
+	flagSets[0] = "mutated"
+	assert.Equal(t, []string{"set-b", "set-a"}, generation.FlagSets())
+	returnedSets := generation.FlagSets()
+	returnedSets[1] = "mutated-again"
+	assert.Equal(t, []string{"set-b", "set-a"}, generation.FlagSets())
+
+	cursors.Segments["regular"] = 99
+	returnedCursors := generation.Cursors()
+	assert.Equal(t, int64(12), returnedCursors.Segments["regular"])
+	returnedCursors.Segments["regular"] = 100
+	returnedCursors.LargeSegments["large"] = 100
+	assert.Equal(t, int64(12), generation.Cursors().Segments["regular"])
+	assert.Equal(t, int64(13), generation.Cursors().LargeSegments["large"])
+
+	_, err = NewGenerationStores(nil, ruleBased, segments, largeSegments, cursors, 4, nil)
+	require.Error(t, err)
+	_, err = NewGenerationStores(flags, nil, segments, largeSegments, cursors, 4, nil)
+	require.Error(t, err)
+	_, err = NewGenerationStores(flags, ruleBased, nil, largeSegments, cursors, 4, nil)
+	require.Error(t, err)
+	_, err = NewGenerationStores(flags, ruleBased, segments, nil, cursors, 4, nil)
+	require.Error(t, err)
+	_, err = NewGenerationStores(flags, ruleBased, segments, largeSegments, cursors, -2, nil)
+	require.Error(t, err)
+
+	t.Run("candidate ownership rejects nil, durable and already owned candidates", func(t *testing.T) {
+		_, err := NewCandidatePersistence(nil)
+		require.Error(t, err)
+
+		durable, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "durable.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = durable.Discard() })
+		_, err = NewCandidatePersistence(durable)
+		require.Error(t, err)
+
+		candidate := newCandidatePersistenceFixture(t)
+		persistence, err := NewCandidatePersistence(candidate)
+		require.NoError(t, err)
+		_, err = NewCandidatePersistence(candidate)
+		require.Error(t, err, "a candidate already owned must be rejected")
+		require.NoError(t, persistence.Discard())
+		require.NoError(t, persistence.Discard())
+	})
+
+	t.Run("discarded candidate reuse is rejected", func(t *testing.T) {
+		candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		require.NoError(t, candidate.Discard())
+
+		_, err = NewCandidatePersistence(candidate)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "already discarded")
+		assert.False(t, errors.Is(err, ErrCandidatePersistenceStale))
+	})
+
+	t.Run("commit replaces destination exactly", func(t *testing.T) {
+		persistence, err := NewCandidatePersistence(newCandidatePersistenceFixture(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		stale, err := persistent.NewBoltWrapper(exactPath, nil)
+		require.NoError(t, err)
+		require.NoError(t, stale.Update(func(tx *bolt.Tx) error {
+			old, err := tx.CreateBucketIfNotExists([]byte("retired"))
+			if err != nil {
+				return err
+			}
+			if err := old.Put([]byte("gone"), []byte("1")); err != nil {
+				return err
+			}
+			cursors, err := tx.CreateBucketIfNotExists([]byte("cursors"))
+			if err != nil {
+				return err
+			}
+			return cursors.Put([]byte("stale-cursor"), []byte("7"))
+		}))
+		require.NoError(t, stale.Discard())
+
+		require.NoError(t, persistence.Commit(context.Background(), exactPath))
+		assert.Equal(t, candidateContents, readBoltContents(t, exactPath))
+	})
+
+	t.Run("pre-cancelled commit writes nothing", func(t *testing.T) {
+		persistence, err := NewCandidatePersistence(newCandidatePersistenceFixture(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		err = persistence.Commit(ctx, exactPath)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, errors.Is(err, ErrCandidatePersistenceStale))
+		_, statErr := os.Stat(exactPath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "must leave no destination file")
+	})
+
+	t.Run("cancellation after mutation is stale and reconciles", func(t *testing.T) {
+		persistence, err := NewCandidatePersistence(newCandidatePersistenceFixture(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		commitCtx := &cancelOnDestinationWriteContext{Context: ctx, path: exactPath, cancel: cancel}
+		err = persistence.Commit(commitCtx, exactPath)
+		require.ErrorIs(t, err, ErrCandidatePersistenceStale)
+		require.ErrorIs(t, err, context.Canceled)
+
+		require.NoError(t, persistence.Commit(context.Background(), exactPath))
+		assert.Equal(t, candidateContents, readBoltContents(t, exactPath))
+	})
+
+	t.Run("nested bucket fails before mutation", func(t *testing.T) {
+		candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+			flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+			if err != nil {
+				return err
+			}
+			_, err = flags.CreateBucketIfNotExists([]byte("nested"))
+			return err
+		}))
+		persistence, err := NewCandidatePersistence(candidate)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		err = persistence.Commit(context.Background(), exactPath)
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrCandidatePersistenceStale))
+		_, statErr := os.Stat(exactPath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist))
+	})
+
+	t.Run("discard is idempotent and commit after discard is rejected", func(t *testing.T) {
+		persistence, err := NewCandidatePersistence(newCandidatePersistenceFixture(t))
+		require.NoError(t, err)
+		require.NoError(t, persistence.Discard())
+		require.NoError(t, persistence.Discard())
+
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		err = persistence.Commit(context.Background(), exactPath)
+		require.ErrorIs(t, err, errCandidatePersistenceDiscarded)
+		assert.False(t, errors.Is(err, ErrCandidatePersistenceStale))
+		_, statErr := os.Stat(exactPath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist))
+	})
+
+	t.Run("flag ReplaceAll replaces snapshot, history and cursor", func(t *testing.T) {
+		logger := logging.NewLogger(nil)
+		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		pss := NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), true)
+
+		require.NoError(t, pss.ReplaceAll(splitDTOs("old", 10), 10))
+		require.NoError(t, pss.ReplaceAll(splitDTOs("new", 20), 20))
+
+		cn, err := pss.ChangeNumber()
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), cn)
+		fromZero, err := pss.ChangesSince(-1, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), fromZero.Till)
+		assert.Equal(t, splitNamesOf(splitDTOs("new", 20)), splitNamesOf(fromZero.Splits))
+		_, err = pss.ChangesSince(10, nil)
+		require.Error(t, err, "a cutoff below the new history floor must not be served from old history")
+		atCutoff, err := pss.ChangesSince(20, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), atCutoff.Till)
+		assert.Empty(t, atCutoff.Splits)
+
+		oldNames, newNames := splitNamesOf(splitDTOs("old", 10)), splitNamesOf(splitDTOs("new", 20))
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 100 {
+					fromZero, err := pss.ChangesSince(-1, nil)
+					if assert.NoError(t, err) {
+						assert.Len(t, fromZero.Splits, len(splitNamesOf(fromZero.Splits)))
+						switch fromZero.Till {
+						case 10:
+							assert.Equal(t, oldNames, splitNamesOf(fromZero.Splits))
+						case 20:
+							assert.Equal(t, newNames, splitNamesOf(fromZero.Splits))
+						default:
+							assert.Failf(t, "unexpected till", "till %d", fromZero.Till)
+						}
+					}
+					for _, since := range []int64{10, 20} {
+						changes, err := pss.ChangesSince(since, nil)
+						if err != nil {
+							assert.ErrorIs(t, err, ErrSinceParamTooOld)
+							continue
+						}
+						assert.Equal(t, since, changes.Till)
+						assert.Empty(t, changes.Splits)
+					}
+				}
+			}()
+		}
+		for i := range 100 {
+			if i%2 == 0 {
+				assert.NoError(t, pss.ReplaceAll(splitDTOs("old", 10), 10))
+			} else {
+				assert.NoError(t, pss.ReplaceAll(splitDTOs("new", 20), 20))
+			}
+		}
+		wg.Wait()
+	})
+
+	t.Run("rule-based ReplaceAll replaces snapshot, history and cursor", func(t *testing.T) {
+		logger := logging.NewLogger(nil)
+		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		rbs := NewProxyRuleBasedSegmentsStorage(dbw, logger, true)
+
+		require.NoError(t, rbs.ReplaceAll(rbsDTOs("old", 10), 10))
+		require.NoError(t, rbs.ReplaceAll(rbsDTOs("new", 20), 20))
+
+		cn, err := rbs.ChangeNumber()
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), cn)
+		fromZero, err := rbs.ChangesSince(-1)
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), fromZero.Till)
+		assert.Equal(t, rbsNamesOf(rbsDTOs("new", 20)), rbsNamesOf(fromZero.RuleBasedSegments))
+		_, err = rbs.ChangesSince(10)
+		require.Error(t, err, "a cutoff below the new history floor must not be served from old history")
+		atCutoff, err := rbs.ChangesSince(20)
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), atCutoff.Till)
+		assert.Empty(t, atCutoff.RuleBasedSegments)
+
+		oldNames, newNames := rbsNamesOf(rbsDTOs("old", 10)), rbsNamesOf(rbsDTOs("new", 20))
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 100 {
+					fromZero, err := rbs.ChangesSince(-1)
+					if assert.NoError(t, err) {
+						assert.Len(t, fromZero.RuleBasedSegments, len(rbsNamesOf(fromZero.RuleBasedSegments)))
+						switch fromZero.Till {
+						case 10:
+							assert.Equal(t, oldNames, rbsNamesOf(fromZero.RuleBasedSegments))
+						case 20:
+							assert.Equal(t, newNames, rbsNamesOf(fromZero.RuleBasedSegments))
+						default:
+							assert.Failf(t, "unexpected till", "till %d", fromZero.Till)
+						}
+					}
+					for _, since := range []int64{10, 20} {
+						changes, err := rbs.ChangesSince(since)
+						if err != nil {
+							assert.ErrorIs(t, err, ErrSinceParamTooOld)
+							continue
+						}
+						assert.Equal(t, since, changes.Till)
+						assert.Empty(t, changes.RuleBasedSegments)
+					}
+				}
+			}()
+		}
+		for i := range 100 {
+			if i%2 == 0 {
+				assert.NoError(t, rbs.ReplaceAll(rbsDTOs("old", 10), 10))
+			} else {
+				assert.NoError(t, rbs.ReplaceAll(rbsDTOs("new", 20), 20))
+			}
+		}
+		wg.Wait()
+	})
+}
+
+func splitDTOs(prefix string, cn int64) []dtos.SplitDTO {
+	return []dtos.SplitDTO{
+		{Name: prefix + "-a", ChangeNumber: cn, Status: "ACTIVE", TrafficTypeName: "user"},
+		{Name: prefix + "-b", ChangeNumber: cn, Status: "ACTIVE", TrafficTypeName: "user"},
+	}
+}
+
+func rbsDTOs(prefix string, cn int64) []dtos.RuleBasedSegmentDTO {
+	return []dtos.RuleBasedSegmentDTO{
+		{Name: prefix + "-a", ChangeNumber: cn, Status: "ACTIVE", TrafficTypeName: "user"},
+		{Name: prefix + "-b", ChangeNumber: cn, Status: "ACTIVE", TrafficTypeName: "user"},
+	}
+}
+
+func splitNamesOf(splits []dtos.SplitDTO) map[string]struct{} {
+	names := make(map[string]struct{}, len(splits))
+	for _, s := range splits {
+		names[s.Name] = struct{}{}
+	}
+	return names
+}
+
+func rbsNamesOf(rbs []dtos.RuleBasedSegmentDTO) map[string]struct{} {
+	names := make(map[string]struct{}, len(rbs))
+	for _, s := range rbs {
+		names[s.Name] = struct{}{}
+	}
+	return names
+}
+
+type candidateValidationContext struct {
+	context.Context
+	candidate       *persistent.BoltDBWrapper
+	path            string
+	validatedValue  string
+	destinationOpen bool
+	err             error
+}
+
+func (c *candidateValidationContext) Err() error {
+	if err := c.Context.Err(); err != nil {
+		return err
+	}
+	if c.err != nil || c.destinationOpen {
+		return c.err
+	}
+
+	destination, err := persistent.NewBoltWrapper(c.path, nil)
+	if err == nil {
+		c.err = destination.Discard()
+		return c.err
+	}
+	if !errors.Is(err, persistent.ErrBoltPathInUse) {
+		c.err = err
+		return err
+	}
+
+	c.destinationOpen = true
+	c.validatedValue = "read-at-destination-open"
+	c.err = c.candidate.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("flags")).Put([]byte("split-a"), []byte(c.validatedValue))
+	})
+	return c.err
+}
+
+type cancelOnDestinationWriteContext struct {
+	context.Context
+	path            string
+	cancel          context.CancelFunc
+	destinationOpen bool
+}
+
+func (c *cancelOnDestinationWriteContext) Err() error {
+	if c.destinationOpen {
+		c.cancel()
+		return c.Context.Err()
+	}
+	destination, err := persistent.NewBoltWrapper(c.path, nil)
+	if err == nil {
+		_ = destination.Discard()
+	} else if errors.Is(err, persistent.ErrBoltPathInUse) {
+		// The first open observation is the post-open check. Cancel on the next entry check,
+		// after destination mutation has begun, rather than relying on a numeric Err call count.
+		c.destinationOpen = true
+	}
+	return c.Context.Err()
+}
+
+func newCandidatePersistenceFixture(t *testing.T) *persistent.BoltDBWrapper {
+	t.Helper()
+	candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+		cursors, err := tx.CreateBucketIfNotExists([]byte("cursors"))
+		if err != nil {
+			return err
+		}
+		if err := cursors.Put([]byte("splits"), []byte("42")); err != nil {
+			return err
+		}
+		flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+		if err != nil {
+			return err
+		}
+		return flags.Put([]byte("split-a"), []byte("v1"))
+	}))
+	return candidate
+}
+
+func readBoltContents(t *testing.T, path string) map[string]map[string]string {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Discard()) }()
+	return readDBContents(t, db)
+}
+
+func readDBContents(t *testing.T, db persistent.DBWrapper) map[string]map[string]string {
+	t.Helper()
+	contents := make(map[string]map[string]string)
+	require.NoError(t, db.View(func(tx *bolt.Tx) error {
+		return tx.ForEach(func(name []byte, b *bolt.Bucket) error {
+			entries := make(map[string]string)
+			if err := b.ForEach(func(k, v []byte) error {
+				entries[string(k)] = string(v)
+				return nil
+			}); err != nil {
+				return err
+			}
+			contents[string(name)] = entries
+			return nil
+		})
+	}))
+	return contents
+}
+
+var candidateContents = map[string]map[string]string{
+	"cursors": {"splits": "42"},
+	"flags":   {"split-a": "v1"},
+}
+
+func writeIncrementalCommitFixture(t *testing.T, db persistent.DBWrapper, splitA, cursor string, manifest *GenerationManifest) {
+	t.Helper()
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+		if err != nil {
+			return err
+		}
+		for key, value := range map[string]string{"split-a": splitA, "split-b": "unchanged"} {
+			if err := flags.Put([]byte(key), []byte(value)); err != nil {
+				return err
+			}
+		}
+		segments, err := tx.CreateBucketIfNotExists([]byte("segments"))
+		if err != nil {
+			return err
+		}
+		if err := segments.Put([]byte("segment-a"), []byte("unchanged")); err != nil {
+			return err
+		}
+		cursors, err := tx.CreateBucketIfNotExists([]byte("cursors"))
+		if err != nil {
+			return err
+		}
+		if err := cursors.Put([]byte("splits"), []byte(cursor)); err != nil {
+			return err
+		}
+		if manifest != nil {
+			return WriteGenerationManifest(tx, *manifest)
+		}
+		return nil
+	}))
+}
+
+func incrementalCommitManifest(generation uint64, cursor int64) GenerationManifest {
+	manifest := testGenerationManifest()
+	manifest.Generation = generation
+	manifest.Cursors.Splits = cursor
+	return manifest
+}
+
+func newIncrementalCommitCandidate(t *testing.T, splitA, cursor string) (*CandidatePersistence, *persistent.BoltDBWrapper) {
+	t.Helper()
+	candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	writeIncrementalCommitFixture(t, candidate, splitA, cursor, nil)
+	persistence, err := NewCandidatePersistence(candidate)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = persistence.Discard() })
+	return persistence, candidate
+}
+
+func newIncrementalCommitDestination(t *testing.T, splitA, cursor string, manifest GenerationManifest) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "incremental.db")
+	destination, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	writeIncrementalCommitFixture(t, destination, splitA, cursor, &manifest)
+	require.NoError(t, destination.Discard())
+	return path
+}
+
+func readCommittedManifest(t *testing.T, path string) GenerationManifest {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Discard()) }()
+	manifest, err := ReadGenerationManifest(db)
+	require.NoError(t, err)
+	return manifest
+}
+
+func TestIncrementalCommitTouchesOnlyChangedBuckets(t *testing.T) {
+	previousManifest := incrementalCommitManifest(6, 42)
+	path := newIncrementalCommitDestination(t, "old", "42", previousManifest)
+	destination, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+		if err := tx.Bucket([]byte("flags")).Put([]byte("split-stale"), []byte("delete")); err != nil {
+			return err
+		}
+		_, err := tx.CreateBucketIfNotExists([]byte("retired"))
+		return err
+	}))
+	require.NoError(t, destination.Discard())
+	persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+	manifest := incrementalCommitManifest(7, 43)
+	var writes []string
+	observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
+
+	require.NoError(t, persistence.commitIncremental(context.Background(), path, manifest, observe))
+	require.NotEmpty(t, writes)
+	assert.Equal(t, "generation_manifest:manifest", writes[len(writes)-1], "the completed manifest must be written last")
+	assert.ElementsMatch(t, []string{"cursors:splits", "flags:split-a"}, writes[:len(writes)-1])
+	assert.NotContains(t, writes, "flags:split-b", "an unchanged entity in a dirty bucket must not be rewritten")
+	assert.NotContains(t, writes, "segments:segment-a", "an unchanged bucket must not be rewritten")
+	assert.Equal(t, manifest, readCommittedManifest(t, path))
+	contents := readBoltContents(t, path)
+	assert.Equal(t, "new", contents["flags"]["split-a"])
+	assert.Equal(t, "unchanged", contents["flags"]["split-b"])
+	assert.NotContains(t, contents["flags"], "split-stale")
+	assert.NotContains(t, contents, "retired")
+	assert.Equal(t, "43", contents["cursors"]["splits"])
+}
+
+func TestSyncBucketEntriesCursorMutationRegressions(t *testing.T) {
+	tests := []struct {
+		name               string
+		candidateEntries   map[string]string
+		destinationEntries map[string]string
+		wantWrites         []string
+	}{
+		{
+			name:               "insert before current destination key",
+			candidateEntries:   map[string]string{"split-a": "new-a", "split-b": "keep-b"},
+			destinationEntries: map[string]string{"split-b": "keep-b"},
+			wantWrites:         []string{"flags:split-a"},
+		},
+		{
+			name:             "delete consecutive stale keys",
+			candidateEntries: map[string]string{"split-c": "keep-c"},
+			destinationEntries: map[string]string{
+				"split-a": "stale-a", "split-b": "stale-b", "split-c": "keep-c",
+				"split-d": "stale-d", "split-e": "stale-e",
+			},
+		},
+		{
+			name:               "delete every key from retained bucket",
+			candidateEntries:   map[string]string{},
+			destinationEntries: map[string]string{"split-a": "stale-a", "split-b": "stale-b", "split-c": "stale-c"},
+		},
+		{
+			name:             "mix inserts updates unchanged keys and deletes",
+			candidateEntries: map[string]string{"split-a": "new-a", "split-b": "new-b", "split-c": "keep-c", "split-e": "new-e"},
+			destinationEntries: map[string]string{
+				"split-b": "old-b", "split-c": "keep-c", "split-d": "stale-d",
+				"split-f": "stale-f", "split-g": "stale-g",
+			},
+			wantWrites: []string{"flags:split-a", "flags:split-b", "flags:split-e"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = candidate.Discard() })
+			require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+				flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+				if err != nil {
+					return err
+				}
+				for key, value := range tt.candidateEntries {
+					if err := flags.Put([]byte(key), []byte(value)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+
+			path := filepath.Join(t.TempDir(), "incremental.db")
+			destination, err := persistent.NewBoltWrapper(path, nil)
+			require.NoError(t, err)
+			require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+				flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+				if err != nil {
+					return err
+				}
+				for key, value := range tt.destinationEntries {
+					if err := flags.Put([]byte(key), []byte(value)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+
+			var writes []string
+			observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
+			require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+				flags := tx.Bucket([]byte("flags"))
+				// Materialize the writable node before cursor traversal, as happens when a bucket has
+				// already been mutated in its transaction. Bolt then requires explicit repositioning.
+				for key, value := range tt.destinationEntries {
+					if err := flags.Put([]byte(key), []byte(value)); err != nil {
+						return err
+					}
+				}
+				return candidate.View(func(candidateTx *bolt.Tx) error {
+					return syncBucketEntries(context.Background(), candidateTx.Bucket([]byte("flags")), flags, []byte("flags"), observe)
+				})
+			}))
+			require.NoError(t, destination.Discard())
+
+			assert.Equal(t, tt.wantWrites, writes, "only dirty entity keys may be written")
+			assert.Equal(t, readDBContents(t, candidate), readBoltContents(t, path), "destination entities must exactly match the candidate")
+		})
+	}
+}
+
+func TestCursorOnlyAdvanceCommitsManifestWithoutEntityWrites(t *testing.T) {
+	previousManifest := incrementalCommitManifest(6, 42)
+	path := newIncrementalCommitDestination(t, "unchanged", "42", previousManifest)
+	persistence, _ := newIncrementalCommitCandidate(t, "unchanged", "43")
+	manifest := incrementalCommitManifest(7, 43)
+	var writes []string
+	observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
+
+	require.NoError(t, persistence.commitIncremental(context.Background(), path, manifest, observe))
+	assert.Equal(t, []string{"cursors:splits", "generation_manifest:manifest"}, writes)
+	assert.Equal(t, manifest, readCommittedManifest(t, path))
+}
+
+func TestIncrementalCommitSkipsUnchangedCandidate(t *testing.T) {
+	previousManifest := incrementalCommitManifest(6, 42)
+	path := newIncrementalCommitDestination(t, "unchanged", "42", previousManifest)
+	persistence, _ := newIncrementalCommitCandidate(t, "unchanged", "42")
+	manifest := incrementalCommitManifest(7, 42)
+	var writes []string
+	observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
+
+	err := persistence.commitIncremental(context.Background(), path, manifest, observe)
+	require.ErrorIs(t, err, ErrCandidatePersistenceUnchanged)
+	assert.Empty(t, writes, "an unchanged candidate must not start durable entity writes")
+	assert.Equal(t, previousManifest, readCommittedManifest(t, path), "the previous completion marker must survive")
+}
+
+func TestIncrementalCommitFailurePreservesDurableManifest(t *testing.T) {
+	previousManifest := incrementalCommitManifest(6, 42)
+	path := newIncrementalCommitDestination(t, "old", "42", previousManifest)
+	persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+	manifest := incrementalCommitManifest(7, 43)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	observe := func(bucket, _ string) {
+		if bucket != string(generationManifestBucket) {
+			cancel()
+		}
+	}
+
+	err := persistence.commitIncremental(ctx, path, manifest, observe)
+	require.ErrorIs(t, err, ErrCandidatePersistenceStale)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, previousManifest, readCommittedManifest(t, path))
+	contents := readBoltContents(t, path)
+	assert.Equal(t, "old", contents["flags"]["split-a"])
+	assert.Equal(t, "42", contents["cursors"]["splits"])
+}
+
+func TestCandidatePersistenceCommitStreamsValues(t *testing.T) {
+	t.Run("public commit reads values observed at destination open", func(t *testing.T) {
+		candidate := newCandidatePersistenceFixture(t)
+		persistence, err := NewCandidatePersistence(candidate)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		ctx := &candidateValidationContext{Context: context.Background(), candidate: candidate, path: exactPath}
+		require.NoError(t, persistence.Commit(ctx, exactPath))
+		require.NoError(t, ctx.err)
+		require.True(t, ctx.destinationOpen, "Commit must reach the destination-open observation")
+		require.NotEmpty(t, ctx.validatedValue)
+
+		// Destination ownership proves validation has finished before this candidate update. Collection
+		// persists the earlier value; streaming reads the update inside the destination transaction.
+		assert.Equal(t, ctx.validatedValue, readBoltContents(t, exactPath)["flags"]["split-a"])
+	})
+
+	t.Run("public commit writes every value and replaces stale buckets", func(t *testing.T) {
+		const valueCount = 64
+		candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+			flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+			if err != nil {
+				return err
+			}
+			for i := 0; i < valueCount; i++ {
+				key := fmt.Sprintf("split-%02d", i)
+				if err := flags.Put([]byte(key), []byte("value-"+key)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		persistence, err := NewCandidatePersistence(candidate)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		exactPath := filepath.Join(t.TempDir(), "exact.db")
+		destination, err := persistent.NewBoltWrapper(exactPath, nil)
+		require.NoError(t, err)
+		require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+			_, err := tx.CreateBucketIfNotExists([]byte("retired"))
+			return err
+		}))
+		require.NoError(t, destination.Discard())
+
+		require.NoError(t, persistence.Commit(context.Background(), exactPath))
+		contents := readBoltContents(t, exactPath)
+		require.NotContains(t, contents, "retired")
+		require.Len(t, contents["flags"], valueCount)
+		for i := 0; i < valueCount; i++ {
+			key := fmt.Sprintf("split-%02d", i)
+			assert.Equal(t, "value-"+key, contents["flags"][key])
+		}
+	})
+}
+
+func TestCandidatePersistenceCommitCancellationRollsBack(t *testing.T) {
+	candidate := newCandidatePersistenceFixture(t)
+	require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+		flags := tx.Bucket([]byte("flags"))
+		for _, key := range []string{"split-b", "split-c"} {
+			if err := flags.Put([]byte(key), []byte("new-"+key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	persistence, err := NewCandidatePersistence(candidate)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = persistence.Discard() })
+
+	exactPath := filepath.Join(t.TempDir(), "exact.db")
+	destination, err := persistent.NewBoltWrapper(exactPath, nil)
+	require.NoError(t, err)
+	require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+		flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
+		if err != nil {
+			return err
+		}
+		return flags.Put([]byte("original"), []byte("preserved"))
+	}))
+	require.NoError(t, destination.Discard())
+	originalContents := map[string]map[string]string{
+		"flags": {"original": "preserved"},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	commitCtx := &cancelOnDestinationWriteContext{Context: ctx, path: exactPath, cancel: cancel}
+	err = persistence.Commit(commitCtx, exactPath)
+	require.ErrorIs(t, err, ErrCandidatePersistenceStale)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, originalContents, readBoltContents(t, exactPath))
+}
