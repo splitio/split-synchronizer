@@ -261,10 +261,10 @@ func (p *ProxySplitStorageImpl) ExportHistory() []optimized.FeatureView {
 	return p.historic.Export()
 }
 
-// RestoreHistory replaces candidate history with an independent copy of the supplied views.
-func (p *ProxySplitStorageImpl) RestoreHistory(views []optimized.FeatureView) {
+// ReplaceHistory replaces candidate history with an independent copy of the supplied views.
+func (p *ProxySplitStorageImpl) ReplaceHistory(views []optimized.FeatureView) {
 	p.mtx.Lock()
-	p.historic.Restore(views)
+	p.historic.ReplaceHistory(views)
 	p.mtx.Unlock()
 }
 

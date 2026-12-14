@@ -25,8 +25,8 @@ func (h *HistoricStorageMock) Export() []optimized.FeatureView {
 	return h.Called().Get(0).([]optimized.FeatureView)
 }
 
-// Restore implements optimized.HistoricChanges
-func (h *HistoricStorageMock) Restore(views []optimized.FeatureView) {
+// ReplaceHistory implements optimized.HistoricChanges
+func (h *HistoricStorageMock) ReplaceHistory(views []optimized.FeatureView) {
 	h.Called(views)
 }
 

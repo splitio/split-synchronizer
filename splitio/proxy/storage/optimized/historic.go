@@ -11,9 +11,13 @@ import (
 
 type HistoricChanges interface {
 	GetUpdatedSince(since int64, flagSets []string) []FeatureView
+	// Update merges a batch of entity changes into the retained history. It is used for live updates
+	// and for replaying saved records at boot.
 	Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, newCN int64)
 	Export() []FeatureView
-	Restore(views []FeatureView)
+	// ReplaceHistory replaces the retained history with an independent copy of views, sorted by change number.
+	// It is used when a generation is assembled from an existing one, not for incremental updates.
+	ReplaceHistory(views []FeatureView)
 	SizeBytes() int64
 }
 
@@ -37,6 +41,7 @@ func (h *HistoricChangesImpl) GetUpdatedSince(since int64, flagSets []string) []
 	return toRet
 }
 
+// Update merges a batch of entity changes into the retained history.
 func (h *HistoricChangesImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, newCN int64) {
 	h.mutex.Lock()
 	h.updateFrom(toAdd)
@@ -52,7 +57,8 @@ func (h *HistoricChangesImpl) Export() []FeatureView {
 	return views
 }
 
-func (h *HistoricChangesImpl) Restore(views []FeatureView) {
+// ReplaceHistory replaces the retained history with an independent sorted copy of views.
+func (h *HistoricChangesImpl) ReplaceHistory(views []FeatureView) {
 	cloned := cloneViews(views)
 	sort.Slice(cloned, func(i, j int) bool { return cloned[i].LastUpdated < cloned[j].LastUpdated })
 	h.mutex.Lock()
