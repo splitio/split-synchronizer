@@ -50,7 +50,7 @@ func populateEnvironmentArgsRecursive(val reflect.Value, cliPrefix string, envPr
 			value := raw
 			argMap[cliArgName] = &value
 		case typeInt, typeInt64:
-			value, err := strconv.ParseInt(raw, 10, 64)
+			value, err := strconv.ParseInt(raw, 0, 64)
 			if err != nil {
 				return fmt.Errorf("invalid %s: %w", envName, err)
 			}

@@ -107,6 +107,22 @@ func TestParseCliArgsOnlyIncludesVisitedFlags(t *testing.T) {
 	}
 }
 
+func TestPopulateFromEnvironmentPreservesIntegerSyntax(t *testing.T) {
+	t.Setenv("SPLIT_TEST_F0", "010")
+	t.Setenv("SPLIT_TEST_F1", "0x20")
+
+	target := &someConf{}
+	if err := PopulateFromEnvironment(target, "SPLIT_TEST"); err != nil {
+		t.Fatal(err)
+	}
+	if target.F0 != 8 {
+		t.Error("expected zero-padded integer to retain octal semantics. Got: ", target.F0)
+	}
+	if target.F1 != 32 {
+		t.Error("expected hexadecimal integer to retain base-0 semantics. Got: ", target.F1)
+	}
+}
+
 func TestPopulateFromEnvironmentRejectsInvalidValues(t *testing.T) {
 	for _, test := range []struct {
 		name  string
