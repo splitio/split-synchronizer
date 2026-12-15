@@ -17,6 +17,10 @@ const (
 	maxGenerationManifestBytes = 16 << 20
 )
 
+// ErrLargeSegmentsRebuildRequired reports a manifest or commit that carries large segment cursors. Large segments have
+// no durable representation, so a generation that serves them must be rebuilt rather than restored.
+var ErrLargeSegmentsRebuildRequired = errors.New("large segments require a rebuild and cannot be persisted")
+
 var (
 	generationManifestBucket = []byte("generation_manifest")
 	generationManifestKey    = []byte("manifest")
@@ -43,8 +47,11 @@ func EnvironmentHash(environment string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// WriteGenerationManifest stores the manifest in its dedicated bucket within tx.
+// WriteGenerationManifest validates the manifest and stores it in its dedicated bucket within tx.
 func WriteGenerationManifest(tx *bolt.Tx, manifest GenerationManifest) error {
+	if err := validateGenerationManifest(manifest); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(manifest)
 	if err != nil {
 		return fmt.Errorf("encoding generation manifest: %w", err)
@@ -75,11 +82,11 @@ func validateGenerationManifest(manifest GenerationManifest) error {
 	if manifest.HistoryFloor < -1 {
 		return fmt.Errorf("generation manifest history floor %d is invalid", manifest.HistoryFloor)
 	}
+	if len(manifest.Cursors.LargeSegments) != 0 {
+		return fmt.Errorf("%w: %d large segment cursors", ErrLargeSegmentsRebuildRequired, len(manifest.Cursors.LargeSegments))
+	}
 	cursors := []int64{manifest.Cursors.Splits, manifest.Cursors.RuleBasedSegments}
 	for _, cursor := range manifest.Cursors.Segments {
-		cursors = append(cursors, cursor)
-	}
-	for _, cursor := range manifest.Cursors.LargeSegments {
 		cursors = append(cursors, cursor)
 	}
 	for _, cursor := range cursors {

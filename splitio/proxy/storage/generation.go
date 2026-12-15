@@ -18,6 +18,8 @@ import (
 )
 
 // GenerationCursors is the immutable cursor view associated with one complete storage generation.
+// Large segments have no Bolt representation in this PR. They are serving-only, so LargeSegments must stay empty in a
+// durable manifest and large segments are rebuilt after a restart instead of being restored from disk.
 type GenerationCursors struct {
 	Splits            int64
 	RuleBasedSegments int64
@@ -398,7 +400,9 @@ func syncCandidateBuckets(ctx context.Context, candidateTx, destinationTx *bolt.
 }
 
 // CommitIncremental writes only changed keys and writes the completed manifest last in the same transaction.
-// A newer candidate identical to durable state returns ErrCandidatePersistenceUnchanged without writing.
+// Incarnations are epochs: an older incarnation is rejected and a newer one may restart the generation sequence.
+// Within one incarnation an older generation is rejected, and a repeat of the durable generation is accepted only as
+// an exact retry. A newer candidate identical to durable state returns ErrCandidatePersistenceUnchanged without writing.
 func (c *CandidatePersistence) CommitIncremental(ctx context.Context, exactBoltPath string, manifest GenerationManifest) error {
 	return c.commitIncremental(ctx, exactBoltPath, manifest, nil)
 }
@@ -431,25 +435,26 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return err
 	}
 
-	_, statErr := os.Stat(exactBoltPath)
-	existed := statErr == nil
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("checking destination database: %w", statErr)
-	}
 	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}
+	// An abandoned destination is only closed. Unlinking it could remove a database another writer committed meanwhile.
 	abandon := func(err error) error {
-		return errors.Join(err, abandonDestination(destination, exactBoltPath, existed))
+		return errors.Join(err, destination.Discard())
 	}
 	if err := ctx.Err(); err != nil {
 		return abandon(err)
 	}
 
 	previousManifest, manifestErr := ReadGenerationManifest(destination)
-	if manifestErr == nil && previousManifest.Generation > manifest.Generation {
-		return abandon(fmt.Errorf("candidate generation %d is older than durable generation %d", manifest.Generation, previousManifest.Generation))
+	if manifestErr == nil {
+		if manifest.Incarnation < previousManifest.Incarnation {
+			return abandon(fmt.Errorf("candidate incarnation %d is older than durable incarnation %d", manifest.Incarnation, previousManifest.Incarnation))
+		}
+		if manifest.Incarnation == previousManifest.Incarnation && manifest.Generation < previousManifest.Generation {
+			return abandon(fmt.Errorf("candidate generation %d is older than durable generation %d", manifest.Generation, previousManifest.Generation))
+		}
 	}
 	entitiesEqual := false
 	err = c.candidate.View(func(candidateTx *bolt.Tx) error {
@@ -462,10 +467,17 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if err != nil {
 		return abandon(err)
 	}
-	if entitiesEqual && manifestErr == nil && previousManifest.Generation < manifest.Generation &&
-		sameManifestState(previousManifest, manifest) {
+	unchanged := manifestErr == nil && entitiesEqual && sameManifestState(previousManifest, manifest)
+	if manifestErr == nil && manifest.Incarnation == previousManifest.Incarnation && manifest.Generation == previousManifest.Generation && !unchanged {
+		return abandon(fmt.Errorf("candidate diverges from durable generation %d", manifest.Generation))
+	}
+	if unchanged {
 		if err := destination.Discard(); err != nil {
 			return fmt.Errorf("closing destination database: %w", err)
+		}
+		// Sync before reporting success, so a retry after a failed directory sync cannot skip the durability step.
+		if err := syncParentDirectory(exactBoltPath); err != nil {
+			return fmt.Errorf("%w: %w", ErrCandidatePersistenceStale, err)
 		}
 		return ErrCandidatePersistenceUnchanged
 	}
@@ -497,7 +509,7 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if closeErr := destination.Discard(); err == nil {
 		err = closeErr
 	}
-	if err == nil && !existed {
+	if err == nil {
 		err = syncParentDirectory(exactBoltPath)
 	}
 	if err != nil {
@@ -508,6 +520,7 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 
 // Commit replaces every bucket of exactBoltPath with the candidate's buckets within one destination transaction,
 // so no stale entity or cursor survives. It returns nil only after the destination is closed, which syncs it to disk.
+// A destination holding a generation manifest is refused before mutation, because only CommitIncremental may replace one.
 func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string) error {
 	if c.discarded {
 		return errCandidatePersistenceDiscarded
@@ -527,17 +540,21 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 		return err
 	}
 
-	_, statErr := os.Stat(exactBoltPath)
-	existed := statErr == nil
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("checking destination database: %w", statErr)
-	}
 	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return errors.Join(err, abandonDestination(destination, exactBoltPath, existed))
+		return errors.Join(err, destination.Discard())
+	}
+	err = destination.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(generationManifestBucket) != nil {
+			return errors.New("destination holds a generation manifest that a full commit would replace; use CommitIncremental")
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.Join(err, destination.Discard())
 	}
 
 	// Mutation begins here: from now on a failure or cancellation leaves the durable outcome unknown.
@@ -580,7 +597,7 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 	if closeErr := destination.Discard(); err == nil {
 		err = closeErr
 	}
-	if err == nil && !existed {
+	if err == nil {
 		err = syncParentDirectory(exactBoltPath)
 	}
 	if err != nil {
@@ -590,9 +607,6 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 }
 
 func validateCandidateManifestCursors(tx *bolt.Tx, manifest GenerationManifest) error {
-	if len(manifest.Cursors.LargeSegments) != 0 {
-		return errors.New("large segment cursors are not supported by Bolt candidate persistence")
-	}
 	return persistent.ValidateStoredCursors(
 		tx, manifest.Cursors.Splits, manifest.Cursors.RuleBasedSegments, manifest.Cursors.Segments,
 	)
@@ -627,20 +641,6 @@ func syncParentDirectory(path string) error {
 		return fmt.Errorf("closing destination parent directory: %w", err)
 	}
 	return nil
-}
-
-// abandonDestination unlinks a new destination before closing it, so another writer cannot claim the closed path before removal.
-func abandonDestination(destination *persistent.BoltDBWrapper, path string, existed bool) error {
-	if existed {
-		return destination.Discard()
-	}
-	removeErr := os.Remove(path)
-	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = fmt.Errorf("removing new destination database: %w", removeErr)
-	} else {
-		removeErr = nil
-	}
-	return errors.Join(destination.Discard(), removeErr)
 }
 
 // Discard closes and removes the temporary candidate. It is idempotent and never touches durable state.

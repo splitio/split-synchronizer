@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -32,7 +33,7 @@ func testGenerationManifest() GenerationManifest {
 		Generation:      7,
 		Incarnation:     3,
 		HistoryFloor:    11,
-		Cursors:         GenerationCursors{Splits: 21, RuleBasedSegments: 22, Segments: map[string]int64{"seg": 23}, LargeSegments: map[string]int64{"ls": 24}},
+		Cursors:         GenerationCursors{Splits: 21, RuleBasedSegments: 22, Segments: map[string]int64{"seg": 23}, LargeSegments: map[string]int64{}},
 		Complete:        true,
 	}
 }
@@ -41,6 +42,24 @@ func writeManifestForTest(t *testing.T, db *persistent.BoltDBWrapper, m Generati
 	t.Helper()
 	if err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, m) }); err != nil {
 		t.Fatalf("writing manifest: %v", err)
+	}
+}
+
+// writeRawManifestForTest stores m as JSON without validation, so malformed manifests can reach the reader.
+func writeRawManifestForTest(t *testing.T, db *persistent.BoltDBWrapper, m GenerationManifest) {
+	t.Helper()
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("encoding manifest: %v", err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(generationManifestBucket)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(generationManifestKey, encoded)
+	}); err != nil {
+		t.Fatalf("writing raw manifest: %v", err)
 	}
 }
 
@@ -90,14 +109,14 @@ func TestGenerationManifestRoundTripAndIdentityValidation(t *testing.T) {
 
 	incomplete := testGenerationManifest()
 	incomplete.Complete = false
-	writeManifestForTest(t, db, incomplete)
+	writeRawManifestForTest(t, db, incomplete)
 	if _, err := ReadGenerationManifest(db); err == nil {
 		t.Error("incomplete manifest was accepted")
 	}
 
 	wrongSchema := testGenerationManifest()
 	wrongSchema.Schema = generationManifestSchema + 1
-	writeManifestForTest(t, db, wrongSchema)
+	writeRawManifestForTest(t, db, wrongSchema)
 	if _, err := ReadGenerationManifest(db); err == nil {
 		t.Error("unsupported schema was accepted")
 	}
@@ -163,6 +182,7 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
 			m.HistoryFloor = m.Cursors.Segments["seg"] + 1
 		}},
+		{name: "large segment cursor", mutate: func(m *GenerationManifest) { m.Cursors.LargeSegments = map[string]int64{"large": 1} }},
 	}
 
 	for _, tt := range tests {
@@ -170,11 +190,73 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 			db := newManifestTestDB(t)
 			manifest := testGenerationManifest()
 			tt.mutate(&manifest)
-			writeManifestForTest(t, db, manifest)
+			writeRawManifestForTest(t, db, manifest)
 			if _, err := ReadGenerationManifest(db); err == nil {
 				t.Fatal("invalid generation manifest was accepted")
 			}
 		})
+	}
+}
+
+func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*GenerationManifest)
+	}{
+		{name: "incomplete", mutate: func(m *GenerationManifest) { m.Complete = false }},
+		{name: "unsupported schema", mutate: func(m *GenerationManifest) { m.Schema = generationManifestSchema + 1 }},
+		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
+		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
+		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
+		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
+		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
+			m.HistoryFloor = m.Cursors.Segments["seg"] + 1
+		}},
+		{name: "large segment cursor", mutate: func(m *GenerationManifest) { m.Cursors.LargeSegments = map[string]int64{"large": 1} }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := newManifestTestDB(t)
+			manifest := testGenerationManifest()
+			tt.mutate(&manifest)
+			err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
+			if err == nil {
+				t.Fatal("invalid generation manifest was written")
+			}
+			if _, err := ReadGenerationManifest(db); err == nil {
+				t.Fatal("rejected write left a readable manifest")
+			}
+		})
+	}
+}
+
+func TestGenerationManifestRequiresEmptyLargeSegmentCursors(t *testing.T) {
+	db := newManifestTestDB(t)
+	for name, cursors := range map[string]map[string]int64{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			manifest := testGenerationManifest()
+			manifest.Cursors.LargeSegments = cursors
+			writeManifestForTest(t, db, manifest)
+			got, err := ReadGenerationManifest(db)
+			if err != nil {
+				t.Fatalf("manifest with empty large segment cursors rejected: %v", err)
+			}
+			if len(got.Cursors.LargeSegments) != 0 {
+				t.Fatalf("large segment cursors = %v, want empty", got.Cursors.LargeSegments)
+			}
+		})
+	}
+
+	manifest := testGenerationManifest()
+	manifest.Cursors.LargeSegments = map[string]int64{"large": 24}
+	err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
+	if !errors.Is(err, ErrLargeSegmentsRebuildRequired) {
+		t.Fatalf("writing large segment cursors: %v, want ErrLargeSegmentsRebuildRequired", err)
+	}
+	writeRawManifestForTest(t, db, manifest)
+	if _, err := ReadGenerationManifest(db); !errors.Is(err, ErrLargeSegmentsRebuildRequired) {
+		t.Fatalf("reading large segment cursors: %v, want ErrLargeSegmentsRebuildRequired", err)
 	}
 }
 
