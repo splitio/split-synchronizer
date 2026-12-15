@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -305,18 +306,9 @@ func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[st
 		{collection: splitChangesCollectionName, cursor: splits},
 		{collection: ruleBasedSegmentsChangesCollectionName, cursor: ruleBased},
 	} {
-		actual := int64(0)
-		metadata := tx.Bucket([]byte(expected.collection + cursorMetadataSuffix))
-		if metadata != nil {
-			raw := metadata.Get([]byte(changeNumberField))
-			if raw != nil {
-				if len(raw) != 8 {
-					return fmt.Errorf("invalid %s cursor length %d", expected.collection, len(raw))
-				}
-				if _, err := binary.Decode(raw, binary.BigEndian, &actual); err != nil {
-					return fmt.Errorf("decoding %s cursor: %w", expected.collection, err)
-				}
-			}
+		actual, err := effectiveCollectionCursor(tx, expected.collection)
+		if err != nil {
+			return err
 		}
 		if actual != expected.cursor {
 			return fmt.Errorf("%s cursor %d does not match manifest cursor %d", expected.collection, actual, expected.cursor)
@@ -334,15 +326,7 @@ func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[st
 			if err != nil {
 				return err
 			}
-			cursor := item.ChangeNumber
-			if !item.hasServedTillCap() {
-				for _, key := range item.Keys {
-					if key.ChangeNumber > cursor {
-						cursor = key.ChangeNumber
-					}
-				}
-			}
-			storedSegments[string(name)] = cursor
+			storedSegments[string(name)] = item.effectiveCursor()
 			return nil
 		}); err != nil {
 			return fmt.Errorf("reading segment cursors: %w", err)
@@ -358,6 +342,70 @@ func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[st
 		}
 	}
 	return nil
+}
+
+// EffectiveCursor is the cursor a flag or rule-based segment snapshot resumes from. A persisted restore cap means the
+// stored cursor is authoritative; legacy snapshots without one advance to the newest entity. Publication, restore and
+// boot all use it so they cannot disagree.
+func EffectiveCursor(stored int64, hasRestoreCap bool, maxEntity int64) int64 {
+	if !hasRestoreCap && maxEntity > stored {
+		return maxEntity
+	}
+	return stored
+}
+
+func readMetadataInt64Tx(tx *bolt.Tx, collection, field string) (int64, bool, error) {
+	metadata := tx.Bucket([]byte(collection + cursorMetadataSuffix))
+	if metadata == nil {
+		return 0, false, nil
+	}
+	raw := metadata.Get([]byte(field))
+	if raw == nil {
+		return 0, false, nil
+	}
+	if len(raw) != 8 {
+		return 0, false, fmt.Errorf("invalid %s %s length %d", collection, field, len(raw))
+	}
+	var value int64
+	if _, err := binary.Decode(raw, binary.BigEndian, &value); err != nil {
+		return 0, false, fmt.Errorf("decoding %s %s: %w", collection, field, err)
+	}
+	return value, true, nil
+}
+
+// effectiveCollectionCursor applies EffectiveCursor to a flag or rule-based segment collection inside tx. Entities
+// that FetchAll would skip as undecodable are skipped here too.
+func effectiveCollectionCursor(tx *bolt.Tx, collection string) (int64, error) {
+	stored, _, err := readMetadataInt64Tx(tx, collection, changeNumberField)
+	if err != nil {
+		return 0, err
+	}
+	_, hasCap, err := readMetadataInt64Tx(tx, collection, servedTillCapField)
+	if err != nil {
+		return 0, err
+	}
+	maxEntity := int64(0)
+	if bucket := tx.Bucket([]byte(collection)); bucket != nil && !hasCap {
+		if err := bucket.ForEach(func(_, value []byte) error {
+			var item ChangesItem
+			if gob.NewDecoder(bytes.NewReader(value)).Decode(&item) != nil {
+				return nil
+			}
+			var parsed struct {
+				ChangeNumber int64 `json:"changeNumber"`
+			}
+			if json.Unmarshal([]byte(item.JSON), &parsed) != nil {
+				return nil
+			}
+			if parsed.ChangeNumber > maxEntity {
+				maxEntity = parsed.ChangeNumber
+			}
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+	}
+	return EffectiveCursor(stored, hasCap, maxEntity), nil
 }
 
 // saveRestoreCursor stores the committed cursor and its restore cap together.

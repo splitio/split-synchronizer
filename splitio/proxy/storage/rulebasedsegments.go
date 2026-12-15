@@ -99,19 +99,18 @@ func snapshotFromDiskRB(
 	}
 
 	var filtered []dtos.RuleBasedSegmentDTO
-	var cn = src.ChangeNumber()
 	_, hasRestoreCap := src.ServedTillCap()
+	maxEntity := int64(0)
 	for idx := range all {
-
-		// Legacy snapshots have no committed restore cursor, so retain the max-entity fallback.
-		if thisCN := all[idx].ChangeNumber; !hasRestoreCap && thisCN > cn {
-			cn = thisCN
+		if all[idx].ChangeNumber > maxEntity {
+			maxEntity = all[idx].ChangeNumber
 		}
 		if all[idx].Status == constants.SplitStatusActive {
 			filtered = append(filtered, all[idx])
 		}
 	}
 
+	cn := persistent.EffectiveCursor(src.ChangeNumber(), hasRestoreCap, maxEntity)
 	dst.Update(filtered, nil, cn)
 	historic.Update(all, nil, cn)
 	if !hasRestoreCap {

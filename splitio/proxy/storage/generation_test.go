@@ -1319,3 +1319,36 @@ func TestGenerationPersistenceEndToEndReopen(t *testing.T) {
 	require.Len(t, segmentChanges.Added, 1)
 	assert.Equal(t, "key-a", segmentChanges.Added[0])
 }
+
+func TestIncrementalCommitRejectsUnreadableDestinationManifestBeforeMutation(t *testing.T) {
+	path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+	destination, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(generationManifestBucket).Put(generationManifestKey, []byte("not json"))
+	}))
+	require.NoError(t, destination.Discard())
+	before := readBoltContents(t, path)
+
+	persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+	err = persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(7, 43))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+	assert.Equal(t, before, readBoltContents(t, path))
+}
+
+func TestValidateStoredCursorsUsesEffectiveLegacyCursor(t *testing.T) {
+	db, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "legacy.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	flags := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, flags.UpdateWithError([]dtos.SplitDTO{{Name: "f", ChangeNumber: 9, Status: "ACTIVE"}}, nil, 3))
+
+	check := func(splits int64) error {
+		return db.View(func(tx *bolt.Tx) error {
+			return persistent.ValidateStoredCursors(tx, splits, 0, map[string]int64{})
+		})
+	}
+	require.Error(t, check(3), "raw cursor 3 would be reopened as 9")
+	require.NoError(t, check(9))
+}

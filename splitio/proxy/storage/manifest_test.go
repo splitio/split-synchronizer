@@ -289,3 +289,42 @@ func TestSameManifestStateComparesEnvironmentID(t *testing.T) {
 		t.Fatal("manifests with different environment IDs compare equal")
 	}
 }
+
+func TestReadGenerationManifestReportsMissingDistinctly(t *testing.T) {
+	db := newManifestTestDB(t)
+	if _, err := ReadGenerationManifest(db); !errors.Is(err, ErrGenerationManifestMissing) {
+		t.Fatalf("expected ErrGenerationManifestMissing, got %v", err)
+	}
+
+	writeManifestForTest(t, db, testGenerationManifest())
+	if err := db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(generationManifestBucket).Put(generationManifestKey, []byte("not json"))
+	}); err != nil {
+		t.Fatalf("corrupting manifest: %v", err)
+	}
+	_, err := ReadGenerationManifest(db)
+	if err == nil || errors.Is(err, ErrGenerationManifestMissing) {
+		t.Fatalf("corrupt manifest must not read as missing, got %v", err)
+	}
+}
+
+func TestGenerationManifestJSONNamingIsSnakeCase(t *testing.T) {
+	encoded, err := json.Marshal(testGenerationManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Cursors map[string]json.RawMessage `json:"cursors"`
+	}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"splits", "rule_based_segments", "segments", "large_segments"} {
+		if _, ok := decoded.Cursors[key]; !ok {
+			t.Errorf("cursor key %q missing from %s", key, encoded)
+		}
+	}
+	if len(decoded.Cursors) != 4 {
+		t.Errorf("unexpected cursor keys in %s", encoded)
+	}
+}

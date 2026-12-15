@@ -39,6 +39,20 @@ func (i *SegmentChangesItem) hasServedTillCap() bool {
 	return i.HasServedTillCap || i.ServedTillCap != nil
 }
 
+// effectiveCursor is the cursor the segment resumes from: a restore cap wins, otherwise the highest key change number.
+func (i *SegmentChangesItem) effectiveCursor() int64 {
+	cursor := i.ChangeNumber
+	if i.hasServedTillCap() {
+		return cursor
+	}
+	for _, key := range i.Keys {
+		if key.ChangeNumber > cursor {
+			cursor = key.ChangeNumber
+		}
+	}
+	return cursor
+}
+
 func (i *SegmentChangesItem) servedTillCap() int64 {
 	if i.ServedTillCap != nil {
 		return *i.ServedTillCap
@@ -84,17 +98,10 @@ func (c *SegmentChangesCollectionImpl) initialize() error {
 	tills := make(map[string]int64)
 	caps := make(map[string]int64)
 	for _, segment := range all {
-		cn := segment.ChangeNumber
 		if segment.hasServedTillCap() {
 			caps[segment.Name] = segment.servedTillCap()
-		} else {
-			for _, key := range segment.Keys {
-				if key.ChangeNumber > cn {
-					cn = key.ChangeNumber
-				}
-			}
 		}
-		tills[segment.Name] = cn
+		tills[segment.Name] = segment.effectiveCursor()
 	}
 
 	c.segmentsTill = tills
@@ -202,14 +209,7 @@ func (c *SegmentChangesCollectionImpl) Restore(item SegmentChangesItem) error {
 	} else {
 		item.clearServedTillCap()
 	}
-	till := item.ChangeNumber
-	if !item.hasServedTillCap() {
-		for _, key := range item.Keys {
-			if key.ChangeNumber > till {
-				till = key.ChangeNumber
-			}
-		}
-	}
+	till := item.effectiveCursor()
 
 	if err := c.saveRecord(item.Name, &item); err != nil {
 		return fmt.Errorf("error restoring segment changes to bolt: %w", err)

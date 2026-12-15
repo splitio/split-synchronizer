@@ -21,10 +21,10 @@ import (
 // Large segments have no Bolt representation in this PR. They are serving-only, so LargeSegments must stay empty in a
 // durable manifest and large segments are rebuilt after a restart instead of being restored from disk.
 type GenerationCursors struct {
-	Splits            int64
-	RuleBasedSegments int64
-	Segments          map[string]int64
-	LargeSegments     map[string]int64
+	Splits            int64            `json:"splits"`
+	RuleBasedSegments int64            `json:"rule_based_segments"`
+	Segments          map[string]int64 `json:"segments"`
+	LargeSegments     map[string]int64 `json:"large_segments"`
 }
 
 func cloneCursors(cursors GenerationCursors) GenerationCursors {
@@ -448,6 +448,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	}
 
 	previousManifest, manifestErr := ReadGenerationManifest(destination)
+	if manifestErr != nil && !errors.Is(manifestErr, ErrGenerationManifestMissing) {
+		return abandon(fmt.Errorf("reading destination generation manifest: %w", manifestErr))
+	}
 	if manifestErr == nil {
 		if manifest.Incarnation < previousManifest.Incarnation {
 			return abandon(fmt.Errorf("candidate incarnation %d is older than durable incarnation %d", manifest.Incarnation, previousManifest.Incarnation))

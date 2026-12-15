@@ -21,6 +21,10 @@ const (
 // no durable representation, so a generation that serves them must be rebuilt rather than restored.
 var ErrLargeSegmentsRebuildRequired = errors.New("large segments require a rebuild and cannot be persisted")
 
+// ErrGenerationManifestMissing reports that the database holds no generation manifest at all, as opposed to one that
+// is present but corrupt, unsupported or incomplete.
+var ErrGenerationManifestMissing = errors.New("generation manifest is missing")
+
 var (
 	generationManifestBucket = []byte("generation_manifest")
 	generationManifestKey    = []byte("manifest")
@@ -103,11 +107,11 @@ func ReadGenerationManifest(db persistent.DBWrapper) (GenerationManifest, error)
 	err := db.View(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(generationManifestBucket)
 		if bucket == nil {
-			return errors.New("generation manifest is missing")
+			return ErrGenerationManifestMissing
 		}
 		encoded := bucket.Get(generationManifestKey)
 		if encoded == nil {
-			return errors.New("generation manifest is missing")
+			return ErrGenerationManifestMissing
 		}
 		if len(encoded) > maxGenerationManifestBytes {
 			return fmt.Errorf("generation manifest is %d bytes, exceeds the %d byte limit", len(encoded), maxGenerationManifestBytes)
