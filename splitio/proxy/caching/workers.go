@@ -90,8 +90,9 @@ func (c *CacheAwareSplitSynchronizer) SynchronizeFeatureFlags(ffChange *dtos.Spl
 }
 
 type cursorAdvancingSegmentFetcher struct {
-	wrapped service.SegmentFetcher
-	storage storage.SegmentStorage
+	wrapped          service.SegmentFetcher
+	storage          storage.SegmentStorage
+	suppressErrorLog bool
 }
 
 func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
@@ -103,11 +104,13 @@ func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.Segme
 	// The commons updater skips incremental empty pages and reads the storage cursor before its next request.
 	// Commit the cursor here so the next request advances instead of fetching the same page repeatedly.
 	update := f.storage.Update
-	if unlogged, ok := f.storage.(interface {
-		UpdateWithoutLogging(string, *set.ThreadUnsafeSet, *set.ThreadUnsafeSet, int64) error
-	}); ok {
-		// The polling worker logs the returned error; do not emit a second storage error on this path.
-		update = unlogged.UpdateWithoutLogging
+	if f.suppressErrorLog {
+		if unlogged, ok := f.storage.(interface {
+			UpdateWithoutLogging(string, *set.ThreadUnsafeSet, *set.ThreadUnsafeSet, int64) error
+		}); ok {
+			// The polling worker logs the returned error; do not emit a second storage error on this path.
+			update = unlogged.UpdateWithoutLogging
+		}
 	}
 	if err := update(name, set.NewSet(), set.NewSet(), changes.Till); err != nil {
 		return nil, fmt.Errorf("persisting empty segment page %q at change number %d: %w", name, changes.Till, err)
@@ -123,7 +126,7 @@ type CacheAwareSegmentSynchronizer struct {
 	cacheFlusher   gincache.CacheFlusher
 }
 
-// NewCacheAwareSegmentSync constructs a new cache-aware segment sync
+// NewCacheAwareSegmentSync constructs a segment sync whose storage logs cursor persistence failures for callers that discard them.
 func NewCacheAwareSegmentSync(
 	splitStorage storage.SplitStorage,
 	segmentStorage storage.SegmentStorage,
@@ -134,12 +137,40 @@ func NewCacheAwareSegmentSync(
 	cacheFlusher gincache.CacheFlusher,
 	appMonitor application.MonitorProducerInterface,
 ) *CacheAwareSegmentSynchronizer {
+	return newCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, segmentFetcher, logger, runtimeTelemetry, cacheFlusher, appMonitor, false)
+}
+
+// NewCacheAwareSegmentSyncForPolling constructs a segment sync for the periodic worker that logs returned errors itself.
+func NewCacheAwareSegmentSyncForPolling(
+	splitStorage storage.SplitStorage,
+	segmentStorage storage.SegmentStorage,
+	ruleBasedStorage storage.RuleBasedSegmentsStorage,
+	segmentFetcher service.SegmentFetcher,
+	logger logging.LoggerInterface,
+	runtimeTelemetry storage.TelemetryRuntimeProducer,
+	cacheFlusher gincache.CacheFlusher,
+	appMonitor application.MonitorProducerInterface,
+) *CacheAwareSegmentSynchronizer {
+	return newCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, segmentFetcher, logger, runtimeTelemetry, cacheFlusher, appMonitor, true)
+}
+
+func newCacheAwareSegmentSync(
+	splitStorage storage.SplitStorage,
+	segmentStorage storage.SegmentStorage,
+	ruleBasedStorage storage.RuleBasedSegmentsStorage,
+	segmentFetcher service.SegmentFetcher,
+	logger logging.LoggerInterface,
+	runtimeTelemetry storage.TelemetryRuntimeProducer,
+	cacheFlusher gincache.CacheFlusher,
+	appMonitor application.MonitorProducerInterface,
+	suppressCursorErrorLog bool,
+) *CacheAwareSegmentSynchronizer {
 	return &CacheAwareSegmentSynchronizer{
 		wrapped: segment.NewSegmentUpdater(
 			splitStorage,
 			segmentStorage,
 			ruleBasedStorage,
-			cursorAdvancingSegmentFetcher{wrapped: segmentFetcher, storage: segmentStorage},
+			cursorAdvancingSegmentFetcher{wrapped: segmentFetcher, storage: segmentStorage, suppressErrorLog: suppressCursorErrorLog},
 			logger,
 			runtimeTelemetry,
 			appMonitor,

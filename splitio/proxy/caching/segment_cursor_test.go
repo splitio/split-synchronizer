@@ -125,7 +125,8 @@ func TestCursorAdvancingSegmentFetcherLeavesFailureLoggingToItsCaller(t *testing
 
 	logger.errors = 0
 	fetcher := cursorAdvancingSegmentFetcher{
-		storage: segments,
+		storage:          segments,
+		suppressErrorLog: true,
 		wrapped: fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
 			return &dtos.SegmentChangesDTO{Name: name, Since: 10, Till: 11}, nil
 		}},
@@ -134,6 +135,28 @@ func TestCursorAdvancingSegmentFetcherLeavesFailureLoggingToItsCaller(t *testing
 	assert.Nil(t, changes)
 	assert.Error(t, err, "the polling worker receives and logs the propagated failure")
 	assert.Zero(t, logger.errors, "the propagated path must not also log inside storage")
+}
+
+func TestCursorAdvancingSegmentFetcherLogsWhenCallerDiscardsError(t *testing.T) {
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	wrapper := &cursorFailingBoltWrapper{BoltDBWrapper: db}
+	logger := &cursorReviewLogger{}
+	segments := proxystorage.NewProxySegmentStorage(wrapper, logger, false)
+	require.NoError(t, segments.Update("segment-1", set.NewSet("key-1"), set.NewSet(), 10))
+	wrapper.down = true
+
+	fetcher := cursorAdvancingSegmentFetcher{
+		storage: segments,
+		wrapped: fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+			return &dtos.SegmentChangesDTO{Name: name, Since: 10, Till: 11}, nil
+		}},
+	}
+	changes, err := fetcher.Fetch("segment-1", service.MakeSegmentRequestParams().WithChangeNumber(10))
+	assert.Nil(t, changes)
+	assert.Error(t, err)
+	assert.Equal(t, 1, logger.errors, "fire-and-forget callers discard the error, so storage must log it")
 }
 
 type cursorFailingBoltWrapper struct {
