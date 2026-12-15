@@ -110,6 +110,95 @@ func TestCursorAdvancingSegmentFetcherOnlyPersistsIncrementalEmptyPages(t *testi
 	segmentStorage.AssertExpectations(t)
 }
 
+func TestCacheAwareSegmentSyncCursorFailureLoggingOwnership(t *testing.T) {
+	tests := []struct {
+		name              string
+		forPolling        bool
+		synchronize       func(*CacheAwareSegmentSynchronizer) error
+		wantStorageErrors int
+	}{
+		{
+			name: "startup sync all",
+			synchronize: func(synchronizer *CacheAwareSegmentSynchronizer) error {
+				_, err := synchronizer.SynchronizeSegments()
+				return err
+			},
+			wantStorageErrors: 0,
+		},
+		{
+			name:       "periodic polling",
+			forPolling: true,
+			synchronize: func(synchronizer *CacheAwareSegmentSynchronizer) error {
+				_, err := synchronizer.SynchronizeSegment("segment-1", nil)
+				return err
+			},
+			wantStorageErrors: 0,
+		},
+		{
+			name: "streaming segment update",
+			synchronize: func(synchronizer *CacheAwareSegmentSynchronizer) error {
+				till := int64(11)
+				_, err := synchronizer.SynchronizeSegment("segment-1", &till)
+				return err
+			},
+			wantStorageErrors: 0,
+		},
+		{
+			name: "fire and forget segment update",
+			synchronize: func(synchronizer *CacheAwareSegmentSynchronizer) error {
+				_, err := synchronizer.SynchronizeSegment("segment-1", nil)
+				return err
+			},
+			wantStorageErrors: 1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			wrapper := &cursorFailingBoltWrapper{BoltDBWrapper: db}
+			logger := &cursorReviewLogger{}
+			segments := proxystorage.NewProxySegmentStorage(wrapper, logger, false)
+			require.NoError(t, segments.Update("segment-1", set.NewSet("key-1"), set.NewSet(), 10))
+			wrapper.down = true
+
+			fetcher := fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+				return &dtos.SegmentChangesDTO{Name: name, Since: 10, Till: 11}, nil
+			}}
+			telemetry := commonsmocks.MockTelemetryStorage{
+				RecordSyncLatencyCall:    func(int, time.Duration) {},
+				RecordSuccessfulSyncCall: func(int, time.Time) {},
+			}
+			monitor := healthmocks.MockApplicationMonitor{NotifyEventCall: func(int) {}}
+			splitStorage := commonsmocks.MockSplitStorage{SegmentNamesCall: func() *set.ThreadUnsafeSet {
+				return set.NewSet("segment-1")
+			}}
+			ruleBasedStorage := &commonsmocks.MockRuleBasedSegmentStorage{}
+			ruleBasedStorage.On("Segments").Return(set.NewSet()).Maybe()
+			var cacheFlusher mocks.CacheFlusherMock
+			constructor := NewCacheAwareSegmentSync
+			if test.forPolling {
+				constructor = NewCacheAwareSegmentSyncForPolling
+			}
+			synchronizer := constructor(
+				splitStorage,
+				segments,
+				ruleBasedStorage,
+				fetcher,
+				logging.NewLogger(nil),
+				telemetry,
+				&cacheFlusher,
+				monitor,
+			)
+
+			require.Error(t, test.synchronize(synchronizer))
+			assert.Equal(t, test.wantStorageErrors, logger.errors)
+		})
+	}
+}
+
 func TestCursorAdvancingSegmentFetcherLeavesFailureLoggingToItsCaller(t *testing.T) {
 	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	require.NoError(t, err)
