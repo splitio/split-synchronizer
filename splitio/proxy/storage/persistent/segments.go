@@ -132,10 +132,8 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 	if err != nil && !errors.Is(err, ErrorKeyNotFound) && !errors.Is(err, ErrorBucketNotFound) {
 		// The record cannot be read and applying a delta on top of it is not possible. Drop it and forget the change
 		// number so the next fetch starts from -1 and rebuilds the segment from a full snapshot. This update is not applied.
-		c.logger.Error(fmt.Sprintf("segment %s is unreadable, dropping it so it is rebuilt from a full snapshot: %s", name, err))
+		// This layer does not log: the returned error carries the read and drop failures, and the caller owns the log.
 		if delErr := c.deleteRecord(name); delErr != nil {
-			// the caller skips its own log for ErrSegmentUnreadable, so the failed drop is logged here
-			c.logger.Error(fmt.Sprintf("segment %s could not be dropped: %s", name, delErr))
 			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v): %w", name, delErr, err, ErrSegmentUnreadable)
 		}
 		c.mutex.Lock()
@@ -277,6 +275,14 @@ func ApplyRestoreCursors(
 		}
 		db = flagWrapper.db
 	}
+	// Every participating collection must live in the DB that runs the transaction, otherwise a cursor would be
+	// written to one file while another collection's in-memory cursor advances.
+	sameDB := func(other DBWrapper, what string) error {
+		if db != nil && other != db {
+			return fmt.Errorf("restoring %s cursor requires all collections to share one Bolt database", what)
+		}
+		return nil
+	}
 	var ruleWrapper *BoltDBCollectionWrapper
 	if ruleCursor >= 0 {
 		if rbs == nil {
@@ -289,6 +295,9 @@ func ApplyRestoreCursors(
 		if db == nil {
 			db = ruleWrapper.db
 		}
+		if err := sameDB(ruleWrapper.db, "rule-based segment"); err != nil {
+			return err
+		}
 	}
 	if len(segmentCursors) > 0 {
 		if segs == nil {
@@ -296,6 +305,9 @@ func ApplyRestoreCursors(
 		}
 		if db == nil {
 			db = segs.db
+		}
+		if err := sameDB(segs.db, "segment"); err != nil {
+			return err
 		}
 	}
 

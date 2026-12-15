@@ -215,8 +215,7 @@ func (s *ProxySegmentStorageImpl) update(name string, toAdd *set.ThreadUnsafeSet
 		(*redis).PutSegment(name, stringsFrom(toAdd), stringsFrom(toRemove), changeNumber)
 	}
 	if errDB != nil {
-		if logFailure && !errors.Is(errDB, persistent.ErrSegmentUnreadable) {
-			// The persistent layer already logged an unreadable record.
+		if logFailure {
 			s.logger.Error(fmt.Sprintf("error persisting segment %s at change number %d%s: %v", name, changeNumber, queuedNote(redis != nil), errDB))
 		}
 		if errors.Is(errDB, persistent.ErrSegmentUnreadable) && redis != nil {

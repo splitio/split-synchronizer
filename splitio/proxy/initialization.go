@@ -61,7 +61,10 @@ type reconciliationLoggingSynchronizer struct {
 
 func (s *reconciliationLoggingSynchronizer) SyncAll() error {
 	err := s.Synchronizer.SyncAll()
-	if !s.started.CompareAndSwap(false, true) && err != nil {
+	// Until the first success, ManagerImpl.Start owns the log, including its retries from startBGSync.
+	if err == nil {
+		s.started.Store(true)
+	} else if s.started.Load() {
 		s.logger.Error("error performing syncAll reconciliation: ", err)
 	}
 	return err

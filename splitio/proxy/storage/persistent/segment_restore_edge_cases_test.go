@@ -216,3 +216,19 @@ func TestSegmentRecordTransactionsRejectReadOnlyWrites(t *testing.T) {
 	require.Error(t, segments.saveRecord("seg", &SegmentChangesItem{Name: "seg", Keys: map[string]SegmentKey{}}))
 	require.Error(t, segments.deleteRecord("seg"))
 }
+
+func TestApplyRestoreCursorsRejectsCollectionsOnDifferentDatabases(t *testing.T) {
+	flagDB, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = flagDB.Discard() })
+	ruleDB, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ruleDB.Discard() })
+	splits := NewSplitChangesCollection(flagDB, logging.NewLogger(nil))
+	rules := NewRBChangesCollection(ruleDB, logging.NewLogger(nil))
+	segments := NewSegmentChangesCollection(ruleDB, logging.NewLogger(nil))
+
+	require.Error(t, ApplyRestoreCursors(splits, rules, nil, 5, 6, nil))
+	require.Error(t, ApplyRestoreCursors(splits, nil, segments, 5, -1, map[string]int64{"seg": 3}))
+	assert.Equal(t, int64(0), rules.ChangeNumber(), "a rejected restore must not advance in-memory cursors")
+}

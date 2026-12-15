@@ -18,7 +18,7 @@ func TestSyncAllLeavesInitialFailureToManager(t *testing.T) {
 	require.ErrorIs(t, synchronizer.SyncAll(), expected)
 	assert.Empty(t, logger.msgs, "ManagerImpl.Start owns the initial failure log")
 	require.ErrorIs(t, synchronizer.SyncAll(), expected)
-	assert.Len(t, logger.msgs, 1)
+	assert.Empty(t, logger.msgs, "startup retries stay with ManagerImpl.Start until one SyncAll succeeds")
 }
 
 func TestSyncAllLogsOnlyReconciliationFailures(t *testing.T) {
