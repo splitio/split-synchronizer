@@ -151,6 +151,33 @@ func TestGenerationManifestRoundTripAndIdentityValidation(t *testing.T) {
 	}
 }
 
+func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*GenerationManifest)
+	}{
+		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
+		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
+		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
+		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
+		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
+			m.HistoryFloor = m.Cursors.Segments["seg"] + 1
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := newManifestTestDB(t)
+			manifest := testGenerationManifest()
+			tt.mutate(&manifest)
+			writeManifestForTest(t, db, manifest)
+			if _, err := ReadGenerationManifest(db); err == nil {
+				t.Fatal("invalid generation manifest was accepted")
+			}
+		})
+	}
+}
+
 // oversizedManifestJSON returns a valid complete manifest padded with trailing whitespace to size bytes.
 func oversizedManifestJSON(size int) []byte {
 	encoded, err := json.Marshal(testGenerationManifest())

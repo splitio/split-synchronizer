@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 
 	commonsstorage "github.com/splitio/go-split-commons/v10/storage"
@@ -53,6 +55,19 @@ type GenerationStores struct {
 	snapshotter       commonstorage.Snapshotter
 }
 
+func nilStorage(storage any) bool {
+	value := reflect.ValueOf(storage)
+	if !value.IsValid() {
+		return true
+	}
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewGenerationStores validates and captures a complete storage view without publishing it.
 func NewGenerationStores(
 	flags ProxySplitStorage,
@@ -63,16 +78,16 @@ func NewGenerationStores(
 	historyFloor int64,
 	flagSets []string,
 ) (GenerationStores, error) {
-	if flags == nil {
+	if nilStorage(flags) {
 		return GenerationStores{}, errors.New("generation flags storage is required")
 	}
-	if ruleBasedSegments == nil {
+	if nilStorage(ruleBasedSegments) {
 		return GenerationStores{}, errors.New("generation rule-based segments storage is required")
 	}
-	if segments == nil {
+	if nilStorage(segments) {
 		return GenerationStores{}, errors.New("generation segments storage is required")
 	}
-	if largeSegments == nil {
+	if nilStorage(largeSegments) {
 		return GenerationStores{}, errors.New("generation large segments storage is required")
 	}
 	if historyFloor < -1 {
@@ -158,12 +173,12 @@ func NewCandidatePersistence(candidate *persistent.BoltDBWrapper) (*CandidatePer
 }
 
 type candidateEntries func(func(key, value []byte) error) error
-type candidateBuckets func(func(name []byte, entries candidateEntries) error) error
-type destinationBucketFactory func(name []byte) (func(key, value []byte) error, error)
+type candidateBuckets func(func(name []byte, sequence uint64, entries candidateEntries) error) error
+type destinationBucketFactory func(name []byte, sequence uint64) (func(key, value []byte) error, error)
 
 func copyCandidateBuckets(ctx context.Context, buckets candidateBuckets, createBucket destinationBucketFactory) error {
-	return buckets(func(name []byte, entries candidateEntries) error {
-		put, err := createBucket(name)
+	return buckets(func(name []byte, sequence uint64, entries candidateEntries) error {
+		put, err := createBucket(name, sequence)
 		if err != nil {
 			return err
 		}
@@ -194,6 +209,9 @@ func sameManifestState(left, right GenerationManifest) bool {
 }
 
 func bucketEntriesEqual(ctx context.Context, candidate, destination *bolt.Bucket) (bool, error) {
+	if candidate.Sequence() != destination.Sequence() {
+		return false, nil
+	}
 	candidateCursor := candidate.Cursor()
 	destinationCursor := destination.Cursor()
 	candidateKey, candidateValue := candidateCursor.First()
@@ -256,8 +274,11 @@ func bucketHasNestedBucket(bucket *bolt.Bucket) (bool, error) {
 	return nested, err
 }
 
-func putCandidateBucket(ctx context.Context, destination *bolt.Bucket, entries candidateEntries, name []byte, observe candidateWriteObserver) error {
-	return entries(func(key, value []byte) error {
+func putCandidateBucket(ctx context.Context, destination, candidate *bolt.Bucket, name []byte, observe candidateWriteObserver) error {
+	if err := destination.SetSequence(candidate.Sequence()); err != nil {
+		return err
+	}
+	return candidate.ForEach(func(key, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -275,6 +296,9 @@ func putCandidateBucket(ctx context.Context, destination *bolt.Bucket, entries c
 }
 
 func syncBucketEntries(ctx context.Context, candidate, destination *bolt.Bucket, name []byte, observe candidateWriteObserver) error {
+	if err := destination.SetSequence(candidate.Sequence()); err != nil {
+		return err
+	}
 	candidateCursor := candidate.Cursor()
 	destinationCursor := destination.Cursor()
 	candidateKey, candidateValue := candidateCursor.First()
@@ -336,7 +360,7 @@ func syncCandidateBuckets(ctx context.Context, candidateTx, destinationTx *bolt.
 			if err != nil {
 				return err
 			}
-			return putCandidateBucket(ctx, created, candidateEntries(candidate.ForEach), name, observe)
+			return putCandidateBucket(ctx, created, candidate, name, observe)
 		}
 		nested, err := bucketHasNestedBucket(destination)
 		if err != nil {
@@ -350,7 +374,7 @@ func syncCandidateBuckets(ctx context.Context, candidateTx, destinationTx *bolt.
 			if err != nil {
 				return err
 			}
-			return putCandidateBucket(ctx, destination, candidateEntries(candidate.ForEach), name, observe)
+			return putCandidateBucket(ctx, destination, candidate, name, observe)
 		}
 		return syncBucketEntries(ctx, candidate, destination, name, observe)
 	}); err != nil {
@@ -383,25 +407,22 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if c.discarded {
 		return errCandidatePersistenceDiscarded
 	}
+	if exactBoltPath == persistent.BoltInMemoryMode {
+		return errors.New("destination database must use a durable path")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if manifest.Schema != generationManifestSchema || !manifest.Complete || manifest.Generation == 0 || manifest.Incarnation == 0 {
-		return errors.New("completed generation manifest is invalid")
+	if err := validateGenerationManifest(manifest); err != nil {
+		return err
 	}
 
-	err := c.candidate.View(func(tx *bolt.Tx) error {
-		return tx.ForEach(func(name []byte, bucket *bolt.Bucket) error {
-			if bytes.Equal(name, generationManifestBucket) {
-				return errors.New("generation manifest bucket is reserved")
-			}
-			return bucket.ForEach(func(_, value []byte) error {
-				if value == nil {
-					return fmt.Errorf("nested bucket %q is not supported in candidate persistence", name)
-				}
-				return nil
-			})
-		})
+	err := c.validateCandidate()
+	if err != nil {
+		return fmt.Errorf("reading candidate database: %w", err)
+	}
+	err = c.candidate.View(func(tx *bolt.Tx) error {
+		return validateCandidateManifestCursors(tx, manifest)
 	})
 	if err != nil {
 		return fmt.Errorf("reading candidate database: %w", err)
@@ -427,6 +448,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	}
 
 	previousManifest, manifestErr := ReadGenerationManifest(destination)
+	if manifestErr == nil && previousManifest.Generation > manifest.Generation {
+		return abandon(fmt.Errorf("candidate generation %d is older than durable generation %d", manifest.Generation, previousManifest.Generation))
+	}
 	entitiesEqual := false
 	err = c.candidate.View(func(candidateTx *bolt.Tx) error {
 		return destination.View(func(destinationTx *bolt.Tx) error {
@@ -452,6 +476,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	// Mutation begins here: from now on a failure or cancellation leaves the durable outcome unknown.
 	err = destination.Update(func(tx *bolt.Tx) error {
 		return c.candidate.View(func(candidateTx *bolt.Tx) error {
+			if err := validateCandidateManifestCursors(candidateTx, manifest); err != nil {
+				return err
+			}
 			if err := syncCandidateBuckets(ctx, candidateTx, tx, observe); err != nil {
 				return err
 			}
@@ -470,6 +497,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if closeErr := destination.Discard(); err == nil {
 		err = closeErr
 	}
+	if err == nil && !existed {
+		err = syncParentDirectory(exactBoltPath)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrCandidatePersistenceStale, err)
 	}
@@ -482,20 +512,14 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 	if c.discarded {
 		return errCandidatePersistenceDiscarded
 	}
+	if exactBoltPath == persistent.BoltInMemoryMode {
+		return errors.New("destination database must use a durable path")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	err := c.candidate.View(func(tx *bolt.Tx) error {
-		return tx.ForEach(func(name []byte, b *bolt.Bucket) error {
-			return b.ForEach(func(_, value []byte) error {
-				if value == nil {
-					return fmt.Errorf("nested bucket %q is not supported in candidate persistence", name)
-				}
-				return nil
-			})
-		})
-	})
+	err := c.validateCandidate()
 	if err != nil {
 		return fmt.Errorf("reading candidate database: %w", err)
 	}
@@ -532,14 +556,17 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 		}
 		return c.candidate.View(func(candidateTx *bolt.Tx) error {
 			return copyCandidateBuckets(ctx,
-				candidateBuckets(func(yield func(name []byte, entries candidateEntries) error) error {
+				candidateBuckets(func(yield func(name []byte, sequence uint64, entries candidateEntries) error) error {
 					return candidateTx.ForEach(func(name []byte, bucket *bolt.Bucket) error {
-						return yield(name, candidateEntries(bucket.ForEach))
+						return yield(name, bucket.Sequence(), candidateEntries(bucket.ForEach))
 					})
 				}),
-				destinationBucketFactory(func(name []byte) (func(key, value []byte) error, error) {
+				destinationBucketFactory(func(name []byte, sequence uint64) (func(key, value []byte) error, error) {
 					created, err := tx.CreateBucketIfNotExists(name)
 					if err != nil {
+						return nil, err
+					}
+					if err := created.SetSequence(sequence); err != nil {
 						return nil, err
 					}
 					return created.Put, nil
@@ -553,19 +580,67 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 	if closeErr := destination.Discard(); err == nil {
 		err = closeErr
 	}
+	if err == nil && !existed {
+		err = syncParentDirectory(exactBoltPath)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrCandidatePersistenceStale, err)
 	}
 	return nil
 }
 
-// abandonDestination closes a destination opened before any mutation and removes it when Commit created it.
-func abandonDestination(destination *persistent.BoltDBWrapper, path string, existed bool) error {
-	err := destination.Discard()
-	if !existed {
-		err = errors.Join(err, os.Remove(path))
+func validateCandidateManifestCursors(tx *bolt.Tx, manifest GenerationManifest) error {
+	if len(manifest.Cursors.LargeSegments) != 0 {
+		return errors.New("large segment cursors are not supported by Bolt candidate persistence")
 	}
-	return err
+	return persistent.ValidateStoredCursors(
+		tx, manifest.Cursors.Splits, manifest.Cursors.RuleBasedSegments, manifest.Cursors.Segments,
+	)
+}
+
+func (c *CandidatePersistence) validateCandidate() error {
+	return c.candidate.View(func(tx *bolt.Tx) error {
+		return tx.ForEach(func(name []byte, bucket *bolt.Bucket) error {
+			if bytes.Equal(name, generationManifestBucket) {
+				return errors.New("generation manifest bucket is reserved")
+			}
+			return bucket.ForEach(func(_, value []byte) error {
+				if value == nil {
+					return fmt.Errorf("nested bucket %q is not supported in candidate persistence", name)
+				}
+				return nil
+			})
+		})
+	})
+}
+
+func syncParentDirectory(path string) error {
+	directory, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("opening destination parent directory: %w", err)
+	}
+	if err := directory.Sync(); err != nil {
+		_ = directory.Close()
+		return fmt.Errorf("syncing destination parent directory: %w", err)
+	}
+	if err := directory.Close(); err != nil {
+		return fmt.Errorf("closing destination parent directory: %w", err)
+	}
+	return nil
+}
+
+// abandonDestination unlinks a new destination before closing it, so another writer cannot claim the closed path before removal.
+func abandonDestination(destination *persistent.BoltDBWrapper, path string, existed bool) error {
+	if existed {
+		return destination.Discard()
+	}
+	removeErr := os.Remove(path)
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		removeErr = fmt.Errorf("removing new destination database: %w", removeErr)
+	} else {
+		removeErr = nil
+	}
+	return errors.Join(destination.Discard(), removeErr)
 }
 
 // Discard closes and removes the temporary candidate. It is idempotent and never touches durable state.

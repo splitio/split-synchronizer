@@ -296,6 +296,70 @@ func (c *BoltDBCollectionWrapper) loadMetadataInt64(field string) (int64, bool, 
 	return value, found, err
 }
 
+// ValidateStoredCursors checks that a transaction's durable cursors exactly match a generation manifest.
+func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[string]int64) error {
+	for _, expected := range []struct {
+		collection string
+		cursor     int64
+	}{
+		{collection: splitChangesCollectionName, cursor: splits},
+		{collection: ruleBasedSegmentsChangesCollectionName, cursor: ruleBased},
+	} {
+		actual := int64(0)
+		metadata := tx.Bucket([]byte(expected.collection + cursorMetadataSuffix))
+		if metadata != nil {
+			raw := metadata.Get([]byte(changeNumberField))
+			if raw != nil {
+				if len(raw) != 8 {
+					return fmt.Errorf("invalid %s cursor length %d", expected.collection, len(raw))
+				}
+				if _, err := binary.Decode(raw, binary.BigEndian, &actual); err != nil {
+					return fmt.Errorf("decoding %s cursor: %w", expected.collection, err)
+				}
+			}
+		}
+		if actual != expected.cursor {
+			return fmt.Errorf("%s cursor %d does not match manifest cursor %d", expected.collection, actual, expected.cursor)
+		}
+	}
+
+	storedSegments := make(map[string]int64)
+	bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+	if bucket != nil {
+		if err := bucket.ForEach(func(name, value []byte) error {
+			if value == nil {
+				return fmt.Errorf("nested segment bucket %q is not supported", name)
+			}
+			item, err := decodeSegmentItem(string(name), value)
+			if err != nil {
+				return err
+			}
+			cursor := item.ChangeNumber
+			if !item.hasServedTillCap() {
+				for _, key := range item.Keys {
+					if key.ChangeNumber > cursor {
+						cursor = key.ChangeNumber
+					}
+				}
+			}
+			storedSegments[string(name)] = cursor
+			return nil
+		}); err != nil {
+			return fmt.Errorf("reading segment cursors: %w", err)
+		}
+	}
+	if len(storedSegments) != len(segments) {
+		return fmt.Errorf("stored segment cursor count %d does not match manifest count %d", len(storedSegments), len(segments))
+	}
+	for name, expected := range segments {
+		actual, ok := storedSegments[name]
+		if !ok || actual != expected {
+			return fmt.Errorf("segment %q cursor %d does not match manifest cursor %d", name, actual, expected)
+		}
+	}
+	return nil
+}
+
 // saveRestoreCursor stores the committed cursor and its restore cap together.
 func (c *BoltDBCollectionWrapper) saveRestoreCursor(changeNumber int64) error {
 	c.db.Lock()

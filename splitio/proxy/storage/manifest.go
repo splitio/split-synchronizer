@@ -59,6 +59,37 @@ func WriteGenerationManifest(tx *bolt.Tx, manifest GenerationManifest) error {
 	return bucket.Put(generationManifestKey, encoded)
 }
 
+func validateGenerationManifest(manifest GenerationManifest) error {
+	if manifest.Schema != generationManifestSchema {
+		return fmt.Errorf("unsupported generation manifest schema %d", manifest.Schema)
+	}
+	if !manifest.Complete {
+		return errors.New("generation manifest is incomplete")
+	}
+	if manifest.Generation == 0 {
+		return errors.New("generation manifest generation must be positive")
+	}
+	if manifest.Incarnation == 0 {
+		return errors.New("generation manifest incarnation must be positive")
+	}
+	if manifest.HistoryFloor < -1 {
+		return fmt.Errorf("generation manifest history floor %d is invalid", manifest.HistoryFloor)
+	}
+	cursors := []int64{manifest.Cursors.Splits, manifest.Cursors.RuleBasedSegments}
+	for _, cursor := range manifest.Cursors.Segments {
+		cursors = append(cursors, cursor)
+	}
+	for _, cursor := range manifest.Cursors.LargeSegments {
+		cursors = append(cursors, cursor)
+	}
+	for _, cursor := range cursors {
+		if manifest.HistoryFloor > cursor {
+			return fmt.Errorf("generation manifest history floor %d exceeds cursor %d", manifest.HistoryFloor, cursor)
+		}
+	}
+	return nil
+}
+
 // ReadGenerationManifest loads the manifest and rejects a missing, corrupt, unsupported or incomplete one.
 func ReadGenerationManifest(db persistent.DBWrapper) (GenerationManifest, error) {
 	var manifest GenerationManifest
@@ -82,11 +113,8 @@ func ReadGenerationManifest(db persistent.DBWrapper) (GenerationManifest, error)
 	if err != nil {
 		return GenerationManifest{}, err
 	}
-	if manifest.Schema != generationManifestSchema {
-		return GenerationManifest{}, fmt.Errorf("unsupported generation manifest schema %d", manifest.Schema)
-	}
-	if !manifest.Complete {
-		return GenerationManifest{}, errors.New("generation manifest is incomplete")
+	if err := validateGenerationManifest(manifest); err != nil {
+		return GenerationManifest{}, err
 	}
 	return manifest, nil
 }

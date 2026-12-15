@@ -2,16 +2,21 @@ package storage
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	commonsstorage "github.com/splitio/go-split-commons/v10/storage"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
@@ -70,6 +75,19 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 	_, err = NewGenerationStores(flags, ruleBased, segments, nil, cursors, 4, nil)
 	require.Error(t, err)
 	_, err = NewGenerationStores(flags, ruleBased, segments, largeSegments, cursors, -2, nil)
+	require.Error(t, err)
+
+	var typedNilFlags *generationFlagStorage
+	_, err = NewGenerationStores(typedNilFlags, ruleBased, segments, largeSegments, cursors, 4, nil)
+	require.Error(t, err)
+	var typedNilRuleBased *generationRuleBasedStorage
+	_, err = NewGenerationStores(flags, typedNilRuleBased, segments, largeSegments, cursors, 4, nil)
+	require.Error(t, err)
+	var typedNilSegments *generationSegmentStorage
+	_, err = NewGenerationStores(flags, ruleBased, typedNilSegments, largeSegments, cursors, 4, nil)
+	require.Error(t, err)
+	var typedNilLargeSegments *generationLargeSegmentStorage
+	_, err = NewGenerationStores(flags, ruleBased, segments, typedNilLargeSegments, cursors, 4, nil)
 	require.Error(t, err)
 
 	t.Run("candidate ownership rejects nil, durable and already owned candidates", func(t *testing.T) {
@@ -203,6 +221,7 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 		logger := logging.NewLogger(nil)
 		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
 		pss := NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), true)
 
 		require.NoError(t, pss.ReplaceAll(splitDTOs("old", 10), 10))
@@ -267,6 +286,7 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 		logger := logging.NewLogger(nil)
 		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
 		rbs := NewProxyRuleBasedSegmentsStorage(dbw, logger, true)
 
 		require.NoError(t, rbs.ReplaceAll(rbsDTOs("old", 10), 10))
@@ -488,11 +508,17 @@ func writeIncrementalCommitFixture(t *testing.T, db persistent.DBWrapper, splitA
 		if err := segments.Put([]byte("segment-a"), []byte("unchanged")); err != nil {
 			return err
 		}
-		cursors, err := tx.CreateBucketIfNotExists([]byte("cursors"))
+		cursors, err := tx.CreateBucketIfNotExists([]byte("SPLIT_CHANGES_COLLECTION_CURSOR"))
 		if err != nil {
 			return err
 		}
-		if err := cursors.Put([]byte("splits"), []byte(cursor)); err != nil {
+		parsedCursor, err := strconv.ParseInt(cursor, 10, 64)
+		if err != nil {
+			return err
+		}
+		var encodedCursor [8]byte
+		binary.BigEndian.PutUint64(encodedCursor[:], uint64(parsedCursor))
+		if err := cursors.Put([]byte("changeNumber"), encodedCursor[:]); err != nil {
 			return err
 		}
 		if manifest != nil {
@@ -505,7 +531,8 @@ func writeIncrementalCommitFixture(t *testing.T, db persistent.DBWrapper, splitA
 func incrementalCommitManifest(generation uint64, cursor int64) GenerationManifest {
 	manifest := testGenerationManifest()
 	manifest.Generation = generation
-	manifest.Cursors.Splits = cursor
+	manifest.HistoryFloor = -1
+	manifest.Cursors = GenerationCursors{Splits: cursor}
 	return manifest
 }
 
@@ -561,7 +588,7 @@ func TestIncrementalCommitTouchesOnlyChangedBuckets(t *testing.T) {
 	require.NoError(t, persistence.commitIncremental(context.Background(), path, manifest, observe))
 	require.NotEmpty(t, writes)
 	assert.Equal(t, "generation_manifest:manifest", writes[len(writes)-1], "the completed manifest must be written last")
-	assert.ElementsMatch(t, []string{"cursors:splits", "flags:split-a"}, writes[:len(writes)-1])
+	assert.ElementsMatch(t, []string{"SPLIT_CHANGES_COLLECTION_CURSOR:changeNumber", "flags:split-a"}, writes[:len(writes)-1])
 	assert.NotContains(t, writes, "flags:split-b", "an unchanged entity in a dirty bucket must not be rewritten")
 	assert.NotContains(t, writes, "segments:segment-a", "an unchanged bucket must not be rewritten")
 	assert.Equal(t, manifest, readCommittedManifest(t, path))
@@ -570,7 +597,7 @@ func TestIncrementalCommitTouchesOnlyChangedBuckets(t *testing.T) {
 	assert.Equal(t, "unchanged", contents["flags"]["split-b"])
 	assert.NotContains(t, contents["flags"], "split-stale")
 	assert.NotContains(t, contents, "retired")
-	assert.Equal(t, "43", contents["cursors"]["splits"])
+	assert.Equal(t, int64(43), readStoredSplitCursor(t, path))
 }
 
 func TestSyncBucketEntriesCursorMutationRegressions(t *testing.T) {
@@ -676,7 +703,7 @@ func TestCursorOnlyAdvanceCommitsManifestWithoutEntityWrites(t *testing.T) {
 	observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
 
 	require.NoError(t, persistence.commitIncremental(context.Background(), path, manifest, observe))
-	assert.Equal(t, []string{"cursors:splits", "generation_manifest:manifest"}, writes)
+	assert.Equal(t, []string{"SPLIT_CHANGES_COLLECTION_CURSOR:changeNumber", "generation_manifest:manifest"}, writes)
 	assert.Equal(t, manifest, readCommittedManifest(t, path))
 }
 
@@ -713,7 +740,7 @@ func TestIncrementalCommitFailurePreservesDurableManifest(t *testing.T) {
 	assert.Equal(t, previousManifest, readCommittedManifest(t, path))
 	contents := readBoltContents(t, path)
 	assert.Equal(t, "old", contents["flags"]["split-a"])
-	assert.Equal(t, "42", contents["cursors"]["splits"])
+	assert.Equal(t, int64(42), readStoredSplitCursor(t, path))
 }
 
 func TestCandidatePersistenceCommitStreamsValues(t *testing.T) {
@@ -813,4 +840,217 @@ func TestCandidatePersistenceCommitCancellationRollsBack(t *testing.T) {
 	require.ErrorIs(t, err, ErrCandidatePersistenceStale)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, originalContents, readBoltContents(t, exactPath))
+}
+
+func TestIncrementalCommitRejectsOlderGeneration(t *testing.T) {
+	previousManifest := incrementalCommitManifest(7, 42)
+	path := newIncrementalCommitDestination(t, "current", "42", previousManifest)
+	persistence, _ := newIncrementalCommitCandidate(t, "stale", "41")
+
+	err := persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(6, 41))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+	assert.Equal(t, previousManifest, readCommittedManifest(t, path))
+	assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
+	assert.Equal(t, int64(42), readStoredSplitCursor(t, path))
+}
+
+func TestIncrementalCommitRejectsCursorManifestDivergence(t *testing.T) {
+	previousManifest := incrementalCommitManifest(6, 42)
+	path := newIncrementalCommitDestination(t, "current", "42", previousManifest)
+	persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+	manifest := incrementalCommitManifest(7, 44)
+
+	err := persistence.CommitIncremental(context.Background(), path, manifest)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+	assert.Equal(t, previousManifest, readCommittedManifest(t, path))
+	assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
+	assert.Equal(t, int64(42), readStoredSplitCursor(t, path))
+}
+
+func TestIncrementalCommitValidatesEveryCursorKind(t *testing.T) {
+	t.Run("rule-based segments", func(t *testing.T) {
+		path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+		persistence, candidate := newIncrementalCommitCandidate(t, "new", "43")
+		require.NoError(t, persistent.NewRBChangesCollection(candidate, logging.NewLogger(nil)).UpdateWithError(
+			[]dtos.RuleBasedSegmentDTO{{Name: "rule", ChangeNumber: 22}}, nil, 22,
+		))
+
+		err := persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(7, 43))
+		require.Error(t, err)
+		assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
+	})
+
+	for _, expected := range []int64{-1, 24} {
+		t.Run(fmt.Sprintf("regular segments expected %d", expected), func(t *testing.T) {
+			path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+			persistence, candidate := newIncrementalCommitCandidate(t, "new", "43")
+			require.NoError(t, persistent.NewSegmentChangesCollection(candidate, logging.NewLogger(nil)).Update(
+				"segment", set.NewSet("key"), set.NewSet(), 23,
+			))
+			manifest := incrementalCommitManifest(7, 43)
+			if expected >= 0 {
+				manifest.Cursors.Segments = map[string]int64{"segment": expected}
+			}
+
+			err := persistence.CommitIncremental(context.Background(), path, manifest)
+			require.Error(t, err)
+			assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
+		})
+	}
+
+	t.Run("large segments", func(t *testing.T) {
+		path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+		manifest := incrementalCommitManifest(7, 43)
+		manifest.Cursors.LargeSegments = map[string]int64{"large": 24}
+
+		err := persistence.CommitIncremental(context.Background(), path, manifest)
+		require.Error(t, err)
+		assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
+	})
+}
+
+func readStoredSplitCursor(t *testing.T, path string) int64 {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Discard()) }()
+	return persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).ChangeNumber()
+}
+
+func TestCandidatePersistencePreservesBucketSequences(t *testing.T) {
+	t.Run("full", func(t *testing.T) {
+		candidate := newCandidatePersistenceFixture(t)
+		require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte("flags")).SetSequence(41)
+		}))
+		persistence, err := NewCandidatePersistence(candidate)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+		path := filepath.Join(t.TempDir(), "destination.db")
+
+		require.NoError(t, persistence.Commit(context.Background(), path))
+		assert.Equal(t, uint64(41), readBucketSequence(t, path, "flags"))
+	})
+
+	for _, mode := range []string{"existing bucket", "new bucket"} {
+		t.Run("incremental "+mode, func(t *testing.T) {
+			previousManifest := incrementalCommitManifest(6, 42)
+			path := newIncrementalCommitDestination(t, "unchanged", "42", previousManifest)
+			persistence, candidate := newIncrementalCommitCandidate(t, "unchanged", "42")
+			bucketName := "flags"
+			if mode == "new bucket" {
+				bucketName = "new"
+				require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+					_, err := tx.CreateBucketIfNotExists([]byte(bucketName))
+					return err
+				}))
+			}
+			require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+				return tx.Bucket([]byte(bucketName)).SetSequence(41)
+			}))
+
+			require.NoError(t, persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(7, 42)))
+			assert.Equal(t, uint64(41), readBucketSequence(t, path, bucketName))
+		})
+	}
+}
+
+func readBucketSequence(t *testing.T, path, bucketName string) uint64 {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Discard()) }()
+	var sequence uint64
+	require.NoError(t, db.View(func(tx *bolt.Tx) error {
+		sequence = tx.Bucket([]byte(bucketName)).Sequence()
+		return nil
+	}))
+	return sequence
+}
+
+func TestCandidatePersistenceRejectsTemporaryDestination(t *testing.T) {
+	t.Run("full", func(t *testing.T) {
+		persistence, err := NewCandidatePersistence(newCandidatePersistenceFixture(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = persistence.Discard() })
+
+		err = persistence.Commit(context.Background(), persistent.BoltInMemoryMode)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+	})
+
+	t.Run("incremental", func(t *testing.T) {
+		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+		err := persistence.CommitIncremental(context.Background(), persistent.BoltInMemoryMode, incrementalCommitManifest(7, 43))
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+	})
+}
+
+func TestAbandonDestinationUnlinksBeforeWaitingForClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot unlink an open Bolt database")
+	}
+	path := filepath.Join(t.TempDir(), "destination.db")
+	destination, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+
+	viewEntered := make(chan struct{})
+	releaseView := make(chan struct{})
+	viewDone := make(chan error, 1)
+	go func() {
+		viewDone <- destination.View(func(*bolt.Tx) error {
+			close(viewEntered)
+			<-releaseView
+			return nil
+		})
+	}()
+	<-viewEntered
+	abandonDone := make(chan error, 1)
+	go func() { abandonDone <- abandonDestination(destination, path, false) }()
+
+	removed := assert.Eventually(t, func() bool {
+		_, statErr := os.Stat(path)
+		return errors.Is(statErr, os.ErrNotExist)
+	}, time.Second, time.Millisecond)
+	close(releaseView)
+	require.NoError(t, <-viewDone)
+	require.NoError(t, <-abandonDone)
+	require.True(t, removed, "the destination must be unlinked before close can wait, so no closed path is exposed for reuse before removal")
+}
+
+func TestSyncParentDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "destination.db")
+	require.NoError(t, os.Mkdir(filepath.Dir(path), 0755))
+	require.NoError(t, os.WriteFile(path, []byte("data"), 0644))
+	require.NoError(t, syncParentDirectory(path))
+	require.Error(t, syncParentDirectory(filepath.Join(filepath.Dir(path), "missing", "destination.db")))
+}
+
+func TestCandidatePersistenceReservesManifestBucket(t *testing.T) {
+	for _, mode := range []string{"full", "incremental"} {
+		t.Run(mode, func(t *testing.T) {
+			candidate := newCandidatePersistenceFixture(t)
+			require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
+				return WriteGenerationManifest(tx, testGenerationManifest())
+			}))
+			persistence, err := NewCandidatePersistence(candidate)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = persistence.Discard() })
+
+			path := filepath.Join(t.TempDir(), "destination.db")
+			if mode == "full" {
+				err = persistence.Commit(context.Background(), path)
+			} else {
+				err = persistence.CommitIncremental(context.Background(), path, testGenerationManifest())
+			}
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+			_, statErr := os.Stat(path)
+			assert.ErrorIs(t, statErr, os.ErrNotExist)
+		})
+	}
 }
