@@ -18,6 +18,7 @@ import (
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
+	commonstorage "github.com/splitio/split-synchronizer/v5/splitio/common/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1351,4 +1352,95 @@ func TestValidateStoredCursorsUsesEffectiveLegacyCursor(t *testing.T) {
 	}
 	require.Error(t, check(3), "raw cursor 3 would be reopened as 9")
 	require.NoError(t, check(9))
+}
+
+type generationSnapshotterStub struct {
+	commonstorage.Snapshotter
+}
+
+func TestGenerationStoresCopyHelpersKeepOriginalUnchanged(t *testing.T) {
+	cursors := GenerationCursors{Segments: map[string]int64{}, LargeSegments: map[string]int64{}}
+	original, err := NewGenerationStores(&generationFlagStorage{}, &generationRuleBasedStorage{}, &generationSegmentStorage{}, &generationLargeSegmentStorage{}, cursors, 0, nil)
+	require.NoError(t, err)
+
+	snapshotter := &generationSnapshotterStub{}
+	derived := original.WithSnapshotter(snapshotter).WithFlagSpecVersion("1.3")
+	assert.Same(t, snapshotter, derived.Snapshotter())
+	assert.Equal(t, "1.3", derived.FlagSpecVersion())
+	assert.Nil(t, original.Snapshotter())
+	assert.Empty(t, original.FlagSpecVersion())
+}
+
+func TestIncrementalCommitReplacesDestinationBucketWithNestedBucket(t *testing.T) {
+	path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+	destination, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
+		_, err := tx.Bucket([]byte("flags")).CreateBucket([]byte("nested"))
+		return err
+	}))
+	require.NoError(t, destination.Discard())
+
+	persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+	require.NoError(t, persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(7, 43)))
+	assert.Equal(t, "new", readBoltContents(t, path)["flags"]["split-a"])
+}
+
+func TestSyncParentDirectoryReportsMissingDirectory(t *testing.T) {
+	err := syncParentDirectory(filepath.Join(t.TempDir(), "missing", "db"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "opening destination parent directory")
+}
+
+// cancelAfterContext reports cancellation from its limit-th Err call on, so every ctx check in a commit is reached.
+type cancelAfterContext struct {
+	context.Context
+	checks, limit int
+}
+
+func (c *cancelAfterContext) Err() error {
+	c.checks++
+	if c.checks > c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t *testing.T) {
+	for limit := 0; limit < 40; limit++ {
+		path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+		ctx := &cancelAfterContext{Context: context.Background(), limit: limit}
+
+		err := persistence.CommitIncremental(ctx, path, incrementalCommitManifest(7, 43))
+		flags := readBoltContents(t, path)["flags"]["split-a"]
+		manifest := readCommittedManifest(t, path)
+		if err == nil {
+			require.Equal(t, "new", flags, "limit %d", limit)
+			require.Equal(t, uint64(7), manifest.Generation, "limit %d", limit)
+			continue
+		}
+		require.ErrorIs(t, err, context.Canceled, "limit %d", limit)
+		if errors.Is(err, ErrCandidatePersistenceStale) {
+			continue
+		}
+		require.Equal(t, "current", flags, "limit %d: a cancelled commit before mutation must not change the destination", limit)
+		require.Equal(t, uint64(6), manifest.Generation, "limit %d", limit)
+	}
+}
+
+func TestCommitCancellationAtEveryCheckNeverCorruptsDestination(t *testing.T) {
+	for limit := 0; limit < 40; limit++ {
+		path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+		ctx := &cancelAfterContext{Context: context.Background(), limit: limit}
+
+		err := persistence.Commit(ctx, path)
+		flags := readBoltContents(t, path)["flags"]["split-a"]
+		if err == nil {
+			require.Equal(t, "new", flags, "limit %d", limit)
+			continue
+		}
+		require.Contains(t, []string{"current", "new"}, flags, "limit %d", limit)
+	}
 }
