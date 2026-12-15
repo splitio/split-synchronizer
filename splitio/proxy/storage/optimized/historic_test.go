@@ -228,6 +228,25 @@ func TestHistoricSplitStorage(t *testing.T) {
 
 }
 
+func TestHistoricReplaceHistorySortsAndDetachesViews(t *testing.T) {
+	views := []FeatureView{
+		{Name: "new", Active: true, LastUpdated: 20, FlagSets: []FlagSetView{{Name: "new-set", Active: true, LastUpdated: 20}}},
+		{Name: "old", Active: true, LastUpdated: 10, FlagSets: []FlagSetView{{Name: "old-set", Active: true, LastUpdated: 10}}},
+	}
+	var historic HistoricChangesImpl
+	historic.ReplaceHistory(views)
+
+	views[0].Name = "mutated"
+	views[0].FlagSets[0].Name = "mutated-set"
+	exported := historic.Export()
+	assert.Equal(t, []string{"old", "new"}, []string{exported[0].Name, exported[1].Name})
+	assert.Equal(t, "new-set", exported[1].FlagSets[0].Name)
+	assert.Positive(t, historic.SizeBytes())
+
+	exported[1].FlagSets[0].Name = "exported-mutation"
+	assert.Equal(t, "new-set", historic.GetUpdatedSince(-1, nil)[1].FlagSets[0].Name)
+}
+
 // -- code below is for benchmarking random access using hashsets (map[string]struct{}) vs sorted slices + binary search
 
 func setupRandomData(flagsetLength int, flagsetCount int, splits int, flagSetsPerSplitMax int, userSets int) benchmarkDataSlices {
