@@ -41,6 +41,7 @@ func TestSegmentRestoreCursorFailuresAndStaleUpdates(t *testing.T) {
 
 func TestApplyRestoreCursorsValidationAndRollback(t *testing.T) {
 	require.NoError(t, ApplyRestoreCursors(nil, nil, nil, -1, -1, nil))
+	require.Error(t, ApplyRestoreCursors(nil, nil, nil, 1, -1, nil))
 	require.Error(t, ApplyRestoreCursors(&SplitChangesCollection{collection: &nonBoltCollection{}}, nil, nil, 1, -1, nil))
 
 	db, err := NewBoltWrapper(BoltInMemoryMode, nil)
@@ -54,6 +55,45 @@ func TestApplyRestoreCursorsValidationAndRollback(t *testing.T) {
 	require.Error(t, ApplyRestoreCursors(splits, &RBChangesCollection{collection: &nonBoltCollection{}}, segments, -1, 2, nil))
 	require.Error(t, ApplyRestoreCursors(splits, rules, nil, -1, -1, map[string]int64{"seg": 3}))
 	require.ErrorIs(t, ApplyRestoreCursors(splits, rules, segments, -1, -1, map[string]int64{"missing": 3}), ErrorKeyNotFound)
+}
+
+func TestApplyRestoreCursorsDoesNotRequireUnusedSplitCollection(t *testing.T) {
+	tests := []struct {
+		name        string
+		ruleCursor  int64
+		segmentCN   map[string]int64
+		nonBoltFlag bool
+	}{
+		{name: "rule only with nil splits", ruleCursor: 11},
+		{name: "segment only with nil splits", segmentCN: map[string]int64{"seg": 12}},
+		{name: "rule only with unused non Bolt splits", ruleCursor: 11, nonBoltFlag: true},
+		{name: "segment only with unused non Bolt splits", segmentCN: map[string]int64{"seg": 12}, nonBoltFlag: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			rules := NewRBChangesCollection(db, logging.NewLogger(nil))
+			segments := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+			require.NoError(t, segments.Update("seg", set.NewSet("key"), set.NewSet(), 1))
+			var splits *SplitChangesCollection
+			if test.nonBoltFlag {
+				splits = &SplitChangesCollection{collection: &nonBoltCollection{}}
+			}
+
+			require.NotPanics(t, func() {
+				err = ApplyRestoreCursors(splits, rules, segments, -1, test.ruleCursor, test.segmentCN)
+			})
+			require.NoError(t, err)
+			if test.ruleCursor >= 0 {
+				assert.Equal(t, test.ruleCursor, rules.ChangeNumber())
+			}
+			for name, cn := range test.segmentCN {
+				assert.Equal(t, cn, segments.ChangeNumber(name))
+			}
+		})
+	}
 }
 
 func TestApplyRestoreCursorsCommitsEveryCollection(t *testing.T) {

@@ -265,21 +265,38 @@ func ApplyRestoreCursors(
 	if flagCursor < 0 && ruleCursor < 0 && len(segmentCursors) == 0 {
 		return nil
 	}
-	flagWrapper, ok := splits.collection.(*BoltDBCollectionWrapper)
-	if !ok {
-		return errors.New("restoring feature flag cursor requires a Bolt collection")
+	var db DBWrapper
+	var flagWrapper *BoltDBCollectionWrapper
+	if flagCursor >= 0 {
+		if splits == nil {
+			return errors.New("restoring feature flag cursor requires a Bolt collection")
+		}
+		var ok bool
+		if flagWrapper, ok = splits.collection.(*BoltDBCollectionWrapper); !ok {
+			return errors.New("restoring feature flag cursor requires a Bolt collection")
+		}
+		db = flagWrapper.db
 	}
 	var ruleWrapper *BoltDBCollectionWrapper
 	if ruleCursor >= 0 {
 		if rbs == nil {
 			return errors.New("restoring rule-based segment cursor requires a Bolt collection")
 		}
+		var ok bool
 		if ruleWrapper, ok = rbs.collection.(*BoltDBCollectionWrapper); !ok {
 			return errors.New("restoring rule-based segment cursor requires a Bolt collection")
 		}
+		if db == nil {
+			db = ruleWrapper.db
+		}
 	}
-	if len(segmentCursors) > 0 && segs == nil {
-		return errors.New("segment collection does not support restore")
+	if len(segmentCursors) > 0 {
+		if segs == nil {
+			return errors.New("segment collection does not support restore")
+		}
+		if db == nil {
+			db = segs.db
+		}
 	}
 
 	names := make([]string, 0, len(segmentCursors))
@@ -303,7 +320,6 @@ func ApplyRestoreCursors(
 		defer segs.writeMutex.Unlock()
 	}
 
-	db := flagWrapper.db
 	db.Lock()
 	err := db.Update(func(tx *bolt.Tx) error {
 		if flagCursor >= 0 {

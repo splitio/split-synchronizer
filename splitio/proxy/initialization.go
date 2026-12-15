@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/admin"
@@ -50,6 +51,21 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 // afterRestoreHook is a test seam, nil in production. It is called after the Redis cursors are applied and before
 // the Redis state writer is set up.
 var afterRestoreHook func(*storage.ProxySplitStorageImpl)
+
+// ManagerImpl.Start logs the first SyncAll error. Its pushStatusWatcher discards later reconciliation errors.
+type reconciliationLoggingSynchronizer struct {
+	synchronizer.Synchronizer
+	logger  logging.LoggerInterface
+	started atomic.Bool
+}
+
+func (s *reconciliationLoggingSynchronizer) SyncAll() error {
+	err := s.Synchronizer.SyncAll()
+	if !s.started.CompareAndSwap(false, true) && err != nil {
+		s.logger.Error("error performing syncAll reconciliation: ", err)
+	}
+	return err
+}
 
 // redisClusterRequested mirrors the choice made by common.ParseRedisOptions: Sentinel wins over cluster mode, and the
 // cluster nodes setting is ignored unless cluster mode is on.
@@ -336,10 +352,11 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	// Creating Synchronizer for tasks
 	sync := ssync.NewSynchronizer(*advanced, stasks, workers, logger, nil, []tasks.Task{telemetryConfigTask, telemetryUsageTask, telemetryKeysClientSideTask, telemetryKeysServerSideTask})
+	managedSync := &reconciliationLoggingSynchronizer{Synchronizer: sync, logger: logger}
 
 	mstatus := make(chan int, 1)
 	syncManager, err := synchronizer.NewSynchronizerManager(
-		sync,
+		managedSync,
 		logger,
 		*advanced,
 		splitAPI.AuthClient,
