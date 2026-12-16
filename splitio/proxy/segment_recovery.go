@@ -97,6 +97,11 @@ func fetchFullSegmentRepair(ctx context.Context, name string, fetcher service.Se
 	return nil, 0, errors.New("segment repair page budget exhausted")
 }
 
+var (
+	errSegmentRepairInFlight = errors.New("segment repair is already in flight")
+	errSegmentRepairPending  = errors.New("segment remains pending after repair")
+)
+
 // SegmentRecovery serializes full repairs per name and owns the independent online maintenance lifecycle.
 type SegmentRecovery struct {
 	storage  *storage.ProxySegmentStorageImpl
@@ -111,6 +116,8 @@ type SegmentRecovery struct {
 	lifecycleCancel context.CancelFunc
 	done            chan struct{}
 	stopOnce        sync.Once
+	stopping        bool
+	repairs         sync.WaitGroup
 }
 
 func newSegmentRecovery(storage *storage.ProxySegmentStorageImpl, fetcher service.SegmentFetcher, logger logging.LoggerInterface, interval time.Duration) *SegmentRecovery {
@@ -123,27 +130,46 @@ func newSegmentRecovery(storage *storage.ProxySegmentStorageImpl, fetcher servic
 
 func (r *SegmentRecovery) Done() <-chan struct{} { return r.lifecycle.Done() }
 
-// Repair runs one full repair, or returns while another trigger owns the same segment's in-flight attempt.
+// Repair runs one full repair and rejects a competing trigger instead of certifying another owner's in-flight work.
 func (r *SegmentRecovery) Repair(ctx context.Context, name string) error {
 	r.mu.Lock()
+	if r.stopping || r.lifecycle.Err() != nil {
+		r.mu.Unlock()
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return err
+	}
 	if r.inFlight[name] {
 		r.mu.Unlock()
-		return nil
+		return errSegmentRepairInFlight
 	}
 	r.inFlight[name] = true
+	r.repairs.Add(1)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		delete(r.inFlight, name)
 		r.mu.Unlock()
+		r.repairs.Done()
 	}()
 
 	generation, pending, _, _ := r.storage.SegmentIntegrity(name)
 	if !pending {
 		return nil
 	}
-	active, floor, err := fetchFullSegmentRepair(ctx, name, r.fetcher)
+	repairCtx, cancel := context.WithCancel(ctx)
+	stopCancellation := context.AfterFunc(r.lifecycle, cancel)
+	defer func() {
+		stopCancellation()
+		cancel()
+	}()
+	active, floor, err := fetchFullSegmentRepair(repairCtx, name, r.fetcher)
 	if err != nil {
+		return err
+	}
+	if err := repairCtx.Err(); err != nil {
 		return err
 	}
 	return r.storage.ReplaceRecovered(name, active, floor, generation)
@@ -165,7 +191,7 @@ func (r *SegmentRecovery) run(ctx context.Context, clearCaps func() error) {
 // Start begins one independent maintenance loop. It never runs offline because initialization creates it online only.
 func (r *SegmentRecovery) Start(_ context.Context, clearCaps func() error) {
 	r.mu.Lock()
-	if r.cancel != nil {
+	if r.stopping || r.cancel != nil {
 		r.mu.Unlock()
 		return
 	}
@@ -192,8 +218,9 @@ func (r *SegmentRecovery) Start(_ context.Context, clearCaps func() error) {
 // Stop cancels and joins in-flight repair before the runtime releases Bolt.
 func (r *SegmentRecovery) Stop() {
 	r.stopOnce.Do(func() {
-		r.lifecycleCancel()
 		r.mu.Lock()
+		r.stopping = true
+		r.lifecycleCancel()
 		cancel := r.cancel
 		done := r.done
 		r.mu.Unlock()
@@ -203,5 +230,33 @@ func (r *SegmentRecovery) Stop() {
 		if done != nil {
 			<-done
 		}
+		r.repairs.Wait()
 	})
+}
+
+// recoverySegmentFetcher routes only pending names through validated full repair. Healthy fetches retain the ordinary
+// commons cursor path; a committed repair becomes one terminal no-change page for the internal updater.
+type recoverySegmentFetcher struct {
+	wrapped  service.SegmentFetcher
+	storage  *storage.ProxySegmentStorageImpl
+	recovery *SegmentRecovery
+}
+
+func (f *recoverySegmentFetcher) Fetch(name string, params *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+	_, pending, _, _ := f.storage.SegmentIntegrity(name)
+	if !pending {
+		return f.wrapped.Fetch(name, params)
+	}
+	if err := f.recovery.Repair(f.recovery.lifecycle, name); err != nil {
+		return nil, err
+	}
+	_, pending, _, _ = f.storage.SegmentIntegrity(name)
+	if pending {
+		return nil, errSegmentRepairPending
+	}
+	cursor, err := f.storage.ChangeNumber(name)
+	if err != nil {
+		return nil, err
+	}
+	return &dtos.SegmentChangesDTO{Name: name, Since: cursor, Till: cursor, Added: []string{}, Removed: []string{}}, nil
 }

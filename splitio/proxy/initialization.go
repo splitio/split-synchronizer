@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -64,11 +65,45 @@ type reconciliationLoggingSynchronizer struct {
 type recoveryAwareManager struct {
 	synchronizer.Manager
 	recovery *SegmentRecovery
+
+	admissionMu sync.Mutex
+	stopping    bool
+	starts      sync.WaitGroup
+	callbacks   sync.WaitGroup
 }
 
+func (m *recoveryAwareManager) admitStart() bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	if m.stopping {
+		return false
+	}
+	m.starts.Add(1)
+	return true
+}
+
+func (m *recoveryAwareManager) startDone() { m.starts.Done() }
+
+func (m *recoveryAwareManager) admitCallback() bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	if m.stopping {
+		return false
+	}
+	m.callbacks.Add(1)
+	return true
+}
+
+func (m *recoveryAwareManager) callbackDone() { m.callbacks.Done() }
+
 func (m *recoveryAwareManager) Stop() {
-	m.Manager.Stop()
+	m.admissionMu.Lock()
+	m.stopping = true
+	m.admissionMu.Unlock()
 	m.recovery.Stop()
+	m.Manager.Stop()
+	m.starts.Wait()
+	m.callbacks.Wait()
 }
 
 func (s *reconciliationLoggingSynchronizer) SyncAll() error {
@@ -352,10 +387,13 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		logger,
 		nil)
 
+	recovery := newSegmentRecovery(segmentStorage, validatedSegments, logger, time.Duration(cfg.Sync.SegmentRefreshRateMs)*time.Millisecond)
+	recoverySegments := &recoverySegmentFetcher{wrapped: splitAPI.SegmentFetcher, storage: segmentStorage, recovery: recovery}
+
 	// setup feature flags, segments & local telemetry API interactions
 	workers := synchronizer.Workers{
 		SplitUpdater: caching.NewCacheAwareSplitSync(splitStorage, ruleBasedStorage, splitAPI.SplitFetcher, logger, localTelemetryStorage, httpCache, appMonitor, flagSetsFilter, advanced.FlagsSpecVersion, ruleBuilder),
-		SegmentUpdater: caching.NewCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, splitAPI.SegmentFetcher, logger, localTelemetryStorage, httpCache,
+		SegmentUpdater: caching.NewCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, recoverySegments, logger, localTelemetryStorage, httpCache,
 			appMonitor),
 		TelemetryRecorder: telemetry.NewTelemetrySynchronizer(localTelemetryStorage, telemetryRecorder, splitStorage, segmentStorage, logger,
 			metadata, localTelemetryStorage),
@@ -366,7 +404,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	stasks := synchronizer.SplitTasks{
 		SplitSyncTask: tasks.NewFetchSplitsTask(workers.SplitUpdater, int(cfg.Sync.SplitRefreshRateMs/1000), logger),
 		SegmentSyncTask: tasks.NewFetchSegmentsTask(
-			caching.NewCacheAwareSegmentSyncForPolling(splitStorage, segmentStorage, ruleBasedStorage, splitAPI.SegmentFetcher, logger, localTelemetryStorage, httpCache, appMonitor),
+			caching.NewCacheAwareSegmentSyncForPolling(splitStorage, segmentStorage, ruleBasedStorage, recoverySegments, logger, localTelemetryStorage, httpCache, appMonitor),
 			int(cfg.Sync.SegmentRefreshRateMs/1000), advanced.SegmentWorkers, advanced.SegmentQueueSize, logger, appMonitor,
 		),
 		TelemetrySyncTask:        tasks.NewRecordTelemetryTask(workers.TelemetryRecorder, int(cfg.Sync.Advanced.InternalMetricsRateMs), logger),
@@ -396,7 +434,6 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
 	}
-	recovery := newSegmentRecovery(segmentStorage, validatedSegments, logger, time.Duration(cfg.Sync.SegmentRefreshRateMs)*time.Millisecond)
 	var syncManager synchronizer.Manager = &recoveryAwareManager{Manager: baseSyncManager, recovery: recovery}
 	// An error return after the sync tasks start must stop them before the deferred boot db discard runs (defers run
 	// last in first out), otherwise they keep writing into a closed db. Stop is a no-op if the manager never ran.
@@ -888,30 +925,112 @@ func coldStartBackoff(attempt int) time.Duration {
 	return d
 }
 
+type syncAttemptResult uint8
+
+const (
+	syncAttemptFailed syncAttemptResult = iota
+	syncAttemptReady
+	syncAttemptStopped
+)
+
 func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func(), stop ...<-chan struct{}) error {
-	attemptInit := func() bool {
-		go m.Start()
-		status := <-mstatus
-		switch status {
-		case synchronizer.Ready:
-			onReady()
+	stopCh := stopChannel(stop)
+	admission, _ := m.(interface {
+		admitStart() bool
+		startDone()
+		admitCallback() bool
+		callbackDone()
+	})
+	admitStart := func() bool { return true }
+	startDone := func() {}
+	admitCallback := func() bool { return true }
+	callbackDone := func() {}
+	if admission != nil {
+		admitStart = admission.admitStart
+		startDone = admission.startDone
+		admitCallback = admission.admitCallback
+		callbackDone = admission.callbackDone
+	}
+	stopped := func() bool {
+		select {
+		case <-stopCh:
 			return true
-		case synchronizer.Error:
+		default:
 			return false
 		}
-		return false // should not reach here TODO:LOG!
 	}
 
-	if attemptInit() { // succeeeded at first try
+	var starts sync.WaitGroup
+	var callbacks sync.WaitGroup
+	attemptInit := func() syncAttemptResult {
+		if stopped() || !admitStart() {
+			return syncAttemptStopped
+		}
+		starts.Add(1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer starts.Done()
+			defer startDone()
+			m.Start()
+		}()
+
+		handleStatus := func(status int) syncAttemptResult {
+			if status != synchronizer.Ready {
+				<-done // Error is sent before Manager.Start finishes its failed-attempt teardown.
+				return syncAttemptFailed
+			}
+			if stopped() || !admitCallback() {
+				<-done
+				return syncAttemptStopped
+			}
+			callbacks.Add(1)
+			func() {
+				defer callbacks.Done()
+				defer callbackDone()
+				onReady()
+			}()
+			return syncAttemptReady
+		}
+
+		select {
+		case status := <-mstatus:
+			return handleStatus(status)
+		case <-done:
+			// A manager can return without a status when its lifecycle rejects a duplicate Start. Prefer a status
+			// already buffered by a normal return, but never wait forever when no status was published.
+			select {
+			case status := <-mstatus:
+				return handleStatus(status)
+			default:
+				return syncAttemptFailed
+			}
+		case <-stopCh:
+			<-done
+			return syncAttemptStopped
+		}
+	}
+
+	initial := attemptInit()
+	if initial == syncAttemptReady {
 		return nil
+	}
+	if initial == syncAttemptStopped {
+		if haveLocalState {
+			return errRetrying
+		}
+		return errUnrecoverable
 	}
 
 	if !haveLocalState {
-		// A failed sync manager resets its lifecycle, so the same manager can start again.
+		// A failed sync manager resets its lifecycle, so the same manager can start again only after Start returned.
 		for attempt := 1; attempt < coldStartMaxAttempts; attempt++ {
 			coldStartSleep(coldStartBackoff(attempt))
-			if attemptInit() {
+			switch attemptInit() {
+			case syncAttemptReady:
 				return nil
+			case syncAttemptStopped:
+				return errUnrecoverable
 			}
 		}
 		return errUnrecoverable
@@ -919,19 +1038,26 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 
 	go func() {
 		boff := backoff.New(2, 10*time.Minute)
-		for !attemptInit() {
+		for {
+			switch attemptInit() {
+			case syncAttemptReady, syncAttemptStopped:
+				starts.Wait()
+				callbacks.Wait()
+				return
+			}
 			timer := time.NewTimer(boff.Next())
 			select {
 			case <-timer.C:
-			case <-stopChannel(stop):
+			case <-stopCh:
 				timer.Stop()
+				starts.Wait()
+				callbacks.Wait()
 				return
 			}
 		}
 	}()
 
 	return errRetrying
-
 }
 
 func stopChannel(stop []<-chan struct{}) <-chan struct{} {

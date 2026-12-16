@@ -4705,38 +4705,149 @@ func (l *wtLogger) ftErrors() []string {
 	return append([]string(nil), l.errors...)
 }
 
+type ftPhaseClient struct {
+	Client
+	phase atomic.Int32
+
+	startupPurgeReads atomic.Int32
+	startupPurgeDone  chan struct{}
+	startupPurgeOnce  sync.Once
+
+	liveEntered   chan struct{}
+	pauseAck      chan struct{}
+	liveAttempts  atomic.Int32
+	liveThreeDone chan struct{}
+	liveThreeOnce sync.Once
+	liveMu        sync.Mutex
+	liveErrors    []error
+
+	earlyWrite        chan struct{}
+	releaseEarlyWrite chan struct{}
+	earlyOnce         sync.Once
+}
+
+func (c *ftPhaseClient) Get(key string) (string, error) {
+	value, err := c.Client.Get(key)
+	if c.phase.Load() == 0 && c.startupPurgeReads.Add(1) == 2 {
+		c.startupPurgeOnce.Do(func() { close(c.startupPurgeDone) })
+	}
+	return value, err
+}
+
+func (c *ftPhaseClient) Eval(script string, keys []string, args ...interface{}) error {
+	writeScript := script == FlagScript || script == RuleBasedSegmentScript || script == SegmentScript
+	if c.phase.Load() == 1 && writeScript {
+		attempt := c.liveAttempts.Add(1)
+		if attempt == 1 {
+			close(c.liveEntered)
+			<-c.pauseAck
+		}
+		err := c.Client.Eval(script, keys, args...)
+		c.liveMu.Lock()
+		c.liveErrors = append(c.liveErrors, err)
+		c.liveMu.Unlock()
+		if attempt == 3 {
+			c.liveThreeOnce.Do(func() { close(c.liveThreeDone) })
+		}
+		return err
+	}
+	if c.phase.Load() == 2 {
+		err := c.Client.Eval(script, keys, args...)
+		if err == nil && writeScript {
+			c.earlyOnce.Do(func() {
+				close(c.earlyWrite)
+				<-c.releaseEarlyWrite
+			})
+		}
+		return err
+	}
+	return c.Client.Eval(script, keys, args...)
+}
+
+func (c *ftPhaseClient) errors() []error {
+	c.liveMu.Lock()
+	defer c.liveMu.Unlock()
+	return append([]error(nil), c.liveErrors...)
+}
+
+type ftBarrierSource struct {
+	*ftSource
+	recoveryEntered chan struct{}
+	releaseRecovery chan struct{}
+	recoveryOnce    sync.Once
+}
+
+func (s *ftBarrierSource) Flags() ([]dtos.SplitDTO, int64, error) {
+	flags, cn, err := s.ftSource.Flags()
+	if s.ftSource.flagCall.Load() == 2 {
+		s.recoveryOnce.Do(func() {
+			close(s.recoveryEntered)
+			<-s.releaseRecovery
+		})
+	}
+	return flags, cn, err
+}
+
+func ftRelease(channel chan struct{}) {
+	select {
+	case <-channel:
+	default:
+		close(channel)
+	}
+}
+
+func ftWaitPhase(t *testing.T, what string, channel <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-channel:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 // (1) CLIENT PAUSE longer than the writer's call timeout while it writes.
 func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	srv := ftStartRedis(t)
 	log := &wtLogger{}
 	w, _, _ := ftWriter(t, srv, "ftpause", ftOpts(), log)
+	client := &ftPhaseClient{
+		Client: w.client, startupPurgeDone: make(chan struct{}), liveEntered: make(chan struct{}), pauseAck: make(chan struct{}),
+		liveThreeDone: make(chan struct{}), earlyWrite: make(chan struct{}), releaseEarlyWrite: make(chan struct{}),
+	}
+	w.client = client
+	source := &ftBarrierSource{ftSource: &ftSource{flagsCn: 1}, recoveryEntered: make(chan struct{}), releaseRecovery: make(chan struct{})}
+	t.Cleanup(func() {
+		_ = srv.admin.Do(context.Background(), "CLIENT", "UNPAUSE").Err()
+		ftRelease(client.pauseAck)
+		ftRelease(client.releaseEarlyWrite)
+		ftRelease(source.releaseRecovery)
+	})
 
 	const segCount, keysPer = 5, 3000
-	src := &ftSource{flagsCn: 1}
+	src := source.ftSource
 	var names []string
 	for j := 0; j < segCount; j++ {
 		names = append(names, fmt.Sprintf("seg%d", j))
 		src.segs = append(src.segs, ftSeg(names[j], 0, keysPer, 1))
 	}
 	src.flags = []dtos.SplitDTO{wtFlag("f1", 1, "ACTIVE")}
-	require.NoError(t, w.Start(src))
+	require.NoError(t, w.Start(source))
+	ftWaitPhase(t, "both startup purge count reads", client.startupPurgeDone)
 	ftEventually(t, "initial resync", 15*time.Second, func() bool {
 		s := w.Status()
-		return src.passes.Load() >= 1 && s.Healthy && s.PendingChanges == 0
+		return src.passes.Load() == 1 && s.Healthy && s.PendingChanges == 0
 	})
 	require.Zero(t, w.Status().DroppedChanges)
 	baseErrors := len(log.ftErrors())
 
-	// pause 6 s with a 1 s call timeout and 3 attempts per call: the first change alone cannot get through
-	pause := 6 * time.Second
-	require.NoError(t, srv.admin.Do(context.Background(), "CLIENT", "PAUSE", strconv.Itoa(int(pause.Milliseconds())), "ALL").Err())
-	pausedAt := time.Now()
+	client.phase.Store(1)
 	src.mu.Lock()
 	src.flagsCn = 2
 	src.flags = []dtos.SplitDTO{wtFlag("f1", 2, "ACTIVE")}
 	for j := range src.segs {
 		src.segs[j] = ftSeg(names[j], 0, 2*keysPer, 2)
 	}
+	src.segs[0].Active["source-only-member"] = 2
 	src.mu.Unlock()
 	for j := 0; j < segCount; j++ {
 		add := make([]string, 0, keysPer)
@@ -4747,49 +4858,51 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	}
 	w.PutFlags([]dtos.SplitDTO{wtFlag("f1", 2, "ACTIVE")}, nil, 2)
 
-	var sawUnhealthy bool
-	var passesAtDrop int64
-	var stickyViolations, samples int
-	var maxErrs int
-	deadline := time.Now().Add(25 * time.Second)
-	for {
-		require.True(t, time.Now().Before(deadline), "no clean resync within 25 s; status=%+v", w.Status())
+	ftWaitPhase(t, "the first live EVAL barrier", client.liveEntered)
+	const pause = 30 * time.Second
+	require.NoError(t, srv.admin.Do(context.Background(), "CLIENT", "PAUSE", strconv.Itoa(int(pause.Milliseconds())), "WRITE").Err())
+	close(client.pauseAck)
+	ftWaitPhase(t, "three real timed-out EVAL attempts", client.liveThreeDone)
+	ftEventually(t, "exactly one dropped live change", 5*time.Second, func() bool { return w.Status().DroppedChanges == 1 })
+	assert.Equal(t, int32(3), client.liveAttempts.Load())
+	for _, err := range client.errors() {
+		require.Error(t, err)
+		var netErr net.Error
+		assert.True(t, errors.As(err, &netErr) && netErr.Timeout(), "the actual EVAL attempt must time out: %v", err)
+	}
+	assert.False(t, w.Status().Healthy)
+
+	// The drop alone schedules recovery. Hold it before its first Redis write and prove that health remains closed.
+	ftWaitPhase(t, "automatic resync before its first write", source.recoveryEntered)
+	assert.False(t, w.Status().Healthy)
+	client.phase.Store(2)
+	require.NoError(t, srv.admin.Do(context.Background(), "CLIENT", "UNPAUSE").Err())
+	close(source.releaseRecovery)
+
+	// Hold again after a real early resync write. A partial rewrite is not a clean resync and must not reopen health.
+	ftWaitPhase(t, "an early successful resync write", client.earlyWrite)
+	assert.False(t, w.Status().Healthy)
+	assert.Equal(t, int64(1), w.Status().DroppedChanges)
+	close(client.releaseEarlyWrite)
+
+	ftEventually(t, "automatic resync and queued-write convergence", 20*time.Second, func() bool {
 		s := w.Status()
-		samples++
-		if n := len(log.ftErrors()) - baseErrors; n > maxErrs {
-			maxErrs = n
-		}
-		if !sawUnhealthy && !s.Healthy {
-			passesAtDrop = src.passes.Load()
-			sawUnhealthy = true
-		}
-		if sawUnhealthy && s.Healthy && src.passes.Load() == passesAtDrop {
-			stickyViolations++
-		}
-		if sawUnhealthy && s.Healthy && s.PendingChanges == 0 && src.passes.Load() > passesAtDrop && time.Since(pausedAt) > pause {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return src.passes.Load() == 2 && s.Healthy && s.PendingChanges == 0
+	})
 	status := w.Status()
+	assert.Equal(t, int64(1), status.DroppedChanges, "recovery must not duplicate the intended drop")
 	errLines := log.ftErrors()[baseErrors:]
-	t.Logf("pause=%s recovered after %s samples=%d status=%+v error_lines=%d", pause, time.Since(pausedAt).Round(time.Millisecond), samples, status, len(errLines))
-	for i, l := range errLines {
+	t.Logf("pause=%s attempts=%d status=%+v error_lines=%d", pause, client.liveAttempts.Load(), status, len(errLines))
+	for i, line := range errLines {
 		if i < 6 {
-			t.Logf("error[%d]: %.220s", i, l)
+			t.Logf("error[%d]: %.220s", i, line)
 		}
 	}
-	assert.True(t, sawUnhealthy, "status never turned unhealthy during the pause")
-	assert.Zero(t, stickyViolations, "Healthy turned true before a clean resync completed")
-	assert.GreaterOrEqual(t, status.DroppedChanges, int64(1), "a change must have been dropped and accounted")
-	assert.LessOrEqual(t, status.DroppedChanges, int64(segCount+1))
-	// bounded logs: far fewer error lines than the %d keys that were in flight, and no line dumps entity names
 	assert.LessOrEqual(t, len(errLines), 30, "error log flood")
-	for _, l := range errLines {
-		assert.Less(t, len(l), 1500, "an error line is suspiciously long: %.200s", l)
+	for _, line := range errLines {
+		assert.Less(t, len(line), 1500, "an error line is suspiciously long: %.200s", line)
 	}
 
-	// consistency restored: the cursors and the member counts in Redis equal the source
 	ctx := context.Background()
 	keys, err := NewKeys(w.client.Prefix(), "ft-key", "")
 	require.NoError(t, err)
@@ -4797,13 +4910,20 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	flagCursor, err := srv.admin.HGet(ctx, meta, keys.FlagCursorField()).Result()
 	require.NoError(t, err)
 	assert.Equal(t, "2", flagCursor)
-	for _, n := range names {
-		cursor, err := srv.admin.HGet(ctx, meta, keys.SegmentCursorField(n)).Result()
+	for i, name := range names {
+		cursor, err := srv.admin.HGet(ctx, meta, keys.SegmentCursorField(name)).Result()
 		require.NoError(t, err)
-		assert.Equal(t, "2", cursor, n)
-		card, err := srv.admin.ZCard(ctx, keys.SegmentActive(n)).Result()
+		assert.Equal(t, "2", cursor, name)
+		wantCount := int64(2 * keysPer)
+		if i == 0 {
+			wantCount++
+			score, err := srv.admin.ZScore(ctx, keys.SegmentActive(name), "source-only-member").Result()
+			require.NoError(t, err)
+			assert.Equal(t, float64(2), score, "the source-only member must arrive through the completed resync")
+		}
+		card, err := srv.admin.ZCard(ctx, keys.SegmentActive(name)).Result()
 		require.NoError(t, err)
-		assert.Equal(t, int64(2*keysPer), card, n)
+		assert.Equal(t, wantCount, card, name)
 	}
 }
 

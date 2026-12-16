@@ -1075,50 +1075,32 @@ redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
 return 1
 `
 
-// boundaryClockScript stores the Redis clock in the meta hash field probe, so the test can read it back.
-const boundaryClockScript = "\n" + luaPrelude + `redis.call('HSET', KEYS[1], 'probe', nowMs())
-return 1
-`
-
-func boundaryClock(t *testing.T, e *scriptEnv, meta string) int64 {
-	t.Helper()
-	require.Nil(t, e.client.Eval(boundaryClockScript, []string{meta}))
-	v, err := strconv.ParseInt(e.dump()[meta].Fields["probe"], 10, 64)
-	require.Nil(t, err)
-	return v
-}
-
-// PurgeScript expires a removal marker when its clock score is at or before now - retention (inclusive).
-// The markers sit exactly at the cutoff, one below it (expired) and one above it (kept, the retention+1 case).
-// The Redis clock is sampled before and after the purge; the attempt is repeated if the millisecond ticked, so the
-// cutoff the script uses is known exactly.
+// PurgeScript expires a removal marker when its clock score is at or before now - retention (inclusive). The test
+// rebinds only nowMs after the production prelude; the production purge body and its argument contract stay unchanged.
 func TestScriptPurgeRetentionBoundary(t *testing.T) {
 	e := newScriptEnv(t)
 	sk := e.keys.SegmentKeys("s")
 	meta := e.keys.Meta()
 	const retention = int64(1000)
-	for attempt := 0; ; attempt++ {
-		require.Less(t, attempt, 50, "the Redis clock ticked between the samples on every attempt")
-		e.wipe()
-		e.seedLease(testOwner, testToken)
-		t0 := boundaryClock(t, e, meta)
-		cutoff := t0 - retention
-		require.Nil(t, e.client.Eval(boundarySeedScript, []string{sk[2], sk[3]}, "at", cutoff))
-		require.Nil(t, e.client.Eval(boundarySeedScript, []string{sk[2], sk[3]}, "below", cutoff-1))
-		require.Nil(t, e.client.Eval(boundarySeedScript, []string{sk[2], sk[3]}, "above", cutoff+1))
-		require.Nil(t, e.client.Eval(PurgeScript, e.fenceKeys(append(slices.Clone(sk), e.keys.PurgeLast())), fenceArgs([]interface{}{testFp, retention, int64(100), int64(0)})))
-		if boundaryClock(t, e, meta) != t0 {
-			continue
-		}
-		d := e.dump()
-		assert.Equal(t, map[string]float64{"above": float64(cutoff + 1)}, d[sk[3]].Scores, "retention+1 is kept")
-		assert.Equal(t, map[string]float64{"above": 1}, d[sk[2]].Scores, "the markers at and below the cutoff left the index")
-		count, err := e.client.Get(e.keys.Unprefixed().PurgeLast())
-		require.NoError(t, err)
-		assert.Equal(t, "2", count, "the at-cutoff and below-cutoff markers were expired, counted in the purge count key")
-		assert.NotContains(t, d[meta].Fields, "purgeLast", "the count no longer grows the meta hash")
-		return
-	}
+	const now = int64(1700000000000)
+	purgeBody, found := strings.CutPrefix(PurgeScript, luaPrelude)
+	require.True(t, found, "the production purge must retain the verified Lua prelude")
+	fixedClockPurgeScript := luaPrelude + "local function nowMs() return " + strconv.FormatInt(now, 10) + " end\n" + purgeBody
+	cutoff := now - retention
+
+	e.seedLease(testOwner, testToken)
+	require.Nil(t, e.client.Eval(boundarySeedScript, []string{sk[2], sk[3]}, "at", cutoff))
+	require.Nil(t, e.client.Eval(boundarySeedScript, []string{sk[2], sk[3]}, "below", cutoff-1))
+	require.Nil(t, e.client.Eval(boundarySeedScript, []string{sk[2], sk[3]}, "above", cutoff+1))
+	require.Nil(t, e.client.Eval(fixedClockPurgeScript, e.fenceKeys(append(slices.Clone(sk), e.keys.PurgeLast())), fenceArgs([]interface{}{testFp, retention, int64(100), int64(0)})))
+
+	d := e.dump()
+	assert.Equal(t, map[string]float64{"above": float64(cutoff + 1)}, d[sk[3]].Scores, "retention+1 is kept")
+	assert.Equal(t, map[string]float64{"above": 1}, d[sk[2]].Scores, "the markers at and below the cutoff left the index")
+	count, err := e.client.Get(e.keys.Unprefixed().PurgeLast())
+	require.NoError(t, err)
+	assert.Equal(t, "2", count, "the at-cutoff and below-cutoff markers were expired, counted in the purge count key")
+	assert.NotContains(t, d[meta].Fields, "purgeLast", "the count no longer grows the meta hash")
 }
 
 // TestClassifyMisconfIsTransient checks that a MISCONF reply (Redis refuses writes after a failed background save) is

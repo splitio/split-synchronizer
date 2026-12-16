@@ -34,17 +34,18 @@ type ProxySegmentStorage interface {
 
 // ProxySegmentStorageImpl implements the ProxySegmentStorage interface
 type ProxySegmentStorageImpl struct {
-	logger         logging.LoggerInterface
-	nameCountCache *observability.ActiveSegmentTracker
-	db             persistent.SegmentChangesCollection
-	mysegments     optimized.MySegmentsCache
-	redis          atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
-	writeMtx       sync.Mutex                               // serializes each complete segment update across local state and Redis enqueue
-	tillCap        tillCaps
-	integrityMtx   sync.RWMutex
-	pending        map[string]bool
-	floors         map[string]int64
-	generation     uint64
+	logger               logging.LoggerInterface
+	nameCountCache       *observability.ActiveSegmentTracker
+	db                   persistent.SegmentChangesCollection
+	mysegments           optimized.MySegmentsCache
+	redis                atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
+	writeMtx             sync.Mutex                               // serializes each complete segment update across local state and Redis enqueue
+	tillCap              tillCaps
+	integrityMtx         sync.RWMutex
+	pending              map[string]bool
+	floors               map[string]int64
+	initializationFailed bool
+	generation           uint64
 }
 
 // CapServedTill holds the till served by ChangesSince for the segment at its committed cursor cn until lifted.
@@ -93,13 +94,14 @@ func NewProxySegmentStorage(db persistent.DBWrapper, logger logging.LoggerInterf
 		populateCachesFromDisk(cache, nameCountCache, disk, logger)
 	}
 	result := &ProxySegmentStorageImpl{
-		db:             disk,
-		mysegments:     cache,
-		logger:         logger,
-		nameCountCache: nameCountCache,
-		pending:        map[string]bool{},
-		floors:         map[string]int64{},
-		generation:     1,
+		db:                   disk,
+		mysegments:           cache,
+		logger:               logger,
+		nameCountCache:       nameCountCache,
+		pending:              map[string]bool{},
+		floors:               map[string]int64{},
+		initializationFailed: disk.InitializationError() != nil,
+		generation:           1,
 	}
 	for name, state := range disk.RecoveryStates() {
 		if state.Pending {
@@ -121,7 +123,7 @@ func NewProxySegmentStorage(db persistent.DBWrapper, logger logging.LoggerInterf
 func (s *ProxySegmentStorageImpl) IntegritySnapshot() (uint64, bool) {
 	s.integrityMtx.RLock()
 	defer s.integrityMtx.RUnlock()
-	return s.generation, len(s.pending) != 0
+	return s.generation, s.initializationFailed || len(s.pending) != 0
 }
 
 // SegmentIntegrity returns one request's checked generation, pending state and retained rebuild floor.
@@ -129,7 +131,7 @@ func (s *ProxySegmentStorageImpl) SegmentIntegrity(name string) (uint64, bool, i
 	s.integrityMtx.RLock()
 	defer s.integrityMtx.RUnlock()
 	floor, hasFloor := s.floors[name]
-	return s.generation, s.pending[name], floor, hasFloor
+	return s.generation, s.initializationFailed || s.pending[name], floor, hasFloor
 }
 
 func (s *ProxySegmentStorageImpl) IntegrityGeneration() uint64 {
@@ -157,7 +159,7 @@ func (s *ProxySegmentStorageImpl) PendingSegments() []string {
 // UnsafeSnapshot reports in-memory guards independently of Bolt, including failed durable clears.
 func (s *ProxySegmentStorageImpl) UnsafeSnapshot() bool {
 	s.integrityMtx.RLock()
-	unsafe := len(s.pending) != 0 || len(s.floors) != 0
+	unsafe := s.initializationFailed || len(s.pending) != 0 || len(s.floors) != 0
 	s.integrityMtx.RUnlock()
 	return unsafe || s.tillCap.any()
 }
@@ -336,6 +338,9 @@ func (s *ProxySegmentStorageImpl) Keys(segmentName string) *set.ThreadUnsafeSet 
 		if errors.Is(err, persistent.ErrorBucketNotFound) || errors.Is(err, persistent.ErrorKeyNotFound) {
 			s.logger.Error(fmt.Sprintf("segment %s not found. failed to fetch keys.", segmentName))
 		} else {
+			if errors.Is(err, persistent.ErrSegmentUnreadable) || errors.Is(err, persistent.ErrSegmentPending) {
+				s.markPending(segmentName)
+			}
 			s.logger.Error(fmt.Sprintf("unexpected error when fetching segment keys for '%s': %s", segmentName, err.Error()))
 		}
 		return toReturn
@@ -435,6 +440,9 @@ func (s *ProxySegmentStorageImpl) update(name string, toAdd *set.ThreadUnsafeSet
 func (s *ProxySegmentStorageImpl) CountRemovedKeys(segmentName string) int {
 	segment, err := s.db.Fetch(segmentName)
 	if err != nil {
+		if errors.Is(err, persistent.ErrSegmentUnreadable) || errors.Is(err, persistent.ErrSegmentPending) {
+			s.markPending(segmentName)
+		}
 		return 0
 	}
 

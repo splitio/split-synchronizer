@@ -10,6 +10,9 @@ import (
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestSegmentPersistentStorage(t *testing.T) {
@@ -635,4 +638,249 @@ func TestFailedSaveAsLeavesSegmentsTillUnchanged(t *testing.T) {
 	if cn := segmentC.ChangeNumber("s1"); cn != 5 {
 		t.Errorf("segmentsTill must stay at 5 after a failed SaveAs, got %d", cn)
 	}
+}
+
+type segmentCoverageDB struct {
+	DBWrapper
+	failUpdate bool
+	failViewAt int
+	views      int
+}
+
+func (d *segmentCoverageDB) Update(f func(*bolt.Tx) error) error {
+	if d.failUpdate {
+		return errors.New("injected update failure")
+	}
+	return d.DBWrapper.Update(f)
+}
+
+func (d *segmentCoverageDB) View(f func(*bolt.Tx) error) error {
+	d.views++
+	if d.failViewAt > 0 && d.views == d.failViewAt {
+		return errors.New("injected view failure")
+	}
+	return d.DBWrapper.View(f)
+}
+
+func TestFetchForRedisStateConsistentRecoveryBoundaries(t *testing.T) {
+	base, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = base.Discard() })
+	db := &segmentCoverageDB{DBWrapper: base}
+	collection := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+
+	_, _, _, err = collection.FetchForRedisState("missing")
+	assert.ErrorIs(t, err, ErrorBucketNotFound)
+	require.NoError(t, collection.Update("healthy", set.NewSet("key"), set.NewSet(), 10))
+	_, _, _, err = collection.FetchForRedisState("missing")
+	assert.ErrorIs(t, err, ErrorKeyNotFound)
+	item, cursor, state, err := collection.FetchForRedisState("healthy")
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), cursor)
+	assert.False(t, state.Pending)
+	assert.Equal(t, "key", item.Keys["key"].Name)
+
+	require.NoError(t, collection.MarkPending("healthy"))
+	item, _, state, err = collection.FetchForRedisState("healthy")
+	require.NoError(t, err)
+	assert.Nil(t, item)
+	assert.True(t, state.Pending)
+	require.NoError(t, collection.ReplaceRecovered(SegmentChangesItem{Name: "healthy", Keys: map[string]SegmentKey{}}, 20))
+	item, _, state, err = collection.FetchForRedisState("healthy")
+	require.NoError(t, err)
+	assert.Nil(t, item)
+	assert.True(t, state.HasFloor)
+}
+
+func TestFetchForRedisStateCorruptionAndMarkerFailure(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		corrupt    func(*bolt.Tx) error
+		failMarker bool
+	}{
+		{name: "segment record", corrupt: func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(segmentChangesCollectionName)).Put([]byte("s1"), []byte("not-gob"))
+		}},
+		{name: "recovery record", corrupt: func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(segmentRecoveryCollectionName)).Put([]byte("s1"), []byte("not-gob"))
+		}},
+		{name: "marker failure", failMarker: true, corrupt: func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(segmentChangesCollectionName)).Put([]byte("s1"), []byte("not-gob"))
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base, err := NewBoltWrapper(BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = base.Discard() })
+			db := &segmentCoverageDB{DBWrapper: base}
+			collection := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+			require.NoError(t, collection.Update("s1", set.NewSet("key"), set.NewSet(), 10))
+			require.NoError(t, db.Update(test.corrupt))
+			db.failUpdate = test.failMarker
+			item, _, state, err := collection.FetchForRedisState("s1")
+			assert.Nil(t, item)
+			assert.ErrorIs(t, err, ErrSegmentUnreadable)
+			assert.True(t, state.Pending)
+			if test.failMarker {
+				assert.Contains(t, err.Error(), "persisting pending marker")
+			}
+		})
+	}
+}
+
+func TestFetchForRedisStateReadsItemGuards(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		item  SegmentChangesItem
+		check func(*testing.T, SegmentRecoveryState)
+	}{
+		{name: "pending", item: SegmentChangesItem{Name: "s1", Pending: true, Keys: map[string]SegmentKey{}}, check: func(t *testing.T, state SegmentRecoveryState) {
+			assert.True(t, state.Pending)
+		}},
+		{name: "floor", item: SegmentChangesItem{Name: "s1", RebuildFloor: func() *int64 { v := int64(20); return &v }(), HasRebuildFloor: true, Keys: map[string]SegmentKey{}}, check: func(t *testing.T, state SegmentRecoveryState) {
+			assert.True(t, state.HasFloor)
+			assert.Equal(t, int64(20), state.Floor)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			collection := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+			raw, err := encodeItem(test.item)
+			require.NoError(t, err)
+			require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+				bucket, err := tx.CreateBucketIfNotExists([]byte(segmentChangesCollectionName))
+				if err != nil {
+					return err
+				}
+				return bucket.Put([]byte("s1"), raw)
+			}))
+			item, _, state, err := collection.FetchForRedisState("s1")
+			require.NoError(t, err)
+			assert.Nil(t, item)
+			test.check(t, state)
+		})
+	}
+}
+
+func TestMergeRecoveryStateRetainsMonotonicGuards(t *testing.T) {
+	state := mergeRecoveryState(SegmentRecoveryState{}, SegmentRecoveryState{HighWater: 10, HasCheckpoint: true, Pending: true})
+	assert.Equal(t, int64(10), state.HighWater)
+	assert.True(t, state.Pending)
+	state = mergeRecoveryState(state, SegmentRecoveryState{HighWater: 5, HasCheckpoint: true, Floor: 20, HasFloor: true})
+	assert.Equal(t, int64(10), state.HighWater)
+	assert.Equal(t, int64(20), state.Floor)
+	state = mergeRecoveryState(state, SegmentRecoveryState{HighWater: 30, HasCheckpoint: true, Floor: 10, HasFloor: true})
+	assert.Equal(t, int64(30), state.HighWater)
+	assert.Equal(t, int64(20), state.Floor)
+}
+
+func TestSegmentCollectionInitializationErrors(t *testing.T) {
+	for _, failViewAt := range []int{1, 2} {
+		base, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		db := &segmentCoverageDB{DBWrapper: base, failViewAt: failViewAt}
+		collection := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+		assert.Error(t, collection.InitializationError())
+		require.NoError(t, base.Discard())
+	}
+}
+
+func TestGuardedSnapshotterSafetyAndExports(t *testing.T) {
+	db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	guard := NewGuardedSnapshotter(db, func() bool { return false })
+	raw, err := guard.GetRawSnapshot()
+	require.NoError(t, err)
+	assert.NotEmpty(t, raw)
+	raw, id, err := guard.GetRawSnapshotWithContentID("1.3", nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, raw)
+	assert.Len(t, id, 64)
+
+	guard.memoryUnsafe = func() bool { return true }
+	_, err = guard.GetRawSnapshot()
+	assert.ErrorIs(t, err, ErrSnapshotUnsafe)
+	_, _, err = guard.GetRawSnapshotWithContentID("1.3", nil)
+	assert.ErrorIs(t, err, ErrSnapshotUnsafe)
+}
+
+func TestGuardedSnapshotterRejectsUnsafeMetadata(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		write func(*bolt.Tx) error
+	}{
+		{name: "flag cap", write: func(tx *bolt.Tx) error {
+			bucket, err := tx.CreateBucketIfNotExists([]byte(splitChangesCollectionName + cursorMetadataSuffix))
+			if err != nil {
+				return err
+			}
+			return bucket.Put([]byte(servedTillCapField), []byte{1})
+		}},
+		{name: "rule cap", write: func(tx *bolt.Tx) error {
+			bucket, err := tx.CreateBucketIfNotExists([]byte(ruleBasedSegmentsChangesCollectionName + cursorMetadataSuffix))
+			if err != nil {
+				return err
+			}
+			return bucket.Put([]byte(servedTillCapField), []byte{1})
+		}},
+		{name: "corrupt segment", write: func(tx *bolt.Tx) error {
+			bucket, err := tx.CreateBucketIfNotExists([]byte(segmentChangesCollectionName))
+			if err != nil {
+				return err
+			}
+			return bucket.Put([]byte("s1"), []byte("not-gob"))
+		}},
+		{name: "pending segment", write: func(tx *bolt.Tx) error {
+			raw, err := encodeItem(SegmentChangesItem{Name: "s1", Pending: true, Keys: map[string]SegmentKey{}})
+			if err != nil {
+				return err
+			}
+			bucket, err := tx.CreateBucketIfNotExists([]byte(segmentChangesCollectionName))
+			if err != nil {
+				return err
+			}
+			return bucket.Put([]byte("s1"), raw)
+		}},
+		{name: "corrupt recovery", write: func(tx *bolt.Tx) error {
+			bucket, err := tx.CreateBucketIfNotExists([]byte(segmentRecoveryCollectionName))
+			if err != nil {
+				return err
+			}
+			return bucket.Put([]byte("s1"), []byte("not-gob"))
+		}},
+		{name: "recovery floor", write: func(tx *bolt.Tx) error {
+			return saveRecoveryTx(tx, "s1", SegmentRecoveryState{Floor: 20, HasFloor: true})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			require.NoError(t, db.Update(test.write))
+			guard := NewGuardedSnapshotter(db, nil)
+			_, err = guard.GetRawSnapshot()
+			assert.ErrorIs(t, err, ErrSnapshotUnsafe)
+		})
+	}
+}
+
+func TestGuardedSnapshotterContentIDAndReadFailures(t *testing.T) {
+	db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(splitChangesCollectionName))
+		if err != nil {
+			return err
+		}
+		return bucket.Put([]byte("broken"), []byte("garbage"))
+	}))
+	guard := NewGuardedSnapshotter(db, nil)
+	_, _, err = guard.GetRawSnapshotWithContentID("1.3", nil)
+	assert.Error(t, err)
+	require.NoError(t, db.Discard())
+	_, err = guard.GetRawSnapshot()
+	assert.Error(t, err)
 }

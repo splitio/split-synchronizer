@@ -111,14 +111,15 @@ type SegmentChangesCollection interface {
 
 // SegmentChangesCollectionImpl represents a collection of SplitChangesItem
 type SegmentChangesCollectionImpl struct {
-	collection     CollectionWrapper
-	db             DBWrapper
-	segmentsTill   map[string]int64
-	servedTillCaps map[string]int64
-	recovery       map[string]SegmentRecoveryState
-	logger         logging.LoggerInterface
-	writeMutex     sync.Mutex   // serializes writers across Bolt I/O; serving reads never take it
-	mutex          sync.RWMutex // guards cursor maps only; never held across Bolt I/O
+	collection        CollectionWrapper
+	db                DBWrapper
+	segmentsTill      map[string]int64
+	servedTillCaps    map[string]int64
+	recovery          map[string]SegmentRecoveryState
+	initializationErr error
+	logger            logging.LoggerInterface
+	writeMutex        sync.Mutex   // serializes writers across Bolt I/O; serving reads never take it
+	mutex             sync.RWMutex // guards cursor maps only; never held across Bolt I/O
 }
 
 func (c *SegmentChangesCollectionImpl) initialize() error {
@@ -126,6 +127,9 @@ func (c *SegmentChangesCollectionImpl) initialize() error {
 		return err
 	}
 	all, err := c.FetchAll()
+	if errors.Is(err, ErrorBucketNotFound) {
+		err = nil
+	}
 	if err != nil {
 		return err
 	}
@@ -179,8 +183,14 @@ func NewSegmentChangesCollection(db DBWrapper, logger logging.LoggerInterface) *
 		recovery:       make(map[string]SegmentRecoveryState),
 		logger:         logger,
 	}
-	collection.initialize()
+	collection.initializationErr = collection.initialize()
 	return collection
+}
+
+// InitializationError reports a storage-level initialization failure. Individual corrupt recovery records are
+// converted to per-segment pending gates by loadRecovery instead.
+func (c *SegmentChangesCollectionImpl) InitializationError() error {
+	return c.initializationErr
 }
 
 func (c *SegmentChangesCollectionImpl) loadRecovery() error {
@@ -190,11 +200,13 @@ func (c *SegmentChangesCollectionImpl) loadRecovery() error {
 			return nil
 		}
 		return bucket.ForEach(func(key, raw []byte) error {
+			name := string(key)
 			var state SegmentRecoveryState
 			if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&state); err != nil {
-				return fmt.Errorf("decoding recovery checkpoint for segment %s: %w", key, err)
+				c.logger.Error(fmt.Sprintf("decoding recovery checkpoint for segment %s; recovery is pending: %v", name, err))
+				state.Pending = true
 			}
-			c.recovery[string(key)] = state
+			c.recovery[name] = state
 			return nil
 		})
 	})
@@ -640,6 +652,76 @@ func (c *SegmentChangesCollectionImpl) ClearServedTillCaps() error {
 	return nil
 }
 
+func mergeRecoveryState(current, other SegmentRecoveryState) SegmentRecoveryState {
+	if other.HasCheckpoint && (!current.HasCheckpoint || other.HighWater > current.HighWater) {
+		current.HighWater = other.HighWater
+		current.HasCheckpoint = true
+	}
+	current.Pending = current.Pending || other.Pending
+	if other.HasFloor && (!current.HasFloor || other.Floor > current.Floor) {
+		current.Floor = other.Floor
+		current.HasFloor = true
+	}
+	return current
+}
+
+// FetchForRedisState reads a segment record, its cursor and its recovery metadata in one Bolt view. The visitor can
+// therefore reject a full-only rebuild even when it commits after segment enumeration but before the record read.
+func (c *SegmentChangesCollectionImpl) FetchForRedisState(name string) (*SegmentChangesItem, int64, SegmentRecoveryState, error) {
+	state := c.Recovery(name)
+	if state.Pending || state.HasFloor {
+		return nil, 0, state, nil
+	}
+	var item *SegmentChangesItem
+	err := c.db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return ErrorBucketNotFound
+		}
+		raw := bucket.Get([]byte(name))
+		if raw == nil {
+			return fmt.Errorf("%w: %s", ErrorKeyNotFound, name)
+		}
+		decoded, err := decodeSegmentItem(name, raw)
+		if err != nil {
+			return err
+		}
+		item = decoded
+		if recoveryBucket := tx.Bucket([]byte(segmentRecoveryCollectionName)); recoveryBucket != nil {
+			if rawRecovery := recoveryBucket.Get([]byte(name)); rawRecovery != nil {
+				var persisted SegmentRecoveryState
+				if err := gob.NewDecoder(bytes.NewReader(rawRecovery)).Decode(&persisted); err != nil {
+					return fmt.Errorf("decoding recovery checkpoint for segment %s: %w", name, err)
+				}
+				state = mergeRecoveryState(state, persisted)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrorKeyNotFound) || errors.Is(err, ErrorBucketNotFound) {
+			return nil, 0, state, err
+		}
+		markErr := c.markUnreadable(name)
+		state = mergeRecoveryState(state, c.Recovery(name))
+		if markErr != nil {
+			return nil, 0, state, fmt.Errorf("%w (persisting pending marker: %v): %w", err, markErr, ErrSegmentUnreadable)
+		}
+		return nil, 0, state, fmt.Errorf("%w: %w", err, ErrSegmentUnreadable)
+	}
+	state = mergeRecoveryState(state, c.Recovery(name))
+	if item.Pending {
+		state.Pending = true
+	}
+	if item.hasRebuildFloor() {
+		state = mergeRecoveryState(state, SegmentRecoveryState{Floor: item.rebuildFloor(), HasFloor: true})
+	}
+	if state.Pending || state.HasFloor {
+		return nil, 0, state, nil
+	}
+	return item, item.effectiveCursor(), state, nil
+}
+
 // Fetch returns a readable, healthy SegmentChangesItem and records newly discovered corruption before failing.
 func (c *SegmentChangesCollectionImpl) Fetch(name string) (*SegmentChangesItem, error) {
 	item, err := c.fetch(name)
@@ -778,7 +860,19 @@ func (c *SegmentChangesCollectionImpl) FetchAll() ([]SegmentChangesItem, error) 
 				unreadable = append(unreadable, name)
 				return nil
 			}
-			if item.Pending || c.Recovery(name).Pending {
+			state := c.Recovery(name)
+			if item.Pending || state.Pending {
+				state.Pending = true
+				cursor := item.effectiveCursor()
+				if cursor >= 0 && (!state.HasCheckpoint || cursor > state.HighWater) {
+					state.HighWater = cursor
+					state.HasCheckpoint = true
+				}
+				if item.hasRebuildFloor() && (!state.HasFloor || item.rebuildFloor() > state.Floor) {
+					state.Floor = item.rebuildFloor()
+					state.HasFloor = true
+				}
+				c.recovery[name] = state
 				pending = append(pending, name)
 				return nil
 			}

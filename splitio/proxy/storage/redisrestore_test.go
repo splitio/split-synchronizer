@@ -285,6 +285,56 @@ func TestSkippedSegmentHasNoCursorSoFirstSyncFetchesIt(t *testing.T) {
 	assert.True(t, names.Has("s2"), "flag segment s2 must be in SegmentNames so the first sync reaches it")
 }
 
+func TestApplyCommittedCursorsPersistsSegmentHighWater(t *testing.T) {
+	st := newRestoreStores(t)
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		FlagCursor:             -1,
+		RuleBasedSegmentCursor: -1,
+		SegmentCursors:         map[string]int64{"seg": 100},
+		Segments: []redisstate.SegmentState{{
+			Name: "seg", Active: map[string]int64{"old": 50}, ChangeNumber: 50,
+		}},
+	}
+	require.NoError(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+	require.NoError(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+
+	disk := st.segs.db.(*persistent.SegmentChangesCollectionImpl)
+	assert.Equal(t, int64(100), disk.Recovery("seg").HighWater, "the cursor served after restore must be the durable high-water")
+	require.NoError(t, st.segs.MarkPending("seg"))
+	err := st.segs.ReplaceRecovered("seg", map[string]int64{"regressed": 50}, 50)
+	assert.ErrorIs(t, err, persistent.ErrSegmentRepairRegressing, "a later repair must not regress below the committed restore cursor")
+	assert.True(t, st.segs.HasPending())
+
+	reopened := persistent.NewSegmentChangesCollection(st.db, logging.NewLogger(nil))
+	assert.Equal(t, int64(100), reopened.Recovery("seg").HighWater)
+	assert.ErrorIs(t, reopened.ReplaceRecovered(persistent.SegmentChangesItem{Name: "seg", Keys: map[string]persistent.SegmentKey{}}, 50), persistent.ErrSegmentRepairRegressing)
+}
+
+func TestCorruptRecoveryMetadataFailsClosedAcrossReopen(t *testing.T) {
+	st := newRestoreStores(t)
+	disk := st.segs.db.(*persistent.SegmentChangesCollectionImpl)
+	require.NoError(t, disk.Update("seg", set.NewSet("key"), set.NewSet(), 200))
+	require.NoError(t, disk.MarkPending("seg"))
+	require.NoError(t, disk.ReplaceRecovered(persistent.SegmentChangesItem{
+		Name: "seg", Keys: map[string]persistent.SegmentKey{"key": {Name: "key", ChangeNumber: 200}},
+	}, 200))
+	require.NoError(t, st.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("SEGMENT_RECOVERY_COLLECTION")).Put([]byte("seg"), []byte("not-gob"))
+	}))
+
+	for attempt := 0; attempt < 2; attempt++ {
+		reopened := NewProxySegmentStorage(st.db, logging.NewLogger(nil), true)
+		_, err := reopened.ChangesSince("seg", 50)
+		assert.ErrorIs(t, err, ErrSegmentUnavailable, "corrupt recovery metadata must not expose a 200 DTO below the retained floor")
+		state := reopened.db.(*persistent.SegmentChangesCollectionImpl).Recovery("seg")
+		assert.True(t, state.Pending)
+		assert.True(t, state.HasFloor)
+		assert.Equal(t, int64(200), state.Floor)
+		assert.Equal(t, int64(200), state.HighWater)
+	}
+}
+
 func TestRestoreAppliesCommittedCursors(t *testing.T) {
 	st := newRestoreStores(t)
 

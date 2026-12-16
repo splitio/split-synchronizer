@@ -876,6 +876,30 @@ func TestBootAdminPhaseIsServed(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 }
 
+func TestBootAdminIntegrityGateOnlyScopesApplicationReadiness(t *testing.T) {
+	cfg := bootTestConfig("")
+	cfg.Admin.Host = "127.0.0.1"
+	cfg.Admin.Port = freeTCPPort(t)
+	b, err := startBootAdmin(cfg, &bootTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(b.stop)
+	b.setReadiness(func() bool { return false })
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+
+	for path, want := range map[string]int{
+		"/health/application":  http.StatusServiceUnavailable,
+		"/health/dependencies": http.StatusOK,
+		"/info/ping":           http.StatusServiceUnavailable,
+	} {
+		req, reqErr := http.NewRequest(http.MethodHead, base+path, nil)
+		require.NoError(t, reqErr)
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		_ = resp.Body.Close()
+		assert.Equal(t, want, resp.StatusCode, path)
+	}
+}
+
 func TestStartBootAdminInvalidTLSIsExitTLSError(t *testing.T) {
 	cfg := bootTestConfig("")
 	cfg.Admin.Host = "127.0.0.1"

@@ -73,18 +73,23 @@ func (s *RedisStateSource) Segments(visit func(redisstate.SegmentState) error) e
 	}
 
 	for _, name := range impl.Names() {
-		recovery := impl.Recovery(name)
-		if recovery.Pending || recovery.HasFloor {
-			// A pending or full-only rebuilt segment must never replace its retained Redis delta history.
-			continue
-		}
-		cn := impl.ChangeNumber(name)
-		item, err := impl.Fetch(name)
+		item, cn, recovery, err := impl.FetchForRedisState(name)
 		if err != nil {
 			if errors.Is(err, persistent.ErrorKeyNotFound) {
 				continue
 			}
+			if recovery.Pending || errors.Is(err, persistent.ErrSegmentUnreadable) || errors.Is(err, persistent.ErrSegmentPending) {
+				s.segments.markPending(name)
+			}
 			return fmt.Errorf("fetching segment %s: %w", name, err)
+		}
+		if recovery.Pending {
+			s.segments.markPending(name)
+			continue
+		}
+		if recovery.HasFloor {
+			// A full-only rebuilt segment must never replace its retained Redis delta history.
+			continue
 		}
 		if item == nil {
 			continue

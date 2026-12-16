@@ -584,3 +584,220 @@ func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
 	require.Equal(t, int64(1), final.consistent, "quiescent boot must match the last committed generation exactly; violations=%d", final.violations)
 	require.NotZero(t, boots.Load(), "at least one boot must complete; no throughput minimum is part of the integrity contract")
 }
+
+type pauseFirstScanHook struct {
+	key     string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	scans   atomic.Int32
+}
+
+func (h *pauseFirstScanHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+
+func (h *pauseFirstScanHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		paused := false
+		if cmd.Name() == "zscan" && len(cmd.Args()) > 1 && cmd.Args()[1] == h.key {
+			h.scans.Add(1)
+			h.once.Do(func() {
+				paused = true
+				close(h.entered)
+			})
+		}
+		if paused {
+			select {
+			case <-h.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *pauseFirstScanHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+func TestRealRedisPausedScanSameCursorReplacementIsNotMixed(t *testing.T) {
+	e := newRealRedisEnv(t)
+	e.writer.PutFlags([]dtos.SplitDTO{rdFlagWithSegments("f1", 3, "s1")}, nil, 3)
+	e.writer.PutSegment("s1", []string{"old"}, nil, 10)
+	e.drain(t)
+	keys, err := NewKeys(e.readCli.Prefix(), "realredis-key", "")
+	require.NoError(t, err)
+
+	hook := &pauseFirstScanHook{key: keys.SegmentActive("s1"), entered: make(chan struct{}), release: make(chan struct{})}
+	e.readCli.client.AddHook(hook)
+	reader, err := NewReader(e.readCli, keys, rdFp, withRetryPause(0))
+	require.NoError(t, err)
+	type readResult struct {
+		state BootState
+		seg   *SegmentState
+		err   error
+	}
+	result := make(chan readResult, 1)
+	go func() {
+		var got *SegmentState
+		state, readErr := reader.Read(context.Background(), func(seg SegmentState) error {
+			if seg.Name == "s1" {
+				copy := seg
+				got = &copy
+			}
+			return nil
+		})
+		result <- readResult{state: state, seg: got, err: readErr}
+	}()
+
+	select {
+	case <-hook.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not pause at the active-set scan")
+	}
+	e.writer.PutSegment("s1", []string{"new"}, []string{"old"}, 10)
+	e.drain(t)
+	close(hook.release)
+
+	select {
+	case got := <-result:
+		require.NoError(t, got.err)
+		require.Equal(t, BootValid, got.state.Status, got.state.Reason)
+		require.NotNil(t, got.seg, "a stable retry must restore the replacement: skipped=%v", got.state.SkipReasons)
+		assert.Empty(t, got.state.SkippedSegments)
+		assert.Equal(t, map[string]int64{"new": 10, "old": 10}, got.seg.Active, "the writer's same-cursor add-wins generation must be read coherently")
+		assert.Empty(t, got.seg.Removed)
+		assert.Equal(t, int64(10), got.state.SegmentCursors["s1"])
+		assert.GreaterOrEqual(t, hook.scans.Load(), int32(2), "the watched generation must retry after the interleaved rewrite")
+	case <-time.After(10 * time.Second):
+		t.Fatal("reader did not finish after the same-cursor replacement")
+	}
+}
+
+func TestRealRedisBetweenScanSameCursorReplacementIsNotMixed(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		transactional bool
+	}{
+		{name: "unfenced control reads old active and new removed"},
+		{name: "watched read retries the replacement", transactional: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := newRealRedisEnv(t)
+			e.writer.PutFlags([]dtos.SplitDTO{rdFlagWithSegments("f1", 3, "s1")}, nil, 3)
+			e.writer.PutSegment("s1", []string{"x"}, []string{"y"}, 9)
+			e.writer.PutSegment("s1", nil, nil, 10)
+			e.drain(t)
+			keys, err := NewKeys(e.readCli.Prefix(), "realredis-key", "")
+			require.NoError(t, err)
+
+			hook := &pauseFirstScanHook{key: keys.SegmentTombstones("s1"), entered: make(chan struct{}), release: make(chan struct{})}
+			e.readCli.client.AddHook(hook)
+			var readClient ReadClient = e.readCli
+			if !test.transactional {
+				readClient = &latencyReadClient{inner: e.readCli}
+			}
+			reader, err := NewReader(readClient, keys, rdFp, withRetryPause(0))
+			require.NoError(t, err)
+			type readResult struct {
+				state BootState
+				seg   *SegmentState
+				err   error
+			}
+			result := make(chan readResult, 1)
+			go func() {
+				var got *SegmentState
+				state, readErr := reader.Read(context.Background(), func(seg SegmentState) error {
+					if seg.Name == "s1" {
+						copy := seg
+						got = &copy
+					}
+					return nil
+				})
+				result <- readResult{state: state, seg: got, err: readErr}
+			}()
+
+			select {
+			case <-hook.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("reader did not pause between active and tombstone scans")
+			}
+			// Keep both set cardinalities and the committed cursor unchanged. Only the watched generation can
+			// distinguish the old active=x/removed=y image from active=y/removed=x after the interleaving.
+			e.writer.PutSegment("s1", []string{"y"}, []string{"x"}, 10)
+			e.drain(t)
+			close(hook.release)
+
+			select {
+			case got := <-result:
+				require.NoError(t, got.err)
+				require.Equal(t, BootValid, got.state.Status, got.state.Reason)
+				require.NotNil(t, got.seg)
+				assert.Empty(t, got.state.SkippedSegments)
+				assert.Equal(t, int64(10), got.state.SegmentCursors["s1"])
+				if test.transactional {
+					assert.Equal(t, map[string]int64{"y": 10}, got.seg.Active)
+					assert.Equal(t, map[string]int64{"x": 10}, got.seg.Removed)
+					assert.GreaterOrEqual(t, hook.scans.Load(), int32(2), "WATCH must retry after the between-scan rewrite")
+				} else {
+					assert.Empty(t, got.seg.Active, "the unfenced control never read the replacement active member")
+					assert.Equal(t, map[string]int64{"x": 10}, got.seg.Removed)
+					assert.Equal(t, int32(1), hook.scans.Load(), "the unfenced control has no generation retry")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("reader did not finish after the between-scan replacement")
+			}
+		})
+	}
+}
+
+func TestRealRedisTransactionalACLDenialSkipsSegment(t *testing.T) {
+	e := newRealRedisEnv(t)
+	e.writer.PutFlags([]dtos.SplitDTO{rdFlagWithSegments("f1", 3, "s1")}, nil, 3)
+	e.writer.PutSegment("s1", []string{"member"}, nil, 10)
+	e.drain(t)
+	state, segments := e.readAll(t)
+	require.Equal(t, BootValid, state.Status, state.Reason)
+	require.Contains(t, segments, "s1", "stable ACL-permitted control read")
+
+	admin := goredis.NewClient(&goredis.Options{Addr: "localhost:6379"})
+	t.Cleanup(func() { _ = admin.Close() })
+	for _, test := range []struct {
+		name string
+		deny string
+	}{
+		{name: "watch", deny: "-watch"},
+		{name: "multi", deny: "-multi"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			user := "reader_" + strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+			pattern := e.readCli.Prefix() + ".*"
+			require.NoError(t, admin.Do(context.Background(), "ACL", "SETUSER", user, "on", ">synthetic-read-password", "~"+pattern, "+@all", test.deny).Err())
+			t.Cleanup(func() { _ = admin.Do(context.Background(), "ACL", "DELUSER", user).Err() })
+			cfg := *e.cfg
+			cfg.Username = user
+			cfg.Password = "synthetic-read-password"
+			client, err := NewReadClient(&cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+			keys, err := NewKeys(client.Prefix(), "realredis-key", "")
+			require.NoError(t, err)
+			reader, err := NewReader(client, keys, rdFp, withRetryPause(0))
+			require.NoError(t, err)
+
+			visited := false
+			state, err := reader.Read(context.Background(), func(seg SegmentState) error {
+				if seg.Name == "s1" {
+					visited = true
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, BootValid, state.Status, state.Reason)
+			assert.False(t, visited, "an unwatched generation must never reach the restore sink")
+			assert.Equal(t, []string{"s1"}, state.SkippedSegments)
+			assert.NotContains(t, state.SegmentCursors, "s1", "transactional denial must leave the source incomplete for fallback")
+			assert.Contains(t, state.SkipReasons["s1"], errTransactionUnsupported.Error())
+		})
+	}
+}

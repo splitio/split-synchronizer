@@ -619,31 +619,35 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 
 	b := &bootAdmin{logger: logger, done: make(chan struct{})}
 	b.phase.Store(bootPhaseReading)
-	health := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		redis := map[string]interface{}{"enabled": true, "bootPhase": b.phase.Load()}
-		if s, ok := b.summary.Load().(BootSummary); ok {
-			redis["source"] = string(s.Source)
-			redis["reason"] = s.Reason
-			redis["skippedSegments"] = s.SkippedSegments
+	health := func(checkReadiness bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			redis := map[string]interface{}{"enabled": true, "bootPhase": b.phase.Load()}
+			if s, ok := b.summary.Load().(BootSummary); ok {
+				redis["source"] = string(s.Source)
+				redis["reason"] = s.Reason
+				redis["skippedSegments"] = s.SkippedSegments
+			}
+			ready := true
+			if checkReadiness {
+				if check, ok := b.readiness.Load().(func() bool); ok {
+					ready = check()
+				}
+			}
+			if !ready {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"healthy":      false,
+				"healthySince": nil,
+				"items":        []interface{}{},
+				"redis":        redis,
+			})
 		}
-		ready := true
-		if check, ok := b.readiness.Load().(func() bool); ok {
-			ready = check()
-		}
-		if !ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"healthy":      false,
-			"healthySince": nil,
-			"items":        []interface{}{},
-			"redis":        redis,
-		})
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health/application", health)
-	mux.HandleFunc("GET /health/dependencies", health)
+	mux.HandleFunc("GET /health/application", health(true))
+	mux.HandleFunc("GET /health/dependencies", health(false))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, bootAdminUnavailable, http.StatusServiceUnavailable)
 	})

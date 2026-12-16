@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -36,6 +37,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type syncManagerMock struct {
@@ -63,6 +65,169 @@ func (m *syncManagerMock) StartBGSync(mstatus chan int, shouldRetry bool, onRead
 }
 
 var _ synchronizer.Manager = (*syncManagerMock)(nil)
+
+type syncManagerLifecycleMock struct {
+	status  chan int
+	started chan int
+	start   func(int)
+	count   atomic.Int32
+}
+
+func (m *syncManagerLifecycleMock) Start() {
+	n := int(m.count.Add(1))
+	if m.started != nil {
+		m.started <- n
+	}
+	m.start(n)
+}
+func (m *syncManagerLifecycleMock) Stop()           {}
+func (m *syncManagerLifecycleMock) IsRunning() bool { return false }
+func (m *syncManagerLifecycleMock) StartBGSync(chan int, bool, func()) error {
+	panic("unimplemented")
+}
+
+func TestStartBGSyncJoinsFailedAttemptBeforeRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousSleep := coldStartSleep
+		coldStartSleep = time.Sleep
+		defer func() { coldStartSleep = previousSleep }()
+
+		status := make(chan int, 1)
+		started := make(chan int, 2)
+		release := make(chan struct{})
+		manager := &syncManagerLifecycleMock{status: status, started: started}
+		manager.start = func(n int) {
+			if n == 1 {
+				status <- synchronizer.Error
+				<-release
+				return
+			}
+			status <- synchronizer.Ready
+		}
+		result := make(chan error, 1)
+		go func() { result <- startBGSync(manager, status, false, func() {}) }()
+
+		assert.Equal(t, 1, <-started)
+		time.Sleep(2 * time.Second)
+		assert.Equal(t, 1, int(manager.count.Load()), "a retry must not overlap the failed Start teardown")
+		close(release)
+		synctest.Wait()
+		assert.NoError(t, <-result)
+		assert.Equal(t, 2, int(manager.count.Load()))
+	})
+}
+
+func TestStartBGSyncSilentStartReturnIsFailedAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousSleep := coldStartSleep
+		coldStartSleep = time.Sleep
+		defer func() { coldStartSleep = previousSleep }()
+
+		status := make(chan int, coldStartMaxAttempts)
+		manager := &syncManagerLifecycleMock{status: status, started: make(chan int, coldStartMaxAttempts)}
+		manager.start = func(int) {}
+		result := make(chan error, 1)
+		go func() { result <- startBGSync(manager, status, false, func() {}) }()
+
+		time.Sleep(20 * time.Second)
+		var err error
+		completedWithoutStatus := true
+		select {
+		case err = <-result:
+		default:
+			completedWithoutStatus = false
+			// Let the defective implementation finish so the red control leaves no goroutine behind.
+			for i := 0; i < coldStartMaxAttempts; i++ {
+				status <- synchronizer.Error
+			}
+			err = <-result
+		}
+		assert.True(t, completedWithoutStatus, "a Start return without status must not strand the retry loop")
+		assert.ErrorIs(t, err, errUnrecoverable)
+		assert.Equal(t, coldStartMaxAttempts, int(manager.count.Load()), "every silent return is one bounded failed attempt")
+	})
+}
+
+func TestStartBGSyncColdLifecycleBackoffAndBufferedReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousSleep := coldStartSleep
+		var waits []time.Duration
+		coldStartSleep = func(d time.Duration) {
+			waits = append(waits, d)
+			time.Sleep(d)
+		}
+		defer func() { coldStartSleep = previousSleep }()
+
+		status := make(chan int, 1)
+		manager := &syncManagerLifecycleMock{status: status}
+		manager.start = func(n int) {
+			if n < 3 {
+				status <- synchronizer.Error
+				return
+			}
+			status <- synchronizer.Ready // buffered before Start returns
+		}
+		var ready atomic.Int32
+		err := startBGSync(manager, status, false, func() { ready.Add(1) })
+		assert.NoError(t, err)
+		assert.Equal(t, 3, int(manager.count.Load()))
+		assert.Equal(t, []time.Duration{time.Second, 2 * time.Second}, waits)
+		assert.Equal(t, int32(1), ready.Load())
+	})
+}
+
+func TestStartBGSyncClosedStopAdmitsNoStartOrCallback(t *testing.T) {
+	status := make(chan int, 1)
+	manager := &syncManagerLifecycleMock{status: status}
+	manager.start = func(int) { status <- synchronizer.Ready }
+	stop := make(chan struct{})
+	close(stop)
+	var ready atomic.Int32
+
+	err := startBGSync(manager, status, true, func() { ready.Add(1) }, stop)
+	assert.ErrorIs(t, err, errRetrying)
+	assert.Zero(t, manager.count.Load(), "shutdown closes Start admission")
+	assert.Zero(t, ready.Load(), "shutdown closes Ready callback admission")
+}
+
+func TestRecoveryAwareManagerStopJoinsAdmittedReadyCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		status := make(chan int, 1)
+		manager := &syncManagerLifecycleMock{status: status}
+		manager.start = func(int) { status <- synchronizer.Ready }
+		recovery := newSegmentRecovery(nil, nil, logging.NewLogger(nil), 0)
+		runtimeManager := &recoveryAwareManager{Manager: manager, recovery: recovery}
+		callbackEntered := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		startResult := make(chan error, 1)
+		go func() {
+			startResult <- startBGSync(runtimeManager, status, true, func() {
+				close(callbackEntered)
+				<-releaseCallback
+			}, recovery.Done())
+		}()
+		<-callbackEntered
+		stopReturned := make(chan struct{})
+		go func() {
+			runtimeManager.Stop()
+			close(stopReturned)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopReturned:
+			t.Error("Stop returned before the admitted Ready callback finished")
+		default:
+		}
+		close(releaseCallback)
+		synctest.Wait()
+		assert.NoError(t, <-startResult)
+		<-stopReturned
+
+		err := startBGSync(runtimeManager, status, true, func() { t.Error("callback admitted after Stop") }, recovery.Done())
+		assert.ErrorIs(t, err, errRetrying)
+		assert.Equal(t, int32(1), manager.count.Load(), "no Start is admitted after Stop")
+	})
+}
 
 func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	noColdStartSleep(t)
@@ -661,9 +826,15 @@ func isolatedStartTest(t *testing.T) bool {
 	if os.Getenv(startChildEnv) == t.Name() {
 		return true
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("child run of %s exceeded its bound: %v\n%s", t.Name(), ctx.Err(), out)
+	}
 	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatalf("child run of %s failed: %v\n%s", t.Name(), err, out)
 	}
@@ -834,22 +1005,22 @@ func TestColdStartRetriesThenFails(t *testing.T) {
 	}
 }
 
-// Cold start where the cloud fails twice and then recovers: the third attempt succeeds and Start keeps running with
-// waits 1s and 2s. The success path blocks, so it runs in a child process.
+// Cold start where two real Start/SyncAll attempts fail before the third succeeds. The child owns an authenticated
+// disposable Redis and a no-op wait recorder, so no shared Redis or wall-clock sleep is a success condition.
 func TestColdStartRetriesThenSucceeds(t *testing.T) {
-	startRequireRedis(t)
 	if !isolatedStartTest(t) {
 		return
 	}
-	var cloudHealthy atomic.Bool
+	var syncAttempts atomic.Int32
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if !cloudHealthy.Load() {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
 		if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
 			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		attempt := syncAttempts.Add(1)
+		if attempt <= 2 {
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		since := r.URL.Query().Get("since")
@@ -857,19 +1028,40 @@ func TestColdStartRetriesThenSucceeds(t *testing.T) {
 	}))
 	defer cloud.Close()
 
-	cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
-	waits := recordColdStartSleeps(t, func(n int) {
-		if n == 2 {
-			cloudHealthy.Store(true)
-		}
-	})
+	port := freeTCPPort(t)
+	startPasswordRedisServer(t, port, appearsRedisPassword)
+	redisClient := goredis.NewClient(&goredis.Options{Addr: fmt.Sprintf("127.0.0.1:%d", port), Password: appearsRedisPassword})
+	defer func() { _ = redisClient.Close() }()
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		return redisClient.Ping(ctx).Err() == nil
+	}, 5*time.Second, 20*time.Millisecond, "disposable authenticated Redis did not become ready")
+
+	cfg := startTestConfig(t, cloud.URL, fmt.Sprintf("cold-start-%d", time.Now().UnixNano()))
+	cfg.Server.Port = 0
+	cfg.Admin.Port = 0
+	cfg.Storage.Redis.Connection.Host = "127.0.0.1"
+	cfg.Storage.Redis.Connection.Port = int(port)
+	cfg.Storage.Redis.Connection.Pass = appearsRedisPassword
+	var waitMu sync.Mutex
+	var waits []time.Duration
+	previousSleep := coldStartSleep
+	coldStartSleep = func(d time.Duration) {
+		waitMu.Lock()
+		waits = append(waits, d)
+		waitMu.Unlock()
+	}
+	t.Cleanup(func() { coldStartSleep = previousSleep })
+
 	logger := &startTestLogger{}
 	done := startInBackground(logger, cfg)
-	waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
-
-	if len(*waits) != 2 || (*waits)[0] != time.Second || (*waits)[1] != 2*time.Second {
-		t.Errorf("cold start waits = %v, want [1s 2s]\nlogs:\n%s", *waits, logger.dump())
-	}
+	waitForStartLog(t, done, logger, "Synchronizer tasks started", 30*time.Second)
+	assert.Equal(t, int32(3), syncAttempts.Load(), "two failed SyncAll attempts must fully precede the successful third Start")
+	waitMu.Lock()
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second}, waits)
+	waitMu.Unlock()
+	assert.Equal(t, 1, strings.Count(logger.dump(), "Synchronizer tasks started"), "real success publishes exactly one readiness signal")
 }
 
 // A valid redis state wins over a snapshot file that cannot be parsed. Start must not fail on the file.

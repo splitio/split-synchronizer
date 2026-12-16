@@ -54,10 +54,22 @@ func ApplyCommittedCursors(
 	}
 
 	skipped := skippedSet(state.SkippedSegments)
+	segmentCursors := make(map[string]int64, len(state.SegmentCursors))
 	for name, cn := range state.SegmentCursors {
-		if cn < 0 || skipped.Has(name) {
-			continue
+		if cn >= 0 && !skipped.Has(name) {
+			segmentCursors[name] = cn
 		}
+	}
+	if len(segmentCursors) > 0 {
+		disk, ok := segs.db.(*persistent.SegmentChangesCollectionImpl)
+		if !ok {
+			return errSegmentCollectionNotRestorable
+		}
+		if err := persistent.ApplyRestoreCursors(nil, nil, disk, -1, -1, segmentCursors); err != nil {
+			return fmt.Errorf("error applying committed segment cursors: %w", err)
+		}
+	}
+	for name, cn := range segmentCursors {
 		if err := segs.SetChangeNumber(name, cn); err != nil {
 			return fmt.Errorf("error applying cursor for segment %s: %w", name, err)
 		}
