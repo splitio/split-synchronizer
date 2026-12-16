@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 )
 
 // SnapshotController bundles endpoints associated to snapshot management
@@ -19,6 +21,7 @@ type SnapshotController struct {
 	hash            string
 	flagSpecVersion string
 	flagSets        []string
+	guard           func() error
 }
 
 // NewSnapshotController constructs a new snapshot controller.
@@ -28,6 +31,20 @@ func NewSnapshotController(logger logging.LoggerInterface, db storage.Snapshotte
 	return &SnapshotController{logger: logger, db: db, hash: hash, flagSpecVersion: flagSpecVersion, flagSets: flagSets}
 }
 
+// WithSnapshotGuard installs an optional pre-capture guard. A nil guard preserves the existing controller behavior.
+func (c *SnapshotController) WithSnapshotGuard(guard func() error) *SnapshotController {
+	c.guard = guard
+	return c
+}
+
+func refuseSnapshotExport(ctx *gin.Context, err error) bool {
+	if !errors.Is(err, persistent.ErrSnapshotUnsafe) {
+		return false
+	}
+	ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "snapshot is unsafe to export"})
+	return true
+}
+
 // Register mounts the endpoints int he provided router
 func (c *SnapshotController) Register(router gin.IRouter) {
 	router.GET("/snapshot", c.downloadSnapshot)
@@ -35,6 +52,15 @@ func (c *SnapshotController) Register(router gin.IRouter) {
 
 func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
 	// curl http://localhost:3010/admin/proxy/snapshot --output split.proxy.0001.snapshot.gz
+	if c.guard != nil {
+		if err := c.guard(); err != nil {
+			if refuseSnapshotExport(ctx, err) {
+				return
+			}
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error checking snapshot safety"})
+			return
+		}
+	}
 	snapshotName := fmt.Sprintf("split.proxy.%d.snapshot", time.Now().UnixNano())
 	var b []byte
 	var contentID string
@@ -42,6 +68,9 @@ func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
 	if ci, ok := c.db.(storage.ContentIdentifiedSnapshotter); ok {
 		b, contentID, err = ci.GetRawSnapshotWithContentID(c.flagSpecVersion, c.flagSets)
 		if err != nil {
+			if refuseSnapshotExport(ctx, err) {
+				return
+			}
 			c.logger.Warning("content id unavailable, serving snapshot without X-Snapshot-Content-Id header: ", err)
 			contentID = ""
 			b, err = c.db.GetRawSnapshot()
@@ -50,6 +79,9 @@ func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
 		b, err = c.db.GetRawSnapshot()
 	}
 	if err != nil {
+		if refuseSnapshotExport(ctx, err) {
+			return
+		}
 		c.logger.Error("error getting contents from db to build snapshot: ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error reading data"})
 		return

@@ -47,12 +47,20 @@ func (p *ProxySplitStorageImpl) CapServedTill(cn int64) {
 	p.tillCap.set("", cn)
 }
 
+func (p *ProxySplitStorageImpl) capRestoredTill(cn int64) {
+	p.tillCap.setWithFilter("", cn, true)
+}
+
+func (p *ProxySplitStorageImpl) HasServedTillCap() bool { return p.tillCap.any() }
+
 // LiftServedTillCap removes the till cap set by CapServedTill, so incremental ChangesSince serves the real till again.
-func (p *ProxySplitStorageImpl) LiftServedTillCap() {
+func (p *ProxySplitStorageImpl) LiftServedTillCap() error {
 	if err := p.db.ClearServedTillCap(); err != nil {
 		p.logger.Error("error clearing persisted feature flag restore cap: ", err)
+		return err
 	}
 	p.tillCap.lift()
+	return nil
 }
 
 // NewProxySplitStorage instantiates a new proxy storage that wraps an in-memory snapshot of the last known,
@@ -77,7 +85,7 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 	}
 	if restoreBackup {
 		if cn, ok := disk.ServedTillCap(); ok {
-			result.tillCap.set("", cn)
+			result.tillCap.setWithFilter("", cn, true)
 		}
 	}
 	return result
@@ -104,6 +112,18 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 		}
 		all := p.snapshot.All()
 		p.mtx.RUnlock()
+		capCN, capped := p.tillCap.get("")
+		capped = capped && p.tillCap.filtering("")
+		if capped {
+			filtered := all[:0]
+			for _, split := range all {
+				if split.ChangeNumber <= capCN {
+					filtered = append(filtered, split)
+				}
+			}
+			all = filtered
+		}
+		cn = p.tillCap.apply("", cn, since)
 		return &dtos.SplitChangesDTO{Since: since, Till: cn, Splits: all}, nil
 	}
 
@@ -122,6 +142,17 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 		return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 	}
 	views := p.historic.GetUpdatedSince(since, flagSets)
+	capCN, capped := p.tillCap.get("")
+	capped = capped && p.tillCap.filtering("")
+	if capped {
+		filtered := views[:0]
+		for idx := range views {
+			if views[idx].LastUpdated <= capCN {
+				filtered = append(filtered, views[idx])
+			}
+		}
+		views = filtered
+	}
 	namesToFetch := make([]string, 0, len(views))
 	all := make([]dtos.SplitDTO, 0, len(views))
 	till := max(since, cn)
@@ -137,6 +168,9 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 	}
 
 	for name, split := range p.snapshot.FetchMany(namesToFetch) {
+		if split != nil && capped && split.ChangeNumber > capCN {
+			continue
+		}
 		if split == nil {
 			p.logger.Warning(fmt.Sprintf(
 				"possible inconsistency between historic & snapshot storages. Feature `%s` is missing in the latter",

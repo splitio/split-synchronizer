@@ -64,6 +64,33 @@ func TestRedisStateSource(t *testing.T) {
 	assert.Equal(t, map[string]int64{"c": 7}, states[0].Removed)
 }
 
+func TestRedisStateSourceOmitsPendingAndRebuiltSegments(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbw.Discard() })
+	logger := logging.NewLogger(nil)
+	splits := NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), false)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logger, false)
+	segments := NewProxySegmentStorage(dbw, logger, false)
+	require.NoError(t, segments.Update("healthy", set.NewSet("k"), set.NewSet(), 10))
+	require.NoError(t, segments.MarkPending("pending"))
+	require.NoError(t, segments.MarkPending("rebuilt"))
+	require.NoError(t, segments.ReplaceRecovered("rebuilt", map[string]int64{"new": 200}, 200))
+
+	source := NewRedisStateSource(splits, rbs, segments)
+	var names []string
+	require.NoError(t, source.Segments(func(state redisstate.SegmentState) error {
+		names = append(names, state.Name)
+		return nil
+	}))
+	assert.Equal(t, []string{"healthy"}, names)
+
+	writer := &recordingSegmentWriter{}
+	segments.WithRedisWriter(writer)
+	require.NoError(t, segments.Update("rebuilt", set.NewSet("later"), set.NewSet(), 201))
+	assert.Zero(t, writer.calls, "post-rebuild deltas must not overwrite retained Redis history")
+}
+
 func TestRedisStateSourceFlagsCursorMatchesData(t *testing.T) {
 	logger := logging.NewLogger(nil)
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)

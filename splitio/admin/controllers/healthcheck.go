@@ -12,16 +12,23 @@ import (
 
 // HealthCheckController description
 type HealthCheckController struct {
-	logger              logging.LoggerInterface
-	appMonitor          application.MonitorIterface
-	dependenciesMonitor services.MonitorIterface
-	bootReport          redisstate.BootReporter
+	logger               logging.LoggerInterface
+	appMonitor           application.MonitorIterface
+	dependenciesMonitor  services.MonitorIterface
+	bootReport           redisstate.BootReporter
+	applicationReadiness func() bool
 }
 
 // WithBootReport makes both health bodies carry a "redis" object with the boot report. A nil reporter keeps the bodies
 // as they were. It returns the receiver and must be called before Register.
 func (c *HealthCheckController) WithBootReport(r redisstate.BootReporter) *HealthCheckController {
 	c.bootReport = r
+	return c
+}
+
+// WithApplicationReadiness adds an optional integrity gate without changing dependency health or liveness.
+func (c *HealthCheckController) WithApplicationReadiness(ready func() bool) *HealthCheckController {
+	c.applicationReadiness = ready
 	return c
 }
 
@@ -48,7 +55,15 @@ func (c *HealthCheckController) bootReportOrNil() *redisstate.BootReport {
 
 func (c *HealthCheckController) appHealth(ctx *gin.Context) {
 	status := c.appMonitor.GetHealthStatus()
+	integrityReady := c.applicationReadiness == nil || c.applicationReadiness()
+	if !integrityReady {
+		status.Healthy = false
+	}
 	body := appHealthBody{HealthDto: status, Redis: c.bootReportOrNil()}
+	if !integrityReady {
+		ctx.JSON(http.StatusServiceUnavailable, body)
+		return
+	}
 	if status.Healthy {
 		ctx.JSON(http.StatusOK, body)
 		return

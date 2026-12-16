@@ -12,7 +12,9 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
+	proxystorage "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -220,6 +222,79 @@ func TestDownloadSnapshotContentIDFailureFallsBackToRawSnapshot(t *testing.T) {
 	resData, err := snapRes.Data()
 	assert.Nil(t, err)
 	assert.Equal(t, 0, bytes.Compare(dat, resData))
+}
+
+func TestGuardedSnapshotterRejectsPendingBoltState(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = dbw.Discard() })
+	segments := proxystorage.NewProxySegmentStorage(dbw, logging.NewLogger(nil), false)
+	assert.NoError(t, segments.Update("s1", set.NewSet("k"), set.NewSet(), 10))
+	guarded := persistent.NewGuardedSnapshotter(dbw, segments.UnsafeSnapshot)
+	_, err = guarded.GetRawSnapshot()
+	assert.NoError(t, err)
+	assert.NoError(t, segments.MarkPending("s1"))
+	_, err = guarded.GetRawSnapshot()
+	assert.ErrorIs(t, err, persistent.ErrSnapshotUnsafe)
+	_, _, err = guarded.GetRawSnapshotWithContentID("1.3", nil)
+	assert.ErrorIs(t, err, persistent.ErrSnapshotUnsafe)
+}
+
+type guardedCountingSnapshotter struct {
+	contentCalls int
+	rawCalls     int
+}
+
+func (f *guardedCountingSnapshotter) GetRawSnapshot() ([]byte, error) {
+	f.rawCalls++
+	return nil, errors.New("raw capture must not run")
+}
+
+func (f *guardedCountingSnapshotter) GetRawSnapshotWithContentID(string, []string) ([]byte, string, error) {
+	f.contentCalls++
+	return nil, "", errors.New("content capture must not run")
+}
+
+func TestDownloadSnapshotGuardRefusesBeforeCapture(t *testing.T) {
+	db := &guardedCountingSnapshotter{}
+	ctrl := NewSnapshotController(logging.NewLogger(nil), db, "123456", "1.3", nil).
+		WithSnapshotGuard(func() error { return persistent.ErrSnapshotUnsafe })
+	resp := httptest.NewRecorder()
+	ctx, router := gin.CreateTestContext(resp)
+	ctrl.Register(router)
+	ctx.Request, _ = http.NewRequest(http.MethodGet, "/snapshot", nil)
+	router.ServeHTTP(resp, ctx.Request)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+	assert.Zero(t, db.contentCalls)
+	assert.Zero(t, db.rawCalls)
+	assert.Empty(t, resp.Header().Get("Content-Disposition"))
+	assert.Empty(t, resp.Header().Get("X-Snapshot-Content-Id"))
+	assert.JSONEq(t, `{"error":"snapshot is unsafe to export"}`, resp.Body.String())
+}
+
+func TestDownloadSnapshotUnsafeContentIDDoesNotFallBack(t *testing.T) {
+	db := &guardedCountingSnapshotter{}
+	ctrl := NewSnapshotController(logging.NewLogger(nil), db, "123456", "1.3", nil).
+		WithSnapshotGuard(func() error { return nil })
+	db.contentCalls = 0
+	db.rawCalls = 0
+	unsafeDB := &unsafeContentSnapshotter{guardedCountingSnapshotter: db}
+	ctrl.db = unsafeDB
+	resp := httptest.NewRecorder()
+	ctx, router := gin.CreateTestContext(resp)
+	ctrl.Register(router)
+	ctx.Request, _ = http.NewRequest(http.MethodGet, "/snapshot", nil)
+	router.ServeHTTP(resp, ctx.Request)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+	assert.Equal(t, 1, db.contentCalls)
+	assert.Zero(t, db.rawCalls)
+}
+
+type unsafeContentSnapshotter struct{ *guardedCountingSnapshotter }
+
+func (f *unsafeContentSnapshotter) GetRawSnapshotWithContentID(string, []string) ([]byte, string, error) {
+	f.contentCalls++
+	return nil, "", persistent.ErrSnapshotUnsafe
 }
 
 func TestDownloadSnapshotContentIDAndRawFailureReturnsError(t *testing.T) {

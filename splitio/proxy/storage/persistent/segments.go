@@ -14,6 +14,7 @@ import (
 )
 
 const segmentChangesCollectionName = "SEGMENT_CHANGES_COLLECTION"
+const segmentRecoveryCollectionName = "SEGMENT_RECOVERY_COLLECTION"
 
 // SegmentKey represents a segment key data
 type SegmentKey struct {
@@ -33,6 +34,11 @@ type SegmentChangesItem struct {
 	// non-nil pointer to zero would decode as nil without this marker.
 	HasServedTillCap bool
 	Keys             map[string]SegmentKey
+	// Pending marks an unreadable generation that only a validated full replacement can repair.
+	Pending bool
+	// RebuildFloor is the oldest cursor covered after a full-only rebuild. Older deltas are unavailable.
+	RebuildFloor    *int64
+	HasRebuildFloor bool
 }
 
 func (i *SegmentChangesItem) hasServedTillCap() bool {
@@ -70,6 +76,32 @@ func (i *SegmentChangesItem) clearServedTillCap() {
 	i.HasServedTillCap = false
 }
 
+func (i *SegmentChangesItem) hasRebuildFloor() bool {
+	return i.HasRebuildFloor || i.RebuildFloor != nil
+}
+
+func (i *SegmentChangesItem) rebuildFloor() int64 {
+	if i.RebuildFloor != nil {
+		return *i.RebuildFloor
+	}
+	return 0
+}
+
+// SegmentRecoveryState is independent of the Gob entity record so a checkpoint survives entity corruption.
+type SegmentRecoveryState struct {
+	HighWater     int64
+	HasCheckpoint bool
+	Pending       bool
+	Floor         int64
+	HasFloor      bool
+}
+
+var (
+	ErrSegmentPending           = errors.New("segment is pending validated recovery")
+	ErrSegmentCheckpointUnknown = errors.New("segment has no durable high-water checkpoint")
+	ErrSegmentRepairRegressing  = errors.New("segment repair is below the durable high-water checkpoint")
+)
+
 type SegmentChangesCollection interface {
 	Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, cn int64) error
 	Fetch(name string) (*SegmentChangesItem, error)
@@ -83,29 +115,57 @@ type SegmentChangesCollectionImpl struct {
 	db             DBWrapper
 	segmentsTill   map[string]int64
 	servedTillCaps map[string]int64
+	recovery       map[string]SegmentRecoveryState
 	logger         logging.LoggerInterface
 	writeMutex     sync.Mutex   // serializes writers across Bolt I/O; serving reads never take it
 	mutex          sync.RWMutex // guards cursor maps only; never held across Bolt I/O
 }
 
 func (c *SegmentChangesCollectionImpl) initialize() error {
+	if err := c.loadRecovery(); err != nil {
+		return err
+	}
 	all, err := c.FetchAll()
 	if err != nil {
-		// TODO
 		return err
 	}
 
 	tills := make(map[string]int64)
 	caps := make(map[string]int64)
 	for _, segment := range all {
+		state := c.recovery[segment.Name]
+		if state.Pending || segment.Pending {
+			state.Pending = true
+			c.recovery[segment.Name] = state
+			continue
+		}
 		if segment.hasServedTillCap() {
 			caps[segment.Name] = segment.servedTillCap()
 		}
-		tills[segment.Name] = segment.effectiveCursor()
+		cursor := segment.effectiveCursor()
+		tills[segment.Name] = cursor
+		if !state.HasCheckpoint || cursor > state.HighWater {
+			state.HighWater = cursor
+			state.HasCheckpoint = true
+			c.recovery[segment.Name] = state
+			// Legacy readable data seeds the independent checkpoint. Read-only snapshot peeks simply skip persistence.
+			_ = c.saveRecovery(segment.Name, state)
+		}
+		if segment.hasRebuildFloor() {
+			state = c.recovery[segment.Name]
+			state.Floor = segment.rebuildFloor()
+			state.HasFloor = true
+			c.recovery[segment.Name] = state
+		}
 	}
 
 	c.segmentsTill = tills
 	c.servedTillCaps = caps
+	for name, state := range c.recovery {
+		if state.Pending && state.HasCheckpoint {
+			c.segmentsTill[name] = state.HighWater
+		}
+	}
 	return nil
 }
 
@@ -116,16 +176,92 @@ func NewSegmentChangesCollection(db DBWrapper, logger logging.LoggerInterface) *
 		db:             db,
 		segmentsTill:   make(map[string]int64, 0),
 		servedTillCaps: make(map[string]int64, 0),
+		recovery:       make(map[string]SegmentRecoveryState),
 		logger:         logger,
 	}
 	collection.initialize()
 	return collection
 }
 
+func (c *SegmentChangesCollectionImpl) loadRecovery() error {
+	return c.db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentRecoveryCollectionName))
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(key, raw []byte) error {
+			var state SegmentRecoveryState
+			if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&state); err != nil {
+				return fmt.Errorf("decoding recovery checkpoint for segment %s: %w", key, err)
+			}
+			c.recovery[string(key)] = state
+			return nil
+		})
+	})
+}
+
+func saveRecoveryTx(tx *bolt.Tx, name string, state SegmentRecoveryState) error {
+	bucket, err := tx.CreateBucketIfNotExists([]byte(segmentRecoveryCollectionName))
+	if err != nil {
+		return err
+	}
+	encoded, err := encodeItem(state)
+	if err != nil {
+		return err
+	}
+	return bucket.Put([]byte(name), encoded)
+}
+
+func (c *SegmentChangesCollectionImpl) saveRecovery(name string, state SegmentRecoveryState) error {
+	return c.db.Update(func(tx *bolt.Tx) error { return saveRecoveryTx(tx, name, state) })
+}
+
+// Recovery returns a copy of one segment's independent checkpoint and rebuild state.
+func (c *SegmentChangesCollectionImpl) Recovery(name string) SegmentRecoveryState {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return c.recovery[name]
+}
+
+// RecoveryStates returns a copy of all known recovery states.
+func (c *SegmentChangesCollectionImpl) RecoveryStates() map[string]SegmentRecoveryState {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	out := make(map[string]SegmentRecoveryState, len(c.recovery))
+	for name, state := range c.recovery {
+		out[name] = state
+	}
+	return out
+}
+
+// MarkPending records a newly detected incomplete source. Unlike legacy corruption, an absent source has a known
+// checkpoint of -1 and is therefore eligible for automatic full repair.
+func (c *SegmentChangesCollectionImpl) MarkPending(name string) error {
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	state := c.recovery[name]
+	if !state.HasCheckpoint {
+		state.HighWater = c.ChangeNumber(name)
+		state.HasCheckpoint = true
+	}
+	state.Pending = true
+	if err := c.saveRecovery(name, state); err != nil {
+		return err
+	}
+	c.mutex.Lock()
+	c.recovery[name] = state
+	c.mutex.Unlock()
+	return nil
+}
+
 // Update persists a segmentChanges update
 func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, cn int64) error {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
+
+	if c.Recovery(name).Pending {
+		return fmt.Errorf("%w: %w: %s", ErrSegmentUnreadable, ErrSegmentPending, name)
+	}
 
 	// A change number below the stored cursor is ignored, so a late writer cannot regress it.
 	c.mutex.RLock()
@@ -137,17 +273,12 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 
 	segmentItem, err := c.fetch(name)
 	if err != nil && !errors.Is(err, ErrorKeyNotFound) && !errors.Is(err, ErrorBucketNotFound) {
-		// The record cannot be read and applying a delta on top of it is not possible. Drop it and forget the change
-		// number so the next fetch starts from -1 and rebuilds the segment from a full snapshot. This update is not applied.
-		// This layer does not log: the returned error carries the read and drop failures, and the caller owns the log.
-		if delErr := c.deleteRecord(name); delErr != nil {
-			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v): %w", name, delErr, err, ErrSegmentUnreadable)
+		// Never delete unreadable state or apply a delta on top of it. The independent checkpoint and pending
+		// marker survive reopen, and only ReplaceRecovered can publish a validated full image.
+		if markErr := c.markUnreadableLocked(name); markErr != nil {
+			return fmt.Errorf("error reading segment %s before update: %v (marker persistence: %v): %w", name, err, markErr, ErrSegmentUnreadable)
 		}
-		c.mutex.Lock()
-		delete(c.segmentsTill, name)
-		delete(c.servedTillCaps, name)
-		c.mutex.Unlock()
-		return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w: %w", name, err, ErrSegmentUnreadable)
+		return fmt.Errorf("error reading segment %s before update: %w: %w", name, err, ErrSegmentUnreadable)
 	}
 	if segmentItem == nil {
 		segmentItem = &SegmentChangesItem{}
@@ -184,14 +315,21 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 		}
 	}
 
-	// The cursor is stored in the same record as the keys, so entities and cursor commit in one transaction.
+	// The cursor and its independent high-water checkpoint commit with the keys in one transaction.
 	segmentItem.ChangeNumber = cn
-	err = c.saveRecord(name, segmentItem)
+	state := c.Recovery(name)
+	if !state.HasCheckpoint || cn > state.HighWater {
+		state.HighWater = cn
+	}
+	state.HasCheckpoint = true
+	state.Pending = false
+	err = c.saveRecordWithRecovery(name, segmentItem, state)
 	if err != nil {
 		return fmt.Errorf("error saving segment changes to bolt: %w", err)
 	}
 	c.mutex.Lock()
 	c.segmentsTill[name] = cn
+	c.recovery[name] = state
 	c.mutex.Unlock()
 	return nil
 }
@@ -209,13 +347,23 @@ func (c *SegmentChangesCollectionImpl) Restore(item SegmentChangesItem) error {
 	} else {
 		item.clearServedTillCap()
 	}
+	if c.Recovery(item.Name).Pending {
+		return fmt.Errorf("%w: %s", ErrSegmentPending, item.Name)
+	}
 	till := item.effectiveCursor()
+	state := c.Recovery(item.Name)
+	if !state.HasCheckpoint || till > state.HighWater {
+		state.HighWater = till
+	}
+	state.HasCheckpoint = true
+	state.Pending = false
 
-	if err := c.saveRecord(item.Name, &item); err != nil {
+	if err := c.saveRecordWithRecovery(item.Name, &item, state); err != nil {
 		return fmt.Errorf("error restoring segment changes to bolt: %w", err)
 	}
 	c.mutex.Lock()
 	c.segmentsTill[item.Name] = till
+	c.recovery[item.Name] = state
 	if !item.hasServedTillCap() {
 		delete(c.servedTillCaps, item.Name)
 	} else {
@@ -236,10 +384,18 @@ func (c *SegmentChangesCollectionImpl) SetRestoreCursor(name string, cn int64) e
 	}
 	item.ChangeNumber = cn
 	item.setServedTillCap(cn)
-	if err := c.saveRecord(name, item); err != nil {
+	state := c.Recovery(name)
+	if !state.HasCheckpoint || cn > state.HighWater {
+		state.HighWater = cn
+	}
+	state.HasCheckpoint = true
+	if err := c.saveRecordWithRecovery(name, item, state); err != nil {
 		return fmt.Errorf("saving segment %s restore cursor: %w", name, err)
 	}
 	c.restoreCursorCommitted(name, cn)
+	c.mutex.Lock()
+	c.recovery[name] = state
+	c.mutex.Unlock()
 	return nil
 }
 
@@ -332,6 +488,17 @@ func ApplyRestoreCursors(
 		defer segs.writeMutex.Unlock()
 	}
 
+	recoveryUpdates := make(map[string]SegmentRecoveryState, len(names))
+	for _, name := range names {
+		state := segs.recovery[name]
+		cn := segmentCursors[name]
+		if !state.HasCheckpoint || cn > state.HighWater {
+			state.HighWater = cn
+		}
+		state.HasCheckpoint = true
+		recoveryUpdates[name] = state
+	}
+
 	db.Lock()
 	err := db.Update(func(tx *bolt.Tx) error {
 		if flagCursor >= 0 {
@@ -357,6 +524,9 @@ func ApplyRestoreCursors(
 			if err != nil {
 				return err
 			}
+			if item.Pending || segs.recovery[name].Pending {
+				return fmt.Errorf("%w: %s", ErrSegmentPending, name)
+			}
 			cn := segmentCursors[name]
 			item.ChangeNumber = cn
 			item.setServedTillCap(cn)
@@ -365,6 +535,9 @@ func ApplyRestoreCursors(
 				return err
 			}
 			if err = bucket.Put([]byte(name), encoded); err != nil {
+				return err
+			}
+			if err := saveRecoveryTx(tx, name, recoveryUpdates[name]); err != nil {
 				return err
 			}
 		}
@@ -383,6 +556,55 @@ func ApplyRestoreCursors(
 	for _, name := range names {
 		segs.restoreCursorCommitted(name, segmentCursors[name])
 	}
+	if len(names) > 0 {
+		segs.mutex.Lock()
+		for name, state := range recoveryUpdates {
+			segs.recovery[name] = state
+		}
+		segs.mutex.Unlock()
+	}
+	return nil
+}
+
+// ReplaceRecovered atomically publishes a validated full image, its cursor and its rebuild floor. A legacy corrupt
+// record without a durable checkpoint and any regressing repair are rejected.
+func (c *SegmentChangesCollectionImpl) ReplaceRecovered(item SegmentChangesItem, floor int64) error {
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+
+	state := c.Recovery(item.Name)
+	if floor < 0 {
+		return fmt.Errorf("invalid negative recovery floor %d", floor)
+	}
+	if state.Pending && !state.HasCheckpoint {
+		return fmt.Errorf("%w: %s", ErrSegmentCheckpointUnknown, item.Name)
+	}
+	if state.HasCheckpoint && floor < state.HighWater {
+		return fmt.Errorf("%w: segment %s floor %d is below %d", ErrSegmentRepairRegressing, item.Name, floor, state.HighWater)
+	}
+	item.ChangeNumber = floor
+	item.Pending = false
+	item.clearServedTillCap()
+	item.RebuildFloor = &floor
+	item.HasRebuildFloor = true
+	if item.Keys == nil {
+		item.Keys = map[string]SegmentKey{}
+	}
+	state.Pending = false
+	state.HasCheckpoint = true
+	if floor > state.HighWater {
+		state.HighWater = floor
+	}
+	state.Floor = floor
+	state.HasFloor = true
+	if err := c.saveRecordWithRecovery(item.Name, &item, state); err != nil {
+		return fmt.Errorf("committing recovered segment %s: %w", item.Name, err)
+	}
+	c.mutex.Lock()
+	c.segmentsTill[item.Name] = floor
+	delete(c.servedTillCaps, item.Name)
+	c.recovery[item.Name] = state
+	c.mutex.Unlock()
 	return nil
 }
 
@@ -418,18 +640,34 @@ func (c *SegmentChangesCollectionImpl) ClearServedTillCaps() error {
 	return nil
 }
 
-// Fetch return a SegmentChangesItem
+// Fetch returns a readable, healthy SegmentChangesItem and records newly discovered corruption before failing.
 func (c *SegmentChangesCollectionImpl) Fetch(name string) (*SegmentChangesItem, error) {
-	return c.fetch(name)
+	item, err := c.fetch(name)
+	if err == nil || errors.Is(err, ErrorKeyNotFound) || errors.Is(err, ErrorBucketNotFound) || errors.Is(err, ErrSegmentPending) {
+		return item, err
+	}
+	markErr := c.markUnreadable(name)
+	if markErr != nil {
+		return nil, fmt.Errorf("%w (persisting pending marker: %v): %w", err, markErr, ErrSegmentUnreadable)
+	}
+	return nil, fmt.Errorf("%w: %w", err, ErrSegmentUnreadable)
 }
 
-// fetch reads the record through the collection wrapper. It takes no collection lock.
+// fetch reads the record through the collection wrapper. It takes no collection lock and never writes, so writer
+// methods can call it while holding writeMutex. The public Fetch owns corruption marking.
 func (c *SegmentChangesCollectionImpl) fetch(name string) (*SegmentChangesItem, error) {
-	item, err := c.collection.FetchBy([]byte(name))
+	raw, err := c.collection.FetchBy([]byte(name))
 	if err != nil {
 		return nil, err
 	}
-	return decodeSegmentItem(name, item)
+	item, err := decodeSegmentItem(name, raw)
+	if err != nil {
+		return nil, err
+	}
+	if item.Pending || c.Recovery(name).Pending {
+		return nil, fmt.Errorf("%w: %s: %w", ErrSegmentUnreadable, name, ErrSegmentPending)
+	}
+	return item, nil
 }
 
 // saveRecord stores the segment record in one Bolt transaction. It bypasses BoltDBCollectionWrapper.SaveAs,
@@ -446,6 +684,55 @@ func (c *SegmentChangesCollectionImpl) saveRecord(name string, item *SegmentChan
 		}
 		return bucket.Put([]byte(name), encoded)
 	})
+}
+
+func (c *SegmentChangesCollectionImpl) saveRecordWithRecovery(name string, item *SegmentChangesItem, state SegmentRecoveryState) error {
+	encoded, err := encodeItem(item)
+	if err != nil {
+		return err
+	}
+	return c.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(segmentChangesCollectionName))
+		if err != nil {
+			return err
+		}
+		if err := bucket.Put([]byte(name), encoded); err != nil {
+			return err
+		}
+		return saveRecoveryTx(tx, name, state)
+	})
+}
+
+func (c *SegmentChangesCollectionImpl) markUnreadable(name string) error {
+	if c.db == nil {
+		return nil
+	}
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	return c.markUnreadableLocked(name)
+}
+
+// markUnreadableLocked atomically replaces a bad record with a pending marker when possible. On persistence failure
+// the bad record remains, while the in-memory gate still closes and the next reopen rediscovers the bad record.
+func (c *SegmentChangesCollectionImpl) markUnreadableLocked(name string) error {
+	state := c.Recovery(name)
+	state.Pending = true
+	highWater := int64(-1)
+	if state.HasCheckpoint {
+		highWater = state.HighWater
+	}
+	marker := &SegmentChangesItem{Name: name, ChangeNumber: highWater, Pending: true, Keys: map[string]SegmentKey{}}
+	err := c.saveRecordWithRecovery(name, marker, state)
+	c.mutex.Lock()
+	c.recovery[name] = state
+	delete(c.servedTillCaps, name)
+	if state.HasCheckpoint {
+		c.segmentsTill[name] = state.HighWater
+	} else {
+		delete(c.segmentsTill, name)
+	}
+	c.mutex.Unlock()
+	return err
 }
 
 // deleteRecord removes the segment record in one Bolt transaction, without the shared db lock.
@@ -475,30 +762,46 @@ func decodeSegmentItem(name string, item []byte) (*SegmentChangesItem, error) {
 
 // FetchAll return a list of SegmentChangesItem
 func (c *SegmentChangesCollectionImpl) FetchAll() ([]SegmentChangesItem, error) {
-	items, err := c.collection.FetchAll()
+	var healthy []SegmentChangesItem
+	var unreadable []string
+	var pending []string
+	err := c.db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return ErrorBucketNotFound
+		}
+		return bucket.ForEach(func(key, raw []byte) error {
+			name := string(key)
+			item, err := decodeSegmentItem(name, raw)
+			if err != nil {
+				c.logger.Error("decode error:", err)
+				unreadable = append(unreadable, name)
+				return nil
+			}
+			if item.Pending || c.Recovery(name).Pending {
+				pending = append(pending, name)
+				return nil
+			}
+			healthy = append(healthy, *item)
+			return nil
+		})
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	var toReturn = make([]SegmentChangesItem, 0)
-	for _, item := range items {
-		if item == nil {
-			continue
-		}
-
-		var q SegmentChangesItem
-		var decodeBuffer bytes.Buffer
-		decodeBuffer.Write(item)
-		errq := gob.NewDecoder(&decodeBuffer).Decode(&q)
-		if errq != nil {
-			c.collection.Logger().Error("decode error:", errq)
-			continue
-		}
-
-		toReturn = append(toReturn, q)
+	for _, name := range pending {
+		state := c.Recovery(name)
+		state.Pending = true
+		c.mutex.Lock()
+		c.recovery[name] = state
+		c.mutex.Unlock()
 	}
-
-	return toReturn, nil
+	for _, name := range unreadable {
+		if err := c.markUnreadable(name); err != nil {
+			c.logger.Error("error persisting pending segment marker:", err)
+		}
+	}
+	return healthy, nil
 }
 
 // ChangeNumber returns changeNumber

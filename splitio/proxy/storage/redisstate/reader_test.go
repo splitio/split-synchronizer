@@ -97,6 +97,10 @@ func (f *rdFake) HGet(_ context.Context, key, field string) (string, bool, error
 	return v, ok, nil
 }
 
+func (f *rdFake) ReadSegmentGeneration(_ context.Context, _, _, _ string, read func(ReadClient) error) error {
+	return read(f)
+}
+
 type rdFixture struct {
 	t    *testing.T
 	fake *rdFake
@@ -248,7 +252,7 @@ func TestReader_ValidState(t *testing.T) {
 	assert.Equal(t, SegmentState{Name: "s2", Active: map[string]int64{"k9": 31}, Removed: map[string]int64{}, ChangeNumber: 31}, segs[1])
 }
 
-func TestReader_CursorFromMetaNotMaxItem(t *testing.T) {
+func TestReader_AboveCursorSegmentIsNotCertified(t *testing.T) {
 	s := newRdFixture(t)
 	k := s.keys
 	s.hash(k.Meta(), map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "5", k.SegmentCursorField("s1"): "3"})
@@ -260,9 +264,9 @@ func TestReader_CursorFromMetaNotMaxItem(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, BootValid, state.Status)
 	assert.Equal(t, int64(5), state.FlagCursor, "the meta cursor is the cursor, not the highest item")
-	assert.Equal(t, map[string]int64{"s1": 3}, state.SegmentCursors)
-	require.Len(t, segs, 1)
-	assert.Equal(t, int64(3), segs[0].ChangeNumber)
+	assert.NotContains(t, state.SegmentCursors, "s1")
+	assert.Contains(t, state.SkippedSegments, "s1")
+	assert.Empty(t, segs)
 	assert.Equal(t, map[string]int64{"f1": 9}, rdFlagCNs(state.Flags), "item change numbers come from the index")
 }
 
@@ -396,7 +400,7 @@ func TestReader_SegmentLargerThanOnePage(t *testing.T) {
 		FingerprintField:                rdFp,
 		k.FlagCursorField():             "10",
 		k.RuleBasedSegmentCursorField(): "20",
-		k.SegmentCursorField("big"):     "40",
+		k.SegmentCursorField("big"):     "44",
 	})
 	s.hash(k.FlagData(), map[string]string{"f1": rdFlagJSON(t, "f1", statusActive, 10, "big")})
 	s.scores(k.FlagIndex(), map[string]int64{"f1": 10})
@@ -598,6 +602,7 @@ func TestReader_MinusOneCursorIsSkippedWithoutScan(t *testing.T) {
 		s := newRdFixture(t)
 		s.seedValid()
 		s.scores(s.keys.SegmentTombstones("s2"), map[string]int64{"k9": 32})
+		s.hash(s.keys.Meta(), map[string]string{s.keys.SegmentCursorField("s2"): "32"})
 
 		state, segs, err := rdRead(context.Background(), s.reader())
 		require.NoError(t, err)

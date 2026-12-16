@@ -1002,7 +1002,7 @@ func TestBootSourceOrder(t *testing.T) {
 			}
 			switch c.snapshot {
 			case "valid":
-				cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
+				cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 0)
 			case "newer":
 				cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 5)
 			case "missing":
@@ -1073,7 +1073,7 @@ func TestBootOrderRedisDisabledUnchanged(t *testing.T) {
 			cfg.Storage.Redis.Enabled = false
 			switch c.snapshot {
 			case "valid":
-				cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
+				cfg.Initialization.Snapshot = writeStartSnapshotCN(t, cfg, "", 0)
 			case "mismatch":
 				cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "1")
 			}
@@ -2235,7 +2235,7 @@ func TestBootPeekOpenFailureWithUnusableRedisExits2(t *testing.T) {
 
 // Redis state written by another configuration (foreign fingerprint): the meta is not valid, so the peek never runs.
 // Start must not take the redis branch. The outcome is asserted as the code gives it.
-func TestBootPeekNotRunForForeignRedisWithGarbageSnapshot(t *testing.T) {
+func TestBootValidatesGarbageSnapshotBeforeForeignRedisFallback(t *testing.T) {
 	startRequireRedis(t)
 	if !isolatedStartTest(t) {
 		return
@@ -2254,7 +2254,7 @@ func TestBootPeekNotRunForForeignRedisWithGarbageSnapshot(t *testing.T) {
 	if err == nil {
 		t.Fatalf("start must not succeed with a garbage snapshot payload and foreign redis state\nlogs:\n%s", logger.dump())
 	}
-	assertStartExit(t, err, common.ExitErrorDB, logger)
+	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
 	if !logger.has("belongs to another environment") {
 		t.Errorf("expected the redis state to be classified as foreign\nlogs:\n%s", logger.dump())
 	}

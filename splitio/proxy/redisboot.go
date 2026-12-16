@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-toolkit/v5/logging"
 
@@ -83,19 +85,150 @@ func redisBootFingerprint(cfg *pconf.Main) string {
 // It is a variable so tests can shorten it.
 var bootMetaTimeout = 10 * time.Second
 
+// bootPolicyTimeout bounds the optional CONFIG GET probe. Unknown policy never blocks boot longer than this.
+var bootPolicyTimeout = 2 * time.Second
+
+type bootPolicyClient interface {
+	ConfigGet(ctx context.Context, parameter string) (map[string]string, error)
+}
+
 // bootOption changes how resolveRedisBootInto decides. Without options the redis state is read in full and wins when valid.
 type bootOption func(*bootOptions)
 
 type bootOptions struct {
-	// snapshotCN returns the highest flag change number of the usable snapshot file. It is called lazily, only after a
-	// valid redis meta. An error that is a *common.InitError aborts the boot; any other error means the snapshot file
-	// cannot be opened, so redis is tried whatever its cursor is.
+	// snapshotCN is the legacy flag-only comparison seam retained for existing callers.
 	snapshotCN func() (int64, error)
+	// snapshotSummary returns the fully checked snapshot summary. Production uses this full-result comparison.
+	snapshotSummary func() (sourceSummary, error)
 }
 
 // withSnapshotCN makes the boot compare the redis flags.till with the snapshot change number and pick the newer source.
 func withSnapshotCN(f func() (int64, error)) bootOption {
 	return func(o *bootOptions) { o.snapshotCN = f }
+}
+
+func withSnapshotSummary(f func() (sourceSummary, error)) bootOption {
+	return func(o *bootOptions) { o.snapshotSummary = f }
+}
+
+// sourceSummary contains only committed/effective cursors. referencedSegments is the union driver: unreferenced
+// rows never affect source ranking. complete is false when any required segment is absent, pending or unreadable.
+type sourceSummary struct {
+	flagCursor         int64
+	rbsCursor          int64
+	segmentCursors     map[string]int64
+	referencedSegments map[string]bool
+	initialized        bool
+	complete           bool
+	capped             bool
+	unsafeHistory      bool
+	firstDifference    string
+}
+
+func redisSourceSummary(state redisstate.BootState) sourceSummary {
+	s := sourceSummary{
+		flagCursor:         state.FlagCursor,
+		rbsCursor:          state.RuleBasedSegmentCursor,
+		segmentCursors:     map[string]int64{},
+		referencedSegments: referencedSegments(state.Flags, state.RuleBasedSegments),
+		initialized:        state.Status == redisstate.BootValid && (state.FlagCursor >= 0 || state.RuleBasedSegmentCursor >= 0 || state.SegmentCount > 0),
+		complete:           state.Status == redisstate.BootValid && len(state.SkippedSegments) == 0,
+	}
+	for name, cn := range state.SegmentCursors {
+		s.segmentCursors[name] = cn
+	}
+	for name := range s.referencedSegments {
+		if cn, ok := s.segmentCursors[name]; !ok || cn < 0 {
+			s.complete = false
+		}
+	}
+	return s
+}
+
+// compareCompleteSources returns true only for a strictly newer eligible Redis result. Any segment loss vetoes Redis,
+// including when its scalar cursors are higher. Exact ties keep the snapshot.
+func compareCompleteSources(redis, snapshot sourceSummary) (bool, string) {
+	names := map[string]bool{}
+	for name := range redis.referencedSegments {
+		names[name] = true
+	}
+	for name := range snapshot.referencedSegments {
+		names[name] = true
+	}
+	ordered := make([]string, 0, len(names))
+	for name := range names {
+		ordered = append(ordered, name)
+	}
+	slices.Sort(ordered)
+
+	redisNewerSegment := false
+	firstDifference := ""
+	for _, name := range ordered {
+		rcn, rok := redis.segmentCursors[name]
+		if !rok {
+			rcn = -1
+		}
+		scn, sok := snapshot.segmentCursors[name]
+		if !sok {
+			scn = -1
+		}
+		if rcn == scn {
+			continue
+		}
+		if firstDifference == "" {
+			firstDifference = fmt.Sprintf("segment %s redis=%d snapshot=%d", name, rcn, scn)
+		}
+		if rcn < scn {
+			return false, firstDifference + "; redis segment veto"
+		}
+		redisNewerSegment = true
+	}
+	if redis.flagCursor != snapshot.flagCursor {
+		return redis.flagCursor > snapshot.flagCursor, fmt.Sprintf("flag cursors redis=%d snapshot=%d", redis.flagCursor, snapshot.flagCursor)
+	}
+	if redis.rbsCursor != snapshot.rbsCursor {
+		return redis.rbsCursor > snapshot.rbsCursor, fmt.Sprintf("rule-based segment cursors redis=%d snapshot=%d", redis.rbsCursor, snapshot.rbsCursor)
+	}
+	if redisNewerSegment {
+		return true, firstDifference
+	}
+	return false, "committed cursors are equal"
+}
+
+func referencedSegments(flags []dtos.SplitDTO, rbs []dtos.RuleBasedSegmentDTO) map[string]bool {
+	out := map[string]bool{}
+	addMatchers := func(matchers []dtos.MatcherDTO) {
+		for _, matcher := range matchers {
+			if matcher.MatcherType == constants.MatcherTypeInRuleBasedSegment {
+				continue
+			}
+			if matcher.UserDefinedSegment != nil {
+				out[matcher.UserDefinedSegment.SegmentName] = true
+			}
+		}
+	}
+	for _, flag := range flags {
+		if flag.Status != constants.SplitStatusActive {
+			continue
+		}
+		for _, condition := range flag.Conditions {
+			addMatchers(condition.MatcherGroup.Matchers)
+		}
+	}
+	for _, rb := range rbs {
+		if rb.Status != constants.SplitStatusActive {
+			continue
+		}
+		for _, condition := range rb.Conditions {
+			addMatchers(condition.MatcherGroup.Matchers)
+		}
+		for _, excluded := range rb.Excluded.Segments {
+			if excluded.Type == dtos.TypeStandard {
+				out[excluded.Name] = true
+			}
+		}
+	}
+	return out
 }
 
 // resolveRedisBootInto reads redis state and picks the boot source. It runs after the snapshot file check: a usable
@@ -140,6 +273,27 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 	// Release the read-only client when the decision is made, not at shutdown. A close error does not change the decision.
 	defer func() { _ = client.Close() }()
 
+	if policyClient, ok := client.(bootPolicyClient); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), bootPolicyTimeout)
+		values, policyErr := policyClient.ConfigGet(ctx, "maxmemory-policy")
+		cancel()
+		policy := ""
+		if policyErr == nil {
+			policy = strings.ToLower(strings.TrimSpace(values["maxmemory-policy"]))
+		}
+		switch {
+		case policyErr != nil:
+			logger.Info("redis maxmemory-policy could not be verified; continuing with unknown eviction safety")
+		case policy == "":
+			logger.Info("redis maxmemory-policy is empty or unavailable; continuing with unknown eviction safety")
+		case policy != "noeviction":
+			logger.Warning(fmt.Sprintf("redis maxmemory-policy %q is not noeviction; refusing the redis boot source", policy))
+			return fallbackBootDecision(cfg, nil, "redis eviction policy is not noeviction"), nil
+		}
+	} else {
+		logger.Info("redis maxmemory-policy probe is unsupported; continuing with unknown eviction safety")
+	}
+
 	keys, err := redisstate.NewKeys(client.Prefix(), cfg.Apikey, cfg.Storage.Redis.Namespace)
 	if err != nil {
 		return BootDecision{}, common.NewInitError(fmt.Errorf("error building redis state keys: %w", err), common.ExitInvalidConfiguration)
@@ -151,10 +305,11 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 
 	// With a usable snapshot file only the meta is read first, under one total deadline, and the snapshot wins unless
 	// redis is valid and strictly newer.
-	// TODO(FME-22635): refuse the redis source on an evicting maxmemory-policy once the probe exists.
 	var snapCN int64
+	var snapSummary sourceSummary
 	snapCNKnown := false
-	if opts.snapshotCN != nil {
+	snapSummaryKnown := false
+	if opts.snapshotCN != nil || opts.snapshotSummary != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), bootMetaTimeout)
 		meta, merr := reader.ReadMeta(ctx)
 		cancel()
@@ -175,17 +330,28 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 			}
 			return decideFromState(cfg, logger, state)
 		}
-		cn, cerr := opts.snapshotCN()
-		var initErr *common.InitializationError
-		if errors.As(cerr, &initErr) {
-			return BootDecision{}, cerr
-		}
-		if cerr == nil {
-			snapCN, snapCNKnown = cn, true
-			if meta.FlagCursor <= cn {
-				state := redisstate.BootState{Status: meta.Status, Reason: meta.Reason, FlagCursor: meta.FlagCursor, RuleBasedSegmentCursor: -1}
-				logger.Info(fmt.Sprintf("redis flags.till %d is not newer than snapshot change number %d, using the snapshot file", meta.FlagCursor, cn))
-				return fallbackBootDecision(cfg, &state, reasonRedisNotNewer), nil
+		if opts.snapshotSummary != nil {
+			summary, cerr := opts.snapshotSummary()
+			var initErr *common.InitializationError
+			if errors.As(cerr, &initErr) {
+				return BootDecision{}, cerr
+			}
+			if cerr == nil && summary.initialized && summary.complete {
+				snapSummary, snapSummaryKnown = summary, true
+			}
+		} else {
+			cn, cerr := opts.snapshotCN()
+			var initErr *common.InitializationError
+			if errors.As(cerr, &initErr) {
+				return BootDecision{}, cerr
+			}
+			if cerr == nil {
+				snapCN, snapCNKnown = cn, true
+				if meta.FlagCursor <= cn {
+					state := redisstate.BootState{Status: meta.Status, Reason: meta.Reason, FlagCursor: meta.FlagCursor, RuleBasedSegmentCursor: -1}
+					logger.Info(fmt.Sprintf("redis flags.till %d is not newer than snapshot change number %d, using the snapshot file", meta.FlagCursor, cn))
+					return fallbackBootDecision(cfg, &state, reasonRedisNotNewer), nil
+				}
 			}
 		}
 	}
@@ -216,6 +382,15 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 		}
 		return fallbackBootDecision(cfg, &state, "redis unreachable at boot"), nil
 	}
+	if snapSummaryKnown && state.Status == redisstate.BootValid {
+		redisSummary := redisSourceSummary(state)
+		redisWins, reason := compareCompleteSources(redisSummary, snapSummary)
+		if !redisSummary.complete || !redisWins {
+			logger.Info(fmt.Sprintf("using the complete snapshot file after full redis comparison: %s", reason))
+			return fallbackBootDecision(cfg, &state, reasonRedisNotNewer), nil
+		}
+		logger.Info(fmt.Sprintf("using redis after full snapshot comparison: %s", reason))
+	}
 	if snapCNKnown && state.Status == redisstate.BootValid && state.FlagCursor <= snapCN {
 		// The full read reads the meta again and found it no longer newer: the snapshot file wins.
 		logger.Info(fmt.Sprintf("redis flags.till %d is not newer than snapshot change number %d, using the snapshot file", state.FlagCursor, snapCN))
@@ -224,6 +399,9 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 	decision, err := decideFromState(cfg, logger, state)
 	if err == nil && snapCNKnown && decision.Source == BootSourceRedis {
 		decision.Reason = fmt.Sprintf("redis flags.till %d is newer than snapshot change number %d", state.FlagCursor, snapCN)
+	}
+	if err == nil && snapSummaryKnown && decision.Source == BootSourceRedis {
+		decision.Reason = "redis is strictly newer after full source comparison"
 	}
 	return decision, err
 }
@@ -273,6 +451,9 @@ func decideFromState(cfg *pconf.Main, logger logging.LoggerInterface, state redi
 		if len(state.SkippedSegments) > 0 {
 			logger.Warning(fmt.Sprintf("%d segments were not restored from redis and will be refetched from the cloud: %s",
 				len(state.SkippedSegments), skippedSummary(state)))
+			if cfg.Offline || cfg.Initialization.Snapshot != "" {
+				return fallbackBootDecision(cfg, &state, "redis state has skipped segments"), nil
+			}
 		}
 		logger.Info(fmt.Sprintf("starting from redis state (%d segments, %d flags, %d rule-based segments)",
 			state.SegmentCount, len(state.Flags), len(state.RuleBasedSegments)))
@@ -323,10 +504,8 @@ func applyRedisCursors(boot BootDecision, splits *storage.ProxySplitStorageImpl,
 
 // liftRestoreTillCaps lifts the till caps ApplyCommittedCursors set. Call it once the first sync has succeeded: the
 // sync has then redelivered everything above the committed cursors, so the real till can be served.
-func liftRestoreTillCaps(splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) {
-	splits.LiftServedTillCap()
-	rbs.LiftServedTillCap()
-	segs.LiftServedTillCaps()
+func liftRestoreTillCaps(splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) error {
+	return errors.Join(splits.LiftServedTillCap(), rbs.LiftServedTillCap(), segs.LiftServedTillCaps())
 }
 
 // maxLoggedSkipped caps how many skipped segments are named in one log line.
@@ -397,12 +576,13 @@ const bootAdminUnavailable = "proxy is starting"
 // unauthenticated, like the real ones. startBootAdmin owns the serve goroutine; stop shuts the server down and joins
 // it. The full admin server replaces it once the storages it needs exist.
 type bootAdmin struct {
-	server  *http.Server  // set before the serve goroutine starts, read-only afterwards
-	once    sync.Once     // makes stop idempotent
-	done    chan struct{} // closed when the serve goroutine exits
-	logger  logging.LoggerInterface
-	phase   atomic.Value // current boot phase string, written by setPhase and read by the health handler
-	summary atomic.Value // BootSummary of the boot decision, written by setSummary and read by the health handler
+	server    *http.Server  // set before the serve goroutine starts, read-only afterwards
+	once      sync.Once     // makes stop idempotent
+	done      chan struct{} // closed when the serve goroutine exits
+	logger    logging.LoggerInterface
+	phase     atomic.Value // current boot phase string, written by setPhase and read by the health handler
+	summary   atomic.Value // BootSummary of the boot decision, written by setSummary and read by the health handler
+	readiness atomic.Value // optional func() bool, set once segment integrity is known
 }
 
 // setSummary records the boot decision summary served under "redis" on the boot health routes. It is safe on a nil receiver.
@@ -416,6 +596,12 @@ func (b *bootAdmin) setSummary(s BootSummary) {
 func (b *bootAdmin) setPhase(phase string) {
 	if b != nil {
 		b.phase.Store(phase)
+	}
+}
+
+func (b *bootAdmin) setReadiness(ready func() bool) {
+	if b != nil && ready != nil {
+		b.readiness.Store(ready)
 	}
 }
 
@@ -440,6 +626,13 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 			redis["source"] = string(s.Source)
 			redis["reason"] = s.Reason
 			redis["skippedSegments"] = s.SkippedSegments
+		}
+		ready := true
+		if check, ok := b.readiness.Load().(func() bool); ok {
+			ready = check()
+		}
+		if !ready {
+			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"healthy":      false,
@@ -498,4 +691,17 @@ func newProxyStorages(db persistent.DBWrapper, logger logging.LoggerInterface, c
 	return storage.NewProxySplitStorage(db, logger, flagsets.NewFlagSetFilter(cfg.FlagSetsFilter), preloadFromDisk),
 		storage.NewProxyRuleBasedSegmentsStorage(db, logger, preloadFromDisk),
 		storage.NewProxySegmentStorage(db, logger, preloadFromDisk)
+}
+
+func proxySnapshotUnsafe(splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segments *storage.ProxySegmentStorageImpl) bool {
+	return splits.HasServedTillCap() || rbs.HasServedTillCap() || segments.UnsafeSnapshot()
+}
+
+func proxySnapshotGuard(splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segments *storage.ProxySegmentStorageImpl) func() error {
+	return func() error {
+		if proxySnapshotUnsafe(splits, rbs, segments) {
+			return persistent.ErrSnapshotUnsafe
+		}
+		return nil
+	}
 }

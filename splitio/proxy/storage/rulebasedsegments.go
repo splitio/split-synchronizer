@@ -40,12 +40,20 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) CapServedTill(cn int64) {
 	p.tillCap.set("", cn)
 }
 
+func (p *ProxyRuleBasedSegmentsStorageImpl) capRestoredTill(cn int64) {
+	p.tillCap.setWithFilter("", cn, true)
+}
+
+func (p *ProxyRuleBasedSegmentsStorageImpl) HasServedTillCap() bool { return p.tillCap.any() }
+
 // LiftServedTillCap removes the till cap set by CapServedTill, so incremental ChangesSince serves the real till again.
-func (p *ProxyRuleBasedSegmentsStorageImpl) LiftServedTillCap() {
+func (p *ProxyRuleBasedSegmentsStorageImpl) LiftServedTillCap() error {
 	if err := p.db.ClearServedTillCap(); err != nil {
 		p.logger.Error("error clearing persisted rule-based segment restore cap: ", err)
+		return err
 	}
 	p.tillCap.lift()
+	return nil
 }
 
 // WithRedisWriter sets the writer that mirrors rule-based segment changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
@@ -76,7 +84,7 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 	}
 	if restoreBackup {
 		if cn, ok := disk.ServedTillCap(); ok {
-			result.tillCap.set("", cn)
+			result.tillCap.setWithFilter("", cn, true)
 		}
 	}
 	return result
@@ -139,6 +147,18 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 		}
 		all := p.snapshot.All()
 		p.mtx.RUnlock()
+		capCN, capped := p.tillCap.get("")
+		capped = capped && p.tillCap.filtering("")
+		if capped {
+			filtered := all[:0]
+			for _, rb := range all {
+				if rb.ChangeNumber <= capCN {
+					filtered = append(filtered, rb)
+				}
+			}
+			all = filtered
+		}
+		cn = p.tillCap.apply("", cn, since)
 		return &dtos.RuleBasedSegmentsDTO{Since: since, Till: cn, RuleBasedSegments: all}, nil
 	}
 
@@ -155,6 +175,17 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 		return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 	}
 	views := p.historic.GetUpdatedSince(since)
+	capCN, capped := p.tillCap.get("")
+	capped = capped && p.tillCap.filtering("")
+	if capped {
+		filtered := views[:0]
+		for idx := range views {
+			if views[idx].LastUpdated <= capCN {
+				filtered = append(filtered, views[idx])
+			}
+		}
+		views = filtered
+	}
 	namesToFetch := make([]string, 0, len(views))
 	all := make([]dtos.RuleBasedSegmentDTO, 0, len(views))
 	till := max(since, cn)
@@ -172,6 +203,9 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 	p.mtx.RUnlock()
 
 	for name, rbSegments := range fetched {
+		if rbSegments != nil && capped && rbSegments.ChangeNumber > capCN {
+			continue
+		}
 		if rbSegments == nil {
 			p.logger.Warning(fmt.Sprintf(
 				"possible inconsistency between historic & snapshot storages. Rule-based segment `%s` is missing in the latter",

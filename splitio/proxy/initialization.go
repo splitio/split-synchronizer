@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -31,6 +32,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
 	"github.com/splitio/go-split-commons/v10/conf"
+	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-split-commons/v10/service/api"
@@ -57,6 +59,16 @@ type reconciliationLoggingSynchronizer struct {
 	synchronizer.Synchronizer
 	logger  logging.LoggerInterface
 	started atomic.Bool
+}
+
+type recoveryAwareManager struct {
+	synchronizer.Manager
+	recovery *SegmentRecovery
+}
+
+func (m *recoveryAwareManager) Stop() {
+	m.Manager.Stop()
+	m.recovery.Stop()
 }
 
 func (s *reconciliationLoggingSynchronizer) SyncAll() error {
@@ -177,9 +189,14 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	peek := &snapshotPeek{payload: snapPayload, logger: logger}
 	defer peek.remove()
 
+	var checkedSnapshotSummary sourceSummary
+	if snapUsable {
+		checkedSnapshotSummary, snapErr = peek.sourceSummary()
+		snapUsable = snapErr == nil
+	}
 	var bootOpts []bootOption
 	if snapUsable && redisRead {
-		bootOpts = append(bootOpts, withSnapshotCN(peek.changeNumber))
+		bootOpts = append(bootOpts, withSnapshotSummary(func() (sourceSummary, error) { return checkedSnapshotSummary, nil }))
 	}
 	boot, err := resolveRedisBootInto(cfg, logger, newBootReadClient, sink, bootOpts...)
 	if err != nil {
@@ -189,6 +206,10 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		// The snapshot file could not be opened: it is not usable, the redis decision above stands.
 		snapUsable = false
 		snapErr = peek.err
+	}
+	if boot.Source == BootSourceSnapshotFile && !snapUsable && boot.State != nil && len(boot.State.SkippedSegments) > 0 {
+		// With no complete snapshot, online mode may stage valid partial Redis solely for named full repair.
+		boot.Source = BootSourceRedis
 	}
 	if boot.Source == BootSourceSnapshotFile && !snapUsable {
 		// A configured but missing, ignored or unopenable snapshot file restores nothing: the effective source is cold, for
@@ -258,6 +279,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	// Setup fetchers & recorders
 	splitAPI := api.NewSplitAPI(cfg.Apikey, *advanced, logger, metadata)
+	validatedSegments := newValidatedSegmentFetcher(cfg.Apikey, *advanced, logger, metadata)
 
 	// Proxy storages already implement the observable interface, so no need to wrap them
 	// Redis boots set splitStorage earlier (sink setup) and restore into it, so this branch runs only for non-Redis boots.
@@ -268,6 +290,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err := applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage); err != nil {
 		return err
 	}
+	bootAdminServer.setReadiness(func() bool { return !segmentStorage.HasPending() })
 	if afterRestoreHook != nil {
 		afterRestoreHook(splitStorage)
 	}
@@ -358,7 +381,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	managedSync := &reconciliationLoggingSynchronizer{Synchronizer: sync, logger: logger}
 
 	mstatus := make(chan int, 1)
-	syncManager, err := synchronizer.NewSynchronizerManager(
+	baseSyncManager, err := synchronizer.NewSynchronizerManager(
 		managedSync,
 		logger,
 		*advanced,
@@ -373,6 +396,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
 	}
+	recovery := newSegmentRecovery(segmentStorage, validatedSegments, logger, time.Duration(cfg.Sync.SegmentRefreshRateMs)*time.Millisecond)
+	var syncManager synchronizer.Manager = &recoveryAwareManager{Manager: baseSyncManager, recovery: recovery}
 	// An error return after the sync tasks start must stop them before the deferred boot db discard runs (defers run
 	// last in first out), otherwise they keep writing into a closed db. Stop is a no-op if the manager never ran.
 	defer func() {
@@ -387,9 +412,15 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// health monitors are only started after successful init (otherwise they'll fail if the app doesn't sync correctly within the
 	/// specified refresh period)
 	before := time.Now()
+	var syncCertified atomic.Bool
 	err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+		syncCertified.Store(true)
 		bootReport.MarkInitialSyncComplete()
-		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
+		if !segmentStorage.HasPending() {
+			if err := liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage); err != nil {
+				logger.Warning(fmt.Sprintf("initial restore cap clear is incomplete; guarded exports remain closed and maintenance will retry: %v", err))
+			}
+		}
 		logger.Info("Synchronizer tasks started")
 		// Opens the writer gate. In lease mode the writer's own Start resync runs against the populated source, because the
 		// gate opens before any acquire, so no second resync is scheduled (D11).
@@ -413,7 +444,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 			map[string]int64{cfg.Apikey: 1},
 			nil,
 		)
-	})
+	}, recovery.Done())
 	switch err {
 	case errRetrying:
 		logger.Warning("Failed to perform initial sync with Split servers but continuing from snapshot. Will keep retrying in BG")
@@ -421,6 +452,12 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		logger.Error("Initial synchronization failed. Either Split is unreachable or the SDK key is incorrect. Aborting execution.")
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
 	}
+	recovery.Start(context.Background(), func() error {
+		if !syncCertified.Load() || segmentStorage.HasPending() {
+			return nil
+		}
+		return liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
+	})
 
 	rtm := common.NewRuntime(false, syncManager, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
 	storages := adminCommon.Storages{
@@ -447,23 +484,25 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 
 	adminServer, err := admin.NewServer(&admin.Options{
-		Host:              cfg.Admin.Host,
-		Port:              int(cfg.Admin.Port),
-		Name:              "Split Proxy dashboard",
-		Proxy:             true,
-		Username:          cfg.Admin.Username,
-		Password:          cfg.Admin.Password,
-		Logger:            logger,
-		Storages:          storages,
-		Runtime:           rtm,
-		Snapshotter:       dbInstance,
-		HcAppMonitor:      appMonitor,
-		HcServicesMonitor: servicesMonitor,
-		FullConfig:        cfgForAdmin,
-		TLS:               adminTLSConfig,
-		FlagSpecVersion:   cfg.FlagSpecVersion,
-		FlagSetsFilter:    cfg.FlagSetsFilter,
-		Hash:              strconv.Itoa(int(hash)),
+		Host:                 cfg.Admin.Host,
+		Port:                 int(cfg.Admin.Port),
+		Name:                 "Split Proxy dashboard",
+		Proxy:                true,
+		Username:             cfg.Admin.Username,
+		Password:             cfg.Admin.Password,
+		Logger:               logger,
+		Storages:             storages,
+		Runtime:              rtm,
+		Snapshotter:          persistent.NewGuardedSnapshotter(dbInstance, func() bool { return proxySnapshotUnsafe(splitStorage, ruleBasedStorage, segmentStorage) }),
+		ApplicationReadiness: func() bool { return !segmentStorage.HasPending() },
+		SnapshotGuard:        proxySnapshotGuard(splitStorage, ruleBasedStorage, segmentStorage),
+		HcAppMonitor:         appMonitor,
+		HcServicesMonitor:    servicesMonitor,
+		FullConfig:           cfgForAdmin,
+		TLS:                  adminTLSConfig,
+		FlagSpecVersion:      cfg.FlagSpecVersion,
+		FlagSetsFilter:       cfg.FlagSetsFilter,
+		Hash:                 strconv.Itoa(int(hash)),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -483,6 +522,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		SplitFetcher:                splitAPI.SplitFetcher,
 		ProxySplitStorage:           splitStorage,
 		ProxySegmentStorage:         segmentStorage,
+		SegmentFetcher:              validatedSegments,
 		ProxyRBSegmentStorage:       ruleBasedStorage,
 		ImpressionsSink:             impressionTask,
 		ImpressionCountSink:         impressionCountTask,
@@ -621,6 +661,123 @@ func (p *snapshotPeek) changeNumber() (int64, error) {
 	return cn, nil
 }
 
+// sourceSummary validates the complete snapshot and returns its committed/effective cursors for the shared selector.
+func (p *snapshotPeek) sourceSummary() (sourceSummary, error) {
+	path, werr := snapshot.WritePayloadToTmpFile(p.payload)
+	p.path = path
+	if werr != nil {
+		return sourceSummary{}, common.NewInitError(fmt.Errorf("error writing temporary snapshot file: %w", werr), common.ExitErrorDB)
+	}
+	summary, perr := peekSnapshotSourceSummary(path, p.logger)
+	if perr != nil {
+		p.logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", perr))
+		p.err = perr
+		return sourceSummary{}, perr
+	}
+	return summary, nil
+}
+
+func peekSnapshotSourceSummary(path string, logger logging.LoggerInterface) (sourceSummary, error) {
+	db, err := persistent.NewBoltWrapper(path, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	if err != nil {
+		return sourceSummary{}, err
+	}
+	defer func() {
+		if cerr := db.Discard(); cerr != nil {
+			logger.Warning(fmt.Sprintf("error closing the snapshot database after validation: %v", cerr))
+		}
+	}()
+
+	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil), capture: true}
+	splits := persistent.NewSplitChangesCollection(db, counter)
+	rbs := persistent.NewRBChangesCollection(db, counter)
+	segments := persistent.NewSegmentChangesCollection(db, counter)
+	flags, err := splits.FetchAll()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		return sourceSummary{}, fmt.Errorf("reading snapshot flags: %w", err)
+	}
+	rules, err := rbs.FetchAll()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		return sourceSummary{}, fmt.Errorf("reading snapshot rule-based segments: %w", err)
+	}
+	segmentItems, err := segments.FetchAll()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		return sourceSummary{}, fmt.Errorf("reading snapshot segments: %w", err)
+	}
+	flagMetadata, rbsMetadata, err := persistent.SourceCursorPresence(db)
+	if err != nil {
+		return sourceSummary{}, err
+	}
+	if counter.errors != 0 {
+		return sourceSummary{}, fmt.Errorf("snapshot contains unreadable safety metadata or entity records: %s", strings.Join(counter.messages, "; "))
+	}
+
+	recoveryStates := segments.RecoveryStates()
+	for name, state := range recoveryStates {
+		if state.Pending {
+			return sourceSummary{}, fmt.Errorf("snapshot segment %s is pending validated recovery", name)
+		}
+	}
+	_, flagCap := splits.ServedTillCap()
+	_, rbsCap := rbs.ServedTillCap()
+	summary := sourceSummary{
+		flagCursor:         storage.EffectiveFlagCursor(splits.ChangeNumber(), flagCap, flags),
+		rbsCursor:          persistent.EffectiveCursor(rbs.ChangeNumber(), rbsCap, maxRuleBasedChangeNumber(rules)),
+		segmentCursors:     map[string]int64{},
+		referencedSegments: referencedSegments(flags, rules),
+		initialized:        flagMetadata || rbsMetadata || len(flags) != 0 || len(rules) != 0 || len(segmentItems) != 0,
+		complete:           true,
+		capped:             flagCap || rbsCap,
+	}
+	if !summary.initialized {
+		return sourceSummary{}, errors.New("snapshot has no committed source metadata or entities")
+	}
+	for _, item := range segmentItems {
+		if item.HasRebuildFloor || item.RebuildFloor != nil || recoveryStates[item.Name].HasFloor {
+			summary.unsafeHistory = true
+		}
+		hasCap := item.HasServedTillCap || item.ServedTillCap != nil
+		cursor := item.ChangeNumber
+		if hasCap {
+			summary.capped = true
+		} else {
+			for _, key := range item.Keys {
+				if key.ChangeNumber > cursor {
+					cursor = key.ChangeNumber
+				}
+			}
+		}
+		if hasCap {
+			capCN := int64(0)
+			if item.ServedTillCap != nil {
+				capCN = *item.ServedTillCap
+			}
+			for _, key := range item.Keys {
+				if key.ChangeNumber > capCN {
+					return sourceSummary{}, fmt.Errorf("snapshot segment %s contains keys above its committed cap", item.Name)
+				}
+			}
+		}
+		summary.segmentCursors[item.Name] = cursor
+	}
+	for name := range summary.referencedSegments {
+		if cn, ok := summary.segmentCursors[name]; !ok || cn < 0 {
+			return sourceSummary{}, fmt.Errorf("snapshot is missing required segment %s", name)
+		}
+	}
+	return summary, nil
+}
+
+func maxRuleBasedChangeNumber(items []dtos.RuleBasedSegmentDTO) int64 {
+	var out int64
+	for _, item := range items {
+		if item.ChangeNumber > out {
+			out = item.ChangeNumber
+		}
+	}
+	return out
+}
+
 // remove deletes the temporary copy unless it is kept. A failure is logged, not fatal (Windows cannot remove an open file).
 func (p *snapshotPeek) remove() {
 	if p.path == "" || p.keep {
@@ -731,7 +888,7 @@ func coldStartBackoff(attempt int) time.Duration {
 	return d
 }
 
-func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) error {
+func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func(), stop ...<-chan struct{}) error {
 	attemptInit := func() bool {
 		go m.Start()
 		status := <-mstatus
@@ -763,12 +920,25 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 	go func() {
 		boff := backoff.New(2, 10*time.Minute)
 		for !attemptInit() {
-			time.Sleep(boff.Next())
+			timer := time.NewTimer(boff.Next())
+			select {
+			case <-timer.C:
+			case <-stopChannel(stop):
+				timer.Stop()
+				return
+			}
 		}
 	}()
 
 	return errRetrying
 
+}
+
+func stopChannel(stop []<-chan struct{}) <-chan struct{} {
+	if len(stop) != 0 && stop[0] != nil {
+		return stop[0]
+	}
+	return nil
 }
 
 func getAppCounterConfigs() (hcAppCounter.ThresholdConfig, hcAppCounter.ThresholdConfig, hcAppCounter.ThresholdConfig) {

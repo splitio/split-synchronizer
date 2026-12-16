@@ -272,7 +272,7 @@ func TestOfflineRedisBootReadOnly(t *testing.T) {
 		assertInvalidConfiguration(t, err)
 	})
 
-	t.Run("usable snapshot is served and redis is not read", func(t *testing.T) {
+	t.Run("strictly newer redis wins over a usable snapshot", func(t *testing.T) {
 		fp := seedOfflineRedis(t, "offlinesnap")
 		opens := countBootReads(t)
 		cfg := offlineRedisCfg(t, "offlinesnap", fp)
@@ -282,14 +282,13 @@ func TestOfflineRedisBootReadOnly(t *testing.T) {
 			t.Fatalf("expected the snapshot to boot, got %v", err)
 		}
 		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
-		assert.Equal(t, BootSourceSnapshotFile, boot.source)
-		assert.Equal(t, int32(0), opens.Load())
+		assert.Equal(t, BootSourceRedis, boot.source)
+		assert.Greater(t, opens.Load(), int32(0))
 	})
 }
 
-// TestOfflineRedisBootServesRealTill: offline never runs a first sync, so the till cap set from the committed cursor
-// must not stay. An item above the cursor is served with its own change number as the till.
-func TestOfflineRedisBootServesRealTill(t *testing.T) {
+// Offline never runs a first sync, so the committed cursor cap and above-cursor filtering remain active.
+func TestOfflineRedisBootRetainsCommittedTillCap(t *testing.T) {
 	seed := redisStateTestConfig(t)
 	seed.Storage.Redis.Namespace = "offlineabove"
 	keys := startSeedRedisFlags(t, seed)
@@ -317,7 +316,8 @@ func TestOfflineRedisBootServesRealTill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ChangesSince: %v", err)
 	}
-	assert.Equal(t, int64(5), changes.Till, "the offline till must not stay capped at the cursor")
+	assert.Equal(t, int64(3), changes.Till, "the offline till stays at the committed cursor")
+	assert.Empty(t, changes.Splits, "above-cursor flags are not certified offline")
 }
 
 // offlineReadCommands are the only commands the offline boot read may issue.
@@ -371,6 +371,14 @@ func (c *offlineRecordingClient) ZCard(ctx context.Context, key string) (int64, 
 func (c *offlineRecordingClient) HGet(ctx context.Context, key, field string) (string, bool, error) {
 	c.rec.note("HGet")
 	return c.bootReadClient.HGet(ctx, key, field)
+}
+
+func (c *offlineRecordingClient) ReadSegmentGeneration(ctx context.Context, metaKey, activeKey, removedKey string, read func(redisstate.ReadClient) error) error {
+	transactional, ok := c.bootReadClient.(redisstate.SegmentGenerationReadClient)
+	if !ok {
+		return read(c)
+	}
+	return transactional.ReadSegmentGeneration(ctx, metaKey, activeKey, removedKey, read)
 }
 
 // recordOfflineBootReads wraps the boot read client seam so every offline boot read of the test is recorded.

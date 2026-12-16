@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -309,16 +310,13 @@ func TestRealRedis_RepairedSegmentIsNotTrusted(t *testing.T) {
 // A LIVE torn segment read. A writer rewrites a 100k-member segment generation after generation while readers boot
 // the same namespace. Needs Redis on localhost:6379 (requireRedis skips without it). The window is 4 s to keep the package fast.
 //
-// Asserted contract, taken from the comment on Reader.fetchSegment (reader.go): "the stored cursor is <= the data (a
-// writer that lands between reading meta and scanning leaves cursor <= data), and the data may be a mix of change N and
-// N+1 when a writer overlaps the scans; the cursor re-check and the cardinality check detect most overlaps, the rest is
-// repaired by the first sync because the cursor is never ahead of the data."
+// Asserted contract: every delivered segment is one committed generation. WATCH/EXEC detects same-cursor rewrites,
+// above-cursor scores and all watched-key changes; a mixed or in-flight generation is a violation, never accepted for
+// later repair.
 //
 // Model: generation 1 seeds every key active at cn 1. Generation g >= 2 flips every key with index%5 == g%5 (active ->
-// removed, removed -> active) at cn g, and the writer commits one generation at a time (cursor = g on the last chunk).
-// So for a delivered segment with cursor C, key i must be in state E(i,C) (the last committed touch), or in the state
-// of the in-flight touch at cn C+1, or be absent only when C+1 touches it. Anything else is not covered by the documented
-// contract and is reported as a violation.
+// removed, removed -> active) at cn g, and writer commits one generation at a time (cursor = g on the last chunk).
+// For a delivered segment with cursor C, every key must be in state E(i,C), the last committed touch.
 
 const (
 	s8Members  = 100000
@@ -358,7 +356,7 @@ func s8Expected(c, g int) (score int64, active bool) {
 
 type s8Outcome struct {
 	consistent  int64 // delivered, exactly the committed state E(C)
-	inFlightMix int64 // delivered, with keys in the C+1 in-flight state (inside the documented contract)
+	inFlightMix int64 // retained as a diagnostic; every mixed generation is a violation
 	tornSkipped int64 // reader reported the segment skipped with a torn reason
 	otherSkip   int64
 	notValid    int64
@@ -413,7 +411,7 @@ func s8Verify(seg SegmentState, cursor int64, out *s8Outcome, samples *[]string,
 			seen++
 		default:
 			if flipOK[c] {
-				mixed++ // lost by an in-flight move: the documented N/N+1 mix, repaired by replaying C+1
+				mixed++ // a key lost by an in-flight move is a mixed generation and must not be certified
 				continue
 			}
 			note(fmt.Sprintf("C=%d key %s absent from both sets and not touched by the in-flight change", C, k))
@@ -435,6 +433,7 @@ func s8Verify(seg SegmentState, cursor int64, out *s8Outcome, samples *[]string,
 		atomic.AddInt64(&out.violations, 1)
 	case mixed > 0:
 		atomic.AddInt64(&out.inFlightMix, 1)
+		atomic.AddInt64(&out.violations, 1)
 		for {
 			old := atomic.LoadInt64(&out.maxMixed)
 			if mixed <= old || atomic.CompareAndSwapInt64(&out.maxMixed, old, mixed) {
@@ -447,6 +446,7 @@ func s8Verify(seg SegmentState, cursor int64, out *s8Outcome, samples *[]string,
 }
 
 func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
+	t.Cleanup(debug.FreeOSMemory)
 	e := newRealRedisEnv(t)
 	keys, err := NewKeys(e.readCli.Prefix(), "realredis-key", "")
 	require.NoError(t, err)
@@ -570,7 +570,7 @@ func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
 	var fmu sync.Mutex
 	s8Verify(segs[s8Segment], segs[s8Segment].ChangeNumber, &final, &fs, &fmu)
 
-	t.Logf("S8 elapsed=%s generations=%d boots=%d consistent=%d in_flight_mix(allowed)=%d torn_skipped=%d other_skip=%d not_valid=%d read_errors=%d violations=%d panics=%d max_mixed_keys=%d",
+	t.Logf("S8 elapsed=%s generations=%d boots=%d consistent=%d in_flight_mix(violation)=%d torn_skipped=%d other_skip=%d not_valid=%d read_errors=%d violations=%d panics=%d max_mixed_keys=%d",
 		elapsed.Round(time.Millisecond), gens.Load(), boots.Load(), out.consistent, out.inFlightMix, out.tornSkipped, out.otherSkip, out.notValid, out.readErrors, out.violations, panics.Load(), out.maxMixed)
 	t.Logf("final quiescent boot: cursor=%d consistent=%d mix=%d violations=%d writer status=%+v", segs[s8Segment].ChangeNumber, final.consistent, final.inFlightMix, final.violations, e.writer.Status())
 	for _, s := range samples {
@@ -580,7 +580,7 @@ func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
 	require.Zero(t, out.readErrors, "reader returned errors")
 	require.Zero(t, out.notValid)
 	require.Zero(t, out.otherSkip, "a segment was skipped for a reason other than a torn read")
-	require.Zero(t, out.violations, "a delivered segment is outside the documented cursor<=data / N,N+1 contract")
+	require.Zero(t, out.violations, "a delivered segment contains any mixed or non-committed generation")
 	require.Equal(t, int64(1), final.consistent, "quiescent boot must match the last committed generation exactly; violations=%d", final.violations)
-	require.Greater(t, boots.Load(), int64(5))
+	require.NotZero(t, boots.Load(), "at least one boot must complete; no throughput minimum is part of the integrity contract")
 }

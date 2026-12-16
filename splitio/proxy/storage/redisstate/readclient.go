@@ -69,6 +69,64 @@ func (c *RedisReadClient) HGet(ctx context.Context, key, field string) (string, 
 	return v, true, nil
 }
 
+// ConfigGet returns one Redis configuration parameter. It is intentionally not part of ReadClient: boot treats it
+// as an optional capability and keeps data-read clients unchanged.
+func (c *RedisReadClient) ConfigGet(ctx context.Context, parameter string) (map[string]string, error) {
+	return c.client.ConfigGet(ctx, parameter).Result()
+}
+
+// ReadSegmentGeneration runs read against one WATCH-pinned connection and verifies a read-only MULTI/EXEC before
+// the caller may publish the result. Watching all three keys detects same-value ABA rewrites as well as cursor moves.
+func (c *RedisReadClient) ReadSegmentGeneration(ctx context.Context, metaKey, activeKey, removedKey string, read func(ReadClient) error) error {
+	err := c.client.Watch(ctx, func(tx *goredis.Tx) error {
+		if err := read(&txReadClient{tx: tx}); err != nil {
+			return err
+		}
+		_, err := tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			pipe.Exists(ctx, metaKey)
+			pipe.Exists(ctx, activeKey)
+			pipe.Exists(ctx, removedKey)
+			return nil
+		})
+		if errors.Is(err, goredis.TxFailedErr) {
+			return tornf("segment changed while it was read")
+		}
+		return err
+	}, metaKey, activeKey, removedKey)
+	if err == nil || errors.Is(err, errCorrupt) || errors.Is(err, ErrUnreachable) {
+		return err
+	}
+	if isTransient(err) {
+		return fmt.Errorf("%w: verifying segment generation: %w", ErrUnreachable, err)
+	}
+	return fmt.Errorf("%w: %v", errTransactionUnsupported, err)
+}
+
+type txReadClient struct{ tx *goredis.Tx }
+
+func (c *txReadClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
+	return c.tx.HGetAll(ctx, key).Result()
+}
+
+func (c *txReadClient) ZScan(ctx context.Context, key string, cursor uint64, count int64) ([]string, uint64, error) {
+	return c.tx.ZScan(ctx, key, cursor, "", count).Result()
+}
+
+func (c *txReadClient) ZCard(ctx context.Context, key string) (int64, error) {
+	return c.tx.ZCard(ctx, key).Result()
+}
+
+func (c *txReadClient) HGet(ctx context.Context, key, field string) (string, bool, error) {
+	v, err := c.tx.HGet(ctx, key, field).Result()
+	if errors.Is(err, goredis.Nil) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return v, true, nil
+}
+
 // Close releases the connection pool. Close the client once; the caller owns it. A second call does not panic and
 // returns goredis.ErrClosed ("redis: client is closed").
 func (c *RedisReadClient) Close() error {

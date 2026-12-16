@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/splitio/gincache"
@@ -16,6 +17,11 @@ const (
 	// StickyContextKey should be set to (boolean) true whenever we want an entry to be kept in cache when making room
 	// for new entries
 	StickyContextKey = gincache.StickyEntry
+
+	// IntegrityGenerationContextKey carries the request's checked segment generation into cache key construction.
+	IntegrityGenerationContextKey = "segment-integrity-generation"
+	// SegmentHistoryTooOldContextKey bypasses cached success for authoritative old-since fallback.
+	SegmentHistoryTooOldContextKey = "segment-history-too-old"
 
 	// SplitSurrogate key (we only need one, since all splitChanges should be expired when an update is processed)
 	SplitSurrogate = "sp"
@@ -43,10 +49,14 @@ func MakeSurrogateForMySegments(mysegments []dtos.MySegmentDTO) []string {
 }
 
 // MakeMySegmentsEntry create a cache entry key for mysegments
-func MakeMySegmentsEntries(key string) []string {
+func MakeMySegmentsEntries(key string, generation ...uint64) []string {
+	suffix := ""
+	if len(generation) != 0 {
+		suffix = "::integrity::" + strconv.FormatUint(generation[0], 10)
+	}
 	return []string{
-		"/api/mySegments/" + key,
-		"gzip::/api/mySegments/" + key,
+		"/api/mySegments/" + key + suffix,
+		"gzip::/api/mySegments/" + key + suffix,
 	}
 }
 
@@ -74,5 +84,11 @@ func keyFactoryFN(ctx *gin.Context) string {
 		// so we strip the query-string which contains the user-list
 		return encodingPrefix + ctx.Request.URL.Path
 	}
-	return encodingPrefix + ctx.Request.URL.Path + ctx.Request.URL.RawQuery
+	key := encodingPrefix + ctx.Request.URL.Path + ctx.Request.URL.RawQuery
+	if generation, ok := ctx.Get(IntegrityGenerationContextKey); ok {
+		if value, ok := generation.(uint64); ok {
+			key += "::integrity::" + strconv.FormatUint(value, 10)
+		}
+	}
+	return key
 }

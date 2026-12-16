@@ -119,6 +119,13 @@ func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.Segme
 }
 
 // CacheAwareSegmentSynchronizer wraps a segment-sync with cache-friendly logic
+func mySegmentEntriesForStorage(segmentStorage storage.SegmentStorage, key string) []string {
+	if checked, ok := segmentStorage.(interface{ IntegrityGeneration() uint64 }); ok {
+		return MakeMySegmentsEntries(key, checked.IntegrityGeneration())
+	}
+	return MakeMySegmentsEntries(key)
+}
+
 type CacheAwareSegmentSynchronizer struct {
 	wrapped              segment.Updater
 	fireAndForgetWrapped segment.Updater
@@ -209,7 +216,7 @@ func (c *CacheAwareSegmentSynchronizer) SynchronizeSegment(name string, till *in
 
 	// remove individual entries for each affected key
 	for idx := range result.UpdatedKeys {
-		for _, key := range MakeMySegmentsEntries(result.UpdatedKeys[idx]) {
+		for _, key := range mySegmentEntriesForStorage(c.segmentStorage, result.UpdatedKeys[idx]) {
 			c.cacheFlusher.Evict(key)
 		}
 	}
@@ -243,7 +250,7 @@ func (c *CacheAwareSegmentSynchronizer) SynchronizeSegments() (map[string]segmen
 		}
 
 		for idx := range result.UpdatedKeys {
-			for _, key := range MakeMySegmentsEntries(result.UpdatedKeys[idx]) {
+			for _, key := range mySegmentEntriesForStorage(c.segmentStorage, result.UpdatedKeys[idx]) {
 				c.cacheFlusher.Evict(key)
 			}
 		}

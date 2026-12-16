@@ -82,6 +82,23 @@ func (m *MySegmentsCacheImpl) Update(name string, toAdd *set.ThreadUnsafeSet, to
 	return nil
 }
 
+// Replace atomically replaces one segment's membership while preserving every other segment for each user.
+func (m *MySegmentsCacheImpl) Replace(name string, active *set.ThreadUnsafeSet) error {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	for key := range m.mySegments {
+		m.removeSegmentForUser(key, name)
+	}
+	for _, item := range active.List() {
+		key, ok := item.(string)
+		if !ok {
+			return fmt.Errorf("invalid active key found: %T::%+v", item, item)
+		}
+		m.addSegmentToUser(key, name)
+	}
+	return nil
+}
+
 func (m *MySegmentsCacheImpl) addSegmentToUser(key string, segment string) {
 	toAdd := []string{segment}
 	userSegments, ok := m.mySegments[key]

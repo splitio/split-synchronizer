@@ -42,7 +42,7 @@ func ApplyCommittedCursors(
 			return fmt.Errorf("error applying flags cursor %d: %w", state.FlagCursor, err)
 		}
 		anchorFlagsStartingPoint(splits, state.FlagCursor)
-		splits.CapServedTill(state.FlagCursor)
+		splits.capRestoredTill(state.FlagCursor)
 	}
 
 	if state.RuleBasedSegmentCursor >= 0 {
@@ -50,7 +50,7 @@ func ApplyCommittedCursors(
 			return fmt.Errorf("error applying rule-based segments cursor %d: %w", state.RuleBasedSegmentCursor, err)
 		}
 		anchorRuleBasedSegmentsStartingPoint(rbs, state.RuleBasedSegmentCursor)
-		rbs.CapServedTill(state.RuleBasedSegmentCursor)
+		rbs.capRestoredTill(state.RuleBasedSegmentCursor)
 	}
 
 	skipped := skippedSet(state.SkippedSegments)
@@ -62,6 +62,11 @@ func ApplyCommittedCursors(
 			return fmt.Errorf("error applying cursor for segment %s: %w", name, err)
 		}
 		segs.CapServedTill(name, cn)
+	}
+	for _, name := range state.SkippedSegments {
+		if err := segs.MarkPending(name); err != nil {
+			return fmt.Errorf("error marking skipped segment %s pending: %w", name, err)
+		}
 	}
 	return nil
 }

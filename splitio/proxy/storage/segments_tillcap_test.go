@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestLiftServedTillCapsLiftsWhenPersistedClearFails(t *testing.T) {
+func TestLiftServedTillCapsRetainsCapWhenPersistedClearFails(t *testing.T) {
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dbw.Discard() })
@@ -28,12 +28,13 @@ func TestLiftServedTillCapsLiftsWhenPersistedClearFails(t *testing.T) {
 	require.Equal(t, int64(4), capped.Till)
 
 	wrapper.down = true
-	require.NoError(t, ss.LiftServedTillCaps(), "a failed persisted clear must not keep the in-memory cap")
+	require.Error(t, ss.LiftServedTillCaps(), "a failed persisted clear must retain the in-memory cap")
 	wrapper.down = false
 
-	lifted, err := ss.ChangesSince("seg", 0)
+	stillCapped, err := ss.ChangesSince("seg", 0)
 	require.NoError(t, err)
-	assert.Equal(t, int64(6), lifted.Till)
+	assert.Equal(t, int64(4), stillCapped.Till)
+	assert.NotContains(t, stillCapped.Added, "k6")
 }
 
 func TestSegmentsServedTillCap(t *testing.T) {
@@ -54,12 +55,12 @@ func TestSegmentsServedTillCap(t *testing.T) {
 	dto, err := ss.ChangesSince("seg", 0)
 	assert.Nil(t, err)
 	assert.Equal(t, int64(4), dto.Till)
-	assert.ElementsMatch(t, []string{"k2", "k6"}, dto.Added)
+	assert.ElementsMatch(t, []string{"k2"}, dto.Added)
 
 	dto, err = ss.ChangesSince("seg", 4)
 	assert.Nil(t, err)
 	assert.Equal(t, int64(4), dto.Till)
-	assert.Equal(t, []string{"k6"}, dto.Added)
+	assert.Empty(t, dto.Added)
 
 	dto, err = ss.ChangesSince("other", 0)
 	assert.Nil(t, err)

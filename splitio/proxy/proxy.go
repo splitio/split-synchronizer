@@ -4,9 +4,13 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
@@ -52,6 +56,8 @@ type Options struct {
 
 	// used to resolve segmentChanges & mySegments requests
 	ProxySegmentStorage storage.ProxySegmentStorage
+	// SegmentFetcher is used only for validated online old-since fallback and pending repair.
+	SegmentFetcher service.SegmentFetcher
 
 	// used to resolve splitChanges with rule-based segments requests
 	ProxyRBSegmentStorage storage.ProxyRuleBasedSegmentsStorage
@@ -119,8 +125,12 @@ func (s *API) Start() error {
 	return s.server.ListenAndServe()
 }
 
+var ginRouterModeMutex sync.Mutex
+
 // New instantiates a new Server
 func New(options *Options) *API {
+	ginRouterModeMutex.Lock()
+	defer ginRouterModeMutex.Unlock()
 	if !options.DebugOn {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -140,6 +150,7 @@ func New(options *Options) *API {
 	// split the main router into regular & beacon endpoints
 	regular := router.Group("/api")
 	regular.Use(apikeyValidator.AsMiddleware)
+	regular.Use(segmentIntegrityGuard(options.ProxySegmentStorage))
 	regular.Use(gzip.Gzip(gzip.DefaultCompression))
 
 	// Beacon endpoints group
@@ -151,7 +162,14 @@ func New(options *Options) *API {
 	if options.Cache != nil {
 		cacheableRouter = router.Group("/api")
 		cacheableRouter.Use(apikeyValidator.AsMiddleware)
-		cacheableRouter.Use(options.Cache.Handle)
+		cacheableRouter.Use(segmentIntegrityGuard(options.ProxySegmentStorage))
+		cacheableRouter.Use(func(ctx *gin.Context) {
+			if ctx.GetBool(caching.SegmentHistoryTooOldContextKey) {
+				ctx.Next()
+				return
+			}
+			options.Cache.Handle(ctx)
+		})
 		cacheableRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	}
 	cacheableRouter.Use(func(c *gin.Context) {
@@ -187,6 +205,9 @@ func setupSdkController(options *Options) *controllers.SdkServerController {
 		options.ProxyLargeSegmentStorage,
 		options.SpecVersion,
 	)
+	if options.SegmentFetcher != nil {
+		controller.WithSegmentFetcher(options.SegmentFetcher)
+	}
 	if options.Offline {
 		controller.ServeSnapshotWhenSinceTooOld()
 	}
@@ -194,6 +215,49 @@ func setupSdkController(options *Options) *controllers.SdkServerController {
 		controller.SetOverrides(options.Overrides, options.OverridesStamp)
 	}
 	return controller
+}
+
+type checkedSegmentIntegrity interface {
+	IntegritySnapshot() (uint64, bool)
+	SegmentIntegrity(name string) (uint64, bool, int64, bool)
+}
+
+func segmentIntegrityGuard(segmentStorage storage.ProxySegmentStorage) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		checked, ok := segmentStorage.(checkedSegmentIntegrity)
+		if !ok {
+			ctx.Next()
+			return
+		}
+		path := ctx.Request.URL.Path
+		segmentRoute := strings.HasPrefix(path, "/api/segmentChanges/")
+		membershipRoute := strings.HasPrefix(path, "/api/mySegments/") || strings.HasPrefix(path, "/api/memberships/")
+		if !segmentRoute && !membershipRoute {
+			ctx.Next()
+			return
+		}
+		generation, anyPending := checked.IntegritySnapshot()
+		pending := anyPending
+		if segmentRoute {
+			name := strings.TrimPrefix(path, "/api/segmentChanges/")
+			var floor int64
+			var hasFloor bool
+			generation, pending, floor, hasFloor = checked.SegmentIntegrity(name)
+			if !pending && hasFloor {
+				since, err := strconv.ParseInt(ctx.DefaultQuery("since", "-1"), 10, 64)
+				if err == nil && since >= 0 && since < floor {
+					ctx.Set(caching.SegmentHistoryTooOldContextKey, true)
+				}
+			}
+		}
+		if pending {
+			ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": storage.ErrSegmentUnavailable.Error()})
+			ctx.Abort()
+			return
+		}
+		ctx.Set(caching.IntegrityGenerationContextKey, generation)
+		ctx.Next()
+	}
 }
 
 func setupEventsController(options *Options, apikeyValidator *middleware.APIKeyValidator) *controllers.EventsServerController {

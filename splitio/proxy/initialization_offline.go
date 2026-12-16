@@ -62,6 +62,7 @@ func checkOfflineIdentity(cfg *pconf.Main) error {
 // offlineBoot is the state an offline proxy serves and the source it was read from.
 type offlineBoot struct {
 	source           BootSource
+	summary          sourceSummary
 	snapSpec         string // flag spec version recorded in the snapshot, or the configured one for a redis boot
 	dbInstance       *persistent.BoltDBWrapper
 	splitStorage     *storage.ProxySplitStorageImpl
@@ -83,22 +84,42 @@ func bootOffline(logger logging.LoggerInterface, cfg *pconf.Main) (*offlineBoot,
 		return nil, err
 	}
 	var snapErr error
+	var err error
+	var snapshotBoot *offlineBoot
 	if cfg.Initialization.Snapshot != "" {
-		boot, err := bootOfflineSnapshot(logger, cfg)
-		if err == nil {
-			return boot, nil
+		snapshotBoot, err = bootOfflineSnapshot(logger, cfg)
+		if err != nil {
+			snapErr = err
+			snapshotBoot = nil
+			logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", err))
 		}
-		snapErr = err
-		logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", err))
 	}
-	boot, err := bootOfflineRedis(logger, cfg)
+	var options []bootOption
+	if snapshotBoot != nil {
+		summary := snapshotBoot.summary
+		options = append(options, withSnapshotSummary(func() (sourceSummary, error) { return summary, nil }))
+	}
+	redisBoot, err := bootOfflineRedis(logger, cfg, options...)
+	if err == nil && redisBoot.source == BootSourceSnapshotFile && snapshotBoot != nil {
+		return snapshotBoot, nil
+	}
+	if err == nil && snapshotBoot != nil {
+		if derr := snapshotBoot.dbInstance.Discard(); derr != nil {
+			logger.Warning(fmt.Sprintf("error discarding the losing snapshot database: %v", derr))
+		}
+	}
 	if err != nil {
+		if snapshotBoot != nil {
+			if derr := snapshotBoot.dbInstance.Discard(); derr != nil {
+				logger.Warning(fmt.Sprintf("error discarding the snapshot database: %v", derr))
+			}
+		}
 		if snapErr != nil {
 			return nil, common.NewInitError(fmt.Errorf("no usable offline state: snapshot file: %v; redis state: %v", snapErr, err), common.ExitInvalidConfiguration)
 		}
 		return nil, err
 	}
-	return boot, nil
+	return redisBoot, nil
 }
 
 // bootOfflineSnapshot serves the snapshot file through a Bolt database built from its payload.
@@ -115,6 +136,11 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 	}
 	logger.Debug("Database created from snapshot at", dbpath)
 
+	summary, err := peekSnapshotSourceSummary(dbpath, logger)
+	if err != nil {
+		return nil, common.NewInitError(fmt.Errorf("snapshot state is not eligible: %w", err), common.ExitInvalidConfiguration)
+	}
+
 	dbInstance, err := persistent.NewBoltWrapper(dbpath, nil)
 	if err != nil {
 		return nil, common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
@@ -124,6 +150,7 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 	emptyFilter := commonsflagsets.NewFlagSetFilter(nil)
 	return &offlineBoot{
 		source:           BootSourceSnapshotFile,
+		summary:          summary,
 		snapSpec:         snap.Meta().FlagSpecVersion,
 		dbInstance:       dbInstance,
 		splitStorage:     storage.NewProxySplitStorage(dbInstance, logger, emptyFilter, true),
@@ -135,7 +162,7 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 // bootOfflineRedis restores the redis state into an in-memory database with the online boot read. The read client
 // is opened and closed by resolveRedisBootInto and issues read commands only: offline starts no writer, takes no lease
 // and writes no key (INV-8). The state must be valid and match the configured offline fingerprint, otherwise it fails.
-func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offlineBoot, error) {
+func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main, options ...bootOption) (*offlineBoot, error) {
 	dbInstance, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	if err != nil {
 		return nil, common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
@@ -146,17 +173,20 @@ func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offline
 	segmentStorage := storage.NewProxySegmentStorage(dbInstance, logger, false)
 	sink := storage.NewRedisRestoreSink(splitStorage, ruleBasedStorage, segmentStorage)
 
-	boot, err := resolveRedisBootInto(cfg, logger, newBootReadClient, sink)
+	boot, err := resolveRedisBootInto(cfg, logger, newBootReadClient, sink, options...)
+	if err == nil && boot.Source == BootSourceSnapshotFile && len(options) > 0 {
+		if derr := dbInstance.Discard(); derr != nil {
+			logger.Warning(fmt.Sprintf("error discarding the losing redis candidate database: %v", derr))
+		}
+		return &offlineBoot{source: BootSourceSnapshotFile}, nil
+	}
 	if err == nil && boot.Source != BootSourceRedis {
 		err = common.NewInitError(fmt.Errorf("redis state is not usable offline: %s", boot.Reason), common.ExitInvalidConfiguration)
 	}
 	if err == nil {
 		err = applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage)
 	}
-	if err == nil {
-		// Offline never runs a first sync, so nothing else would lift the till cap the cursors set.
-		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
-	}
+	// Offline never runs a sync, so restore caps remain active and guarded snapshot export stays closed.
 	if err != nil {
 		if derr := dbInstance.Discard(); derr != nil {
 			logger.Warning(fmt.Sprintf("error discarding the temporary boot database: %v", derr))
@@ -248,24 +278,26 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 
 	adminServer, err := admin.NewServer(&admin.Options{
-		Host:              cfg.Admin.Host,
-		Port:              int(cfg.Admin.Port),
-		Name:              "Split Proxy dashboard",
-		Proxy:             true,
-		Username:          cfg.Admin.Username,
-		Password:          cfg.Admin.Password,
-		Logger:            logger,
-		Storages:          storages,
-		Runtime:           rtm,
-		Snapshotter:       dbInstance,
-		HcAppMonitor:      appMonitor,
-		HcServicesMonitor: servicesMonitor,
-		FullConfig:        cfgForAdmin,
-		TLS:               adminTLSConfig,
-		FlagSpecVersion:   cfg.FlagSpecVersion,
-		SnapshotFlagSpec:  boot.snapSpec,
-		FlagSetsFilter:    cfg.FlagSetsFilter,
-		Hash:              strconv.Itoa(int(hash)),
+		Host:                 cfg.Admin.Host,
+		Port:                 int(cfg.Admin.Port),
+		Name:                 "Split Proxy dashboard",
+		Proxy:                true,
+		Username:             cfg.Admin.Username,
+		Password:             cfg.Admin.Password,
+		Logger:               logger,
+		Storages:             storages,
+		Runtime:              rtm,
+		Snapshotter:          persistent.NewGuardedSnapshotter(dbInstance, func() bool { return proxySnapshotUnsafe(splitStorage, ruleBasedStorage, segmentStorage) }),
+		ApplicationReadiness: func() bool { return !segmentStorage.HasPending() },
+		SnapshotGuard:        proxySnapshotGuard(splitStorage, ruleBasedStorage, segmentStorage),
+		HcAppMonitor:         appMonitor,
+		HcServicesMonitor:    servicesMonitor,
+		FullConfig:           cfgForAdmin,
+		TLS:                  adminTLSConfig,
+		FlagSpecVersion:      cfg.FlagSpecVersion,
+		SnapshotFlagSpec:     boot.snapSpec,
+		FlagSetsFilter:       cfg.FlagSetsFilter,
+		Hash:                 strconv.Itoa(int(hash)),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)

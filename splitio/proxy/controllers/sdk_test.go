@@ -12,6 +12,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	psmocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/mocks"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/evaluator/impressionlabels"
@@ -28,6 +29,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSplitChangesImpressionsDisabled(t *testing.T) {
@@ -570,6 +572,79 @@ func TestSplitChangesNewMatcherNewSpec(t *testing.T) {
 
 	splitStorage.AssertExpectations(t)
 	splitFetcher.AssertExpectations(t)
+}
+
+func TestSegmentChangesOldSinceUsesValidatedOnlineFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbw.Discard() })
+	segments := storage.NewProxySegmentStorage(dbw, logging.NewLogger(nil), false)
+	require.NoError(t, segments.MarkPending("s1"))
+	require.NoError(t, segments.ReplaceRecovered("s1", map[string]int64{"new": 200}, 200))
+
+	calls := 0
+	fetcher := &mocks.MockSegmentFetcher{FetchCall: func(name string, params *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+		calls++
+		assert.Equal(t, "s1", name)
+		assert.Equal(t, int64(50), params.ChangeNumber())
+		return &dtos.SegmentChangesDTO{Name: "s1", Since: 50, Till: 150, Added: []string{}, Removed: []string{"old"}}, nil
+	}}
+	controller := NewSdkServerController(logging.NewLogger(nil), nil, nil, segments, nil, flagsets.NewMatcher(false, nil), &largeSegmentStorageMock{}, specs.FLAG_V1_3)
+	controller.WithSegmentFetcher(fetcher)
+	router := gin.New()
+	group := router.Group("/api", func(ctx *gin.Context) {
+		ctx.Set(caching.IntegrityGenerationContextKey, segments.IntegrityGeneration())
+	})
+	controller.Register(group)
+	req := httptest.NewRequest(http.MethodGet, "/api/segmentChanges/s1?since=50", nil)
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, 1, calls)
+	var payload dtos.SegmentChangesDTO
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &payload))
+	assert.Equal(t, []string{"old"}, payload.Removed)
+	assert.Equal(t, int64(150), payload.Till)
+}
+
+func TestSegmentChangesOldSinceRejectsInvalidOrConflictingFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		noFetcher  bool
+		till       int64
+		advanceCap bool
+	}{
+		{name: "offline has no fallback", noFetcher: true, till: 150},
+		{name: "no progress", till: 50},
+		{name: "cap transition", till: 150, advanceCap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = dbw.Discard() })
+			segments := storage.NewProxySegmentStorage(dbw, logging.NewLogger(nil), false)
+			require.NoError(t, segments.MarkPending("s1"))
+			require.NoError(t, segments.ReplaceRecovered("s1", map[string]int64{}, 200))
+			controller := NewSdkServerController(logging.NewLogger(nil), nil, nil, segments, nil, flagsets.NewMatcher(false, nil), &largeSegmentStorageMock{}, specs.FLAG_V1_3)
+			if !tc.noFetcher {
+				controller.WithSegmentFetcher(&mocks.MockSegmentFetcher{FetchCall: func(name string, params *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+					if tc.advanceCap {
+						segments.CapServedTill(name, 200)
+					}
+					return &dtos.SegmentChangesDTO{Name: name, Since: 50, Till: tc.till, Added: []string{}, Removed: []string{}}, nil
+				}})
+			}
+			router := gin.New()
+			group := router.Group("/api", func(ctx *gin.Context) {
+				ctx.Set(caching.IntegrityGenerationContextKey, segments.IntegrityGeneration())
+			})
+			controller.Register(group)
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/segmentChanges/s1?since=50", nil))
+			assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		})
+	}
 }
 
 func TestSegmentChanges(t *testing.T) {

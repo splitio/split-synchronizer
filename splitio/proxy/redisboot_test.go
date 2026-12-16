@@ -123,6 +123,10 @@ func (f *bootFakeClient) HGet(_ context.Context, key, field string) (string, boo
 	return v, ok, nil
 }
 
+func (f *bootFakeClient) ReadSegmentGeneration(_ context.Context, _, _, _ string, read func(redisstate.ReadClient) error) error {
+	return read(f)
+}
+
 func (f *bootFakeClient) Close() error {
 	f.closes++
 	return nil

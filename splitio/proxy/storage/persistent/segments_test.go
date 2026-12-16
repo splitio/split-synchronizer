@@ -383,7 +383,7 @@ func TestSegmentChangesCollectionFetchDecodeErrorIsReturned(t *testing.T) {
 	}
 }
 
-func TestSegmentChangesCollectionUpdateDropsCorruptRecordAndRecovers(t *testing.T) {
+func TestSegmentChangesCollectionUpdateMarksCorruptRecordPending(t *testing.T) {
 	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -404,23 +404,58 @@ func TestSegmentChangesCollectionUpdateDropsCorruptRecordAndRecovers(t *testing.
 	if !errors.Is(err, ErrSegmentUnreadable) {
 		t.Errorf("the error must carry ErrSegmentUnreadable so callers do not log it again, got %v", err)
 	}
-	if cn := c.ChangeNumber("seg"); cn != -1 {
-		t.Errorf("change number must reset to -1 so the next fetch asks for a full snapshot, got %d", cn)
+	if cn := c.ChangeNumber("seg"); cn != 3 {
+		t.Errorf("the independent high-water checkpoint must survive corruption, got %d", cn)
 	}
-	if _, err := c.Fetch("seg"); !errors.Is(err, ErrorKeyNotFound) {
-		t.Errorf("the unreadable record must be deleted, got %v", err)
+	if _, err := c.Fetch("seg"); !errors.Is(err, ErrSegmentUnreadable) {
+		t.Errorf("the unreadable or pending record must remain unavailable, got %v", err)
 	}
 
-	// the next sync starts from -1 and delivers a full snapshot
-	if err := c.Update("seg", set.NewSet("a", "b"), set.NewSet(), 4); err != nil {
-		t.Fatalf("Update after recovery failed: %v", err)
+	// An ordinary delta is not a validated full repair and cannot clear the pending marker.
+	if err := c.Update("seg", set.NewSet("a", "b"), set.NewSet(), 4); !errors.Is(err, ErrSegmentUnreadable) {
+		t.Fatalf("ordinary update must not clear pending recovery: %v", err)
 	}
-	item, err := c.Fetch("seg")
-	if err != nil || len(item.Keys) != 2 {
-		t.Fatalf("unexpected item %+v err %v", item, err)
+	if cn := c.ChangeNumber("seg"); cn != 3 {
+		t.Errorf("pending update must not advance the cursor, got %d", cn)
 	}
-	if cn := c.ChangeNumber("seg"); cn != 4 {
-		t.Errorf("expected change number 4, got %d", cn)
+
+	reopened := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if !reopened.Recovery("seg").Pending || reopened.ChangeNumber("seg") != 3 {
+		t.Fatalf("same-file reopen must retain pending and high-water, got %+v cn=%d", reopened.Recovery("seg"), reopened.ChangeNumber("seg"))
+	}
+	if err := reopened.ReplaceRecovered(SegmentChangesItem{Name: "seg", Keys: map[string]SegmentKey{}}, 2); !errors.Is(err, ErrSegmentRepairRegressing) {
+		t.Fatalf("regressing repair must be rejected: %v", err)
+	}
+	if err := reopened.ReplaceRecovered(SegmentChangesItem{Name: "seg", Keys: map[string]SegmentKey{"b": {Name: "b", ChangeNumber: 200}}}, 200); err != nil {
+		t.Fatalf("validated full repair failed: %v", err)
+	}
+	item, err := reopened.Fetch("seg")
+	if err != nil || len(item.Keys) != 1 || !item.hasRebuildFloor() || item.rebuildFloor() != 200 {
+		t.Fatalf("unexpected repaired item %+v err %v", item, err)
+	}
+	reopened = NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if state := reopened.Recovery("seg"); state.Pending || !state.HasFloor || state.Floor != 200 || state.HighWater != 200 {
+		t.Fatalf("repaired checkpoint did not survive reopen: %+v", state)
+	}
+}
+
+func TestSegmentRecoveryRejectsLegacyCorruptionWithoutCheckpoint(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if err := c.collection.SaveAs([]byte("legacy"), "corrupt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Fetch("legacy"); !errors.Is(err, ErrSegmentUnreadable) {
+		t.Fatalf("expected unreadable legacy record: %v", err)
+	}
+	if state := c.Recovery("legacy"); !state.Pending || state.HasCheckpoint {
+		t.Fatalf("legacy corruption must remain pending without a checkpoint: %+v", state)
+	}
+	if err := c.ReplaceRecovered(SegmentChangesItem{Name: "legacy", Keys: map[string]SegmentKey{}}, 200); !errors.Is(err, ErrSegmentCheckpointUnknown) {
+		t.Fatalf("automatic repair must reject unknown legacy high-water: %v", err)
 	}
 }
 

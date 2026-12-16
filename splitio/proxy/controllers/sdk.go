@@ -27,6 +27,7 @@ import (
 type SdkServerController struct {
 	logger                logging.LoggerInterface
 	fetcher               service.SplitFetcher
+	segmentFetcher        service.SegmentFetcher
 	proxySplitStorage     storage.ProxySplitStorage
 	proxyRBSegmentStorage storage.ProxyRuleBasedSegmentsStorage
 	proxySegmentStorage   storage.ProxySegmentStorage
@@ -76,6 +77,11 @@ func (c *SdkServerController) ServeSnapshotWhenSinceTooOld() {
 	c.localWhenSinceTooOld = true
 }
 
+// WithSegmentFetcher enables authoritative online fallback for old segment cursors. Offline leaves it nil.
+func (c *SdkServerController) WithSegmentFetcher(fetcher service.SegmentFetcher) {
+	c.segmentFetcher = fetcher
+}
+
 // SetOverrides applies overlay to every flag served and makes the flags part of each response follow the startup
 // stamp: a since below stamp gets every requested flag with till=stamp, anything else gets an empty change.
 // The responses never come from the windowed storage lookup, so no flag can be served without the overlay.
@@ -97,6 +103,10 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 	segmentList, err := c.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
 		c.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
+		if errors.Is(err, storage.ErrSegmentUnavailable) {
+			ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+			return
+		}
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -192,10 +202,17 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 	segmentName := ctx.Param("name")
 	c.logger.Debug(fmt.Sprintf("SDK Fetches Segment: %s Since: %d", segmentName, since))
 	payload, err := c.proxySegmentStorage.ChangesSince(segmentName, since)
+	if errors.Is(err, storage.ErrSinceParamTooOld) && c.segmentFetcher != nil {
+		payload, err = c.fetchSegmentFallback(ctx, segmentName, since)
+	}
 	if err != nil {
 		if errors.Is(err, storage.ErrSegmentNotFound) {
 			c.logger.Error("the following segment was requested and is not present: ", segmentName)
 			ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, storage.ErrSegmentUnavailable) || errors.Is(err, storage.ErrSinceParamTooOld) {
+			ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 			return
 		}
 
@@ -210,12 +227,37 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 }
 
 // MySegments Returns a diff containing changes in feature flags from a certain point in time until now.
+func (c *SdkServerController) fetchSegmentFallback(ctx *gin.Context, name string, since int64) (*dtos.SegmentChangesDTO, error) {
+	payload, err := c.segmentFetcher.Fetch(name, service.MakeSegmentRequestParams().WithChangeNumber(since))
+	if err != nil {
+		return nil, storage.ErrSegmentUnavailable
+	}
+	if payload == nil || payload.Name != name || payload.Since != since || payload.Till <= since {
+		return nil, storage.ErrSegmentUnavailable
+	}
+	checked, ok := c.proxySegmentStorage.(interface {
+		SegmentIntegrity(string) (uint64, bool, int64, bool)
+	})
+	if ok {
+		generation, pending, _, _ := checked.SegmentIntegrity(name)
+		previous, _ := ctx.Get(caching.IntegrityGenerationContextKey)
+		if pending || previous != generation {
+			return nil, storage.ErrSegmentUnavailable
+		}
+	}
+	return payload, nil
+}
+
 func (c *SdkServerController) MySegments(ctx *gin.Context) {
 	c.logger.Debug(fmt.Sprintf("Headers: %v", ctx.Request.Header))
 	key := ctx.Param("key")
 	segmentList, err := c.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
 		c.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
+		if errors.Is(err, storage.ErrSegmentUnavailable) {
+			ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+			return
+		}
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}

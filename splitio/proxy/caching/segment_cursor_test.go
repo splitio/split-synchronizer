@@ -3,9 +3,11 @@ package caching
 import (
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	healthmocks "github.com/splitio/go-split-commons/v10/healthcheck/mocks"
 	"github.com/splitio/go-split-commons/v10/service"
@@ -21,6 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
+
+func TestSegmentCacheKeysUseCheckedGeneration(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("GET", "/api/mySegments/key", nil)
+	ctx.Set(IntegrityGenerationContextKey, uint64(7))
+	assert.Equal(t, "/api/mySegments/key::integrity::7", keyFactoryFN(ctx))
+	assert.Equal(t, []string{"/api/mySegments/key::integrity::7", "gzip::/api/mySegments/key::integrity::7"}, MakeMySegmentsEntries("key", 7))
+}
 
 func TestSegmentSyncPersistsIncrementalEmptyPages(t *testing.T) {
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)

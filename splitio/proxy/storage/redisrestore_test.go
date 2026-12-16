@@ -324,23 +324,22 @@ func TestRestoreAppliesCommittedCursors(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, int64(3), skippedCN, "skipped segment must not get the committed cursor")
 
-	// Items above the cursor are served, but the till stays at the cursor until the first sync lifts the caps, so an
-	// SDK asks again from the cursor and the sync redelivers them.
+	// Items above the committed cursor stay stored for the certified online sync, but neither entities nor a future
+	// till are exposed while the restore caps are active.
 	flags, err := st.splits.ChangesSince(5, nil)
 	require.Nil(t, err)
 	assert.Equal(t, int64(5), flags.Till, "till capped at the flags cursor")
-	assert.Equal(t, []string{"f2"}, splitNames(flags.Splits))
+	assert.Empty(t, flags.Splits)
 
 	rbs, err := st.rbs.ChangesSince(2)
 	require.Nil(t, err)
 	assert.Equal(t, int64(2), rbs.Till, "till capped at the rule-based segments cursor")
-	require.Len(t, rbs.RuleBasedSegments, 1)
-	assert.Equal(t, "rb1", rbs.RuleBasedSegments[0].Name)
+	assert.Empty(t, rbs.RuleBasedSegments)
 
 	segs, err := st.segs.ChangesSince("seg", 6)
 	require.Nil(t, err)
 	assert.Equal(t, int64(6), segs.Till, "till capped at the segment cursor")
-	assert.Equal(t, []string{"b"}, segs.Added)
+	assert.Empty(t, segs.Added)
 
 	st.splits.LiftServedTillCap()
 	st.rbs.LiftServedTillCap()

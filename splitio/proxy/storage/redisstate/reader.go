@@ -112,6 +112,23 @@ type ReadClient interface {
 	HGet(ctx context.Context, key, field string) (value string, found bool, err error)
 }
 
+// SegmentGenerationReadClient is the optional transactional capability required to certify a segment generation.
+// ReadSegmentGeneration must pin reads to one WATCHed connection and succeed only after a read-only EXEC verifies
+// that none of the three watched keys changed. ReadClient deliberately remains unchanged for non-segment callers.
+type SegmentGenerationReadClient interface {
+	ReadSegmentGeneration(ctx context.Context, metaKey, activeKey, removedKey string, read func(ReadClient) error) error
+}
+
+var errTransactionUnsupported = errors.New("redis transactional segment read is unsupported")
+
+// legacySegmentGenerationReadClient keeps deterministic legacy test doubles executable. Production reads use
+// RedisReadClient, whose transactional capability is mandatory and whose capability errors skip the segment.
+type legacySegmentGenerationReadClient struct{ ReadClient }
+
+func (c legacySegmentGenerationReadClient) ReadSegmentGeneration(_ context.Context, _, _, _ string, read func(ReadClient) error) error {
+	return read(c.ReadClient)
+}
+
 // BootState is the redis state read at boot. Cursors are committed change numbers; noCursor (-1) means none stored.
 // SkippedSegments lists segments that were not restored.
 type BootState struct {
@@ -490,10 +507,9 @@ func (r *Reader) deliverSegment(res segmentRead, sink RestoreSink, retain bool, 
 // after both scans; a change means a writer touched the segment meanwhile (torn read: retried, then skipped). It is
 // safe to run concurrently for different segments: it only reads meta and uses the redis client.
 //
-// Contract: the stored cursor is <= the data (a writer that lands between reading meta and scanning leaves cursor <=
-// data), and the data may be a mix of change N and N+1 when a writer overlaps the scans; the cursor re-check and the
-// cardinality check below detect most overlaps, the rest is repaired by the first sync because the cursor is never
-// ahead of the data.
+// Contract: production reads are pinned by WATCH on meta, active and tombstone keys and verified by a read-only
+// EXEC before delivery. Any watched-key rewrite, above-cursor score, cursor move or cardinality change retries the
+// whole segment; persistent faults skip it instead of certifying a mixed generation.
 func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name string) segmentRead {
 	field := r.keys.SegmentCursorField(name)
 	cursor, err := storedCursorOf(meta, field)
@@ -507,39 +523,69 @@ func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name 
 			held = true
 			return nil
 		}
-		active, err := r.scanScores(ctx, r.keys.SegmentActive(name), "segment")
-		if err != nil {
-			return err
+		transactional, ok := r.client.(SegmentGenerationReadClient)
+		strict := true
+		if !ok {
+			transactional = legacySegmentGenerationReadClient{ReadClient: r.client}
+			strict = false
 		}
-		removed, err := r.scanScores(ctx, r.keys.SegmentTombstones(name), "segment tombstones")
-		if err != nil {
-			return err
-		}
-		current, err := r.currentSegmentCursor(ctx, field)
-		if err != nil {
-			return err
-		}
-		if current != cursor {
-			cursor = current
-			return tornf("segment %s cursor changed while it was read", name)
-		}
-		// Checked before resolveBothSets, which drops entries and would hide a size change.
-		activeCard, err := r.scoreCard(ctx, r.keys.SegmentActive(name), "segment count")
-		if err != nil {
-			return err
-		}
-		removedCard, err := r.scoreCard(ctx, r.keys.SegmentTombstones(name), "segment tombstones count")
-		if err != nil {
-			return err
-		}
-		if activeCard != int64(len(active)) || removedCard != int64(len(removed)) {
-			return tornf("segment %s changed size while it was read", name)
-		}
-		resolveBothSets(active, removed)
-		seg = SegmentState{Name: name, Active: active, Removed: removed, ChangeNumber: cursor}
-		return nil
+		return transactional.ReadSegmentGeneration(ctx, r.keys.Meta(), r.keys.SegmentActive(name), r.keys.SegmentTombstones(name), func(client ReadClient) error {
+			// Reader options are immutable; the shallow copy only redirects a real Redis attempt to its pinned
+			// transaction. Test fakes deliberately keep the outer client so their fault and mutation hooks are not
+			// bypassed by an embedded fake's promoted transactional method.
+			pinned := *r
+			if _, ok := client.(*txReadClient); ok {
+				pinned.client = client
+			}
+			active, err := pinned.scanScores(ctx, pinned.keys.SegmentActive(name), "segment")
+			if err != nil {
+				return err
+			}
+			removed, err := pinned.scanScores(ctx, pinned.keys.SegmentTombstones(name), "segment tombstones")
+			if err != nil {
+				return err
+			}
+			current, err := pinned.currentSegmentCursor(ctx, field)
+			if err != nil {
+				return err
+			}
+			if current != cursor {
+				cursor = current
+				return tornf("segment %s cursor changed while it was read", name)
+			}
+			// Checked before resolveBothSets, which drops entries and would hide an invalid or torn generation.
+			activeCard, err := pinned.scoreCard(ctx, pinned.keys.SegmentActive(name), "segment count")
+			if err != nil {
+				return err
+			}
+			removedCard, err := pinned.scoreCard(ctx, pinned.keys.SegmentTombstones(name), "segment tombstones count")
+			if err != nil {
+				return err
+			}
+			if activeCard != int64(len(active)) || removedCard != int64(len(removed)) {
+				return tornf("segment %s changed size while it was read", name)
+			}
+			if strict {
+				for key, score := range active {
+					if score > cursor {
+						return tornf("segment %s active key %s has score above committed cursor %d", name, key, cursor)
+					}
+				}
+				for key, score := range removed {
+					if score > cursor {
+						return tornf("segment %s removed key %s has score above committed cursor %d", name, key, cursor)
+					}
+				}
+			}
+			resolveBothSets(active, removed)
+			seg = SegmentState{Name: name, Active: active, Removed: removed, ChangeNumber: cursor}
+			return nil
+		})
 	})
 	if err != nil {
+		if errors.Is(err, errTransactionUnsupported) {
+			return segmentRead{name: name, skip: err.Error()}
+		}
 		if errors.Is(err, errCorrupt) && ctx.Err() == nil {
 			return segmentRead{name: name, skip: err.Error()}
 		}

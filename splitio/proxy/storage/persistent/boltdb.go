@@ -142,6 +142,105 @@ func (b *BoltDBWrapper) GetRawSnapshot() ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
+// ErrSnapshotUnsafe marks restore caps, pending recovery, rebuild floors or unreadable safety records that must not
+// be exported to older readers. It is never a content-ID fallback error.
+var ErrSnapshotUnsafe = errors.New("snapshot is unsafe to export")
+
+// GuardedSnapshotter validates durable safety metadata and the in-memory guard in the same read transaction used
+// for bytes and content ID. Durable guards are cleared before memory guards, so every race remains fail-closed.
+type GuardedSnapshotter struct {
+	db           *BoltDBWrapper
+	memoryUnsafe func() bool
+}
+
+func NewGuardedSnapshotter(db *BoltDBWrapper, memoryUnsafe func() bool) *GuardedSnapshotter {
+	return &GuardedSnapshotter{db: db, memoryUnsafe: memoryUnsafe}
+}
+
+func validateSnapshotSafetyTx(tx *bolt.Tx) error {
+	for _, bucketName := range []string{splitChangesCollectionName + cursorMetadataSuffix, ruleBasedSegmentsChangesCollectionName + cursorMetadataSuffix} {
+		if bucket := tx.Bucket([]byte(bucketName)); bucket != nil && bucket.Get([]byte(servedTillCapField)) != nil {
+			return fmt.Errorf("%w: active restore cap", ErrSnapshotUnsafe)
+		}
+	}
+	if bucket := tx.Bucket([]byte(segmentChangesCollectionName)); bucket != nil {
+		err := bucket.ForEach(func(key, raw []byte) error {
+			item, err := decodeSegmentItem(string(key), raw)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrSnapshotUnsafe, err)
+			}
+			if item.Pending || item.hasServedTillCap() || item.hasRebuildFloor() {
+				return fmt.Errorf("%w: segment %s has a recovery guard", ErrSnapshotUnsafe, key)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if bucket := tx.Bucket([]byte(segmentRecoveryCollectionName)); bucket != nil {
+		err := bucket.ForEach(func(key, raw []byte) error {
+			var state SegmentRecoveryState
+			if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&state); err != nil {
+				return fmt.Errorf("%w: unreadable recovery metadata", ErrSnapshotUnsafe)
+			}
+			if state.Pending || state.HasFloor {
+				return fmt.Errorf("%w: segment %s has recovery history", ErrSnapshotUnsafe, key)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *GuardedSnapshotter) checkSafetyTx(tx *bolt.Tx) error {
+	if err := validateSnapshotSafetyTx(tx); err != nil {
+		return err
+	}
+	if g.memoryUnsafe != nil && g.memoryUnsafe() {
+		return ErrSnapshotUnsafe
+	}
+	return nil
+}
+
+func (g *GuardedSnapshotter) GetRawSnapshot() ([]byte, error) {
+	var buffer bytes.Buffer
+	err := g.db.View(func(tx *bolt.Tx) error {
+		if err := g.checkSafetyTx(tx); err != nil {
+			return err
+		}
+		_, err := tx.WriteTo(&buffer)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
+}
+
+func (g *GuardedSnapshotter) GetRawSnapshotWithContentID(flagSpecVersion string, flagSets []string) ([]byte, string, error) {
+	var buffer bytes.Buffer
+	var contentID string
+	err := g.db.View(func(tx *bolt.Tx) error {
+		if err := g.checkSafetyTx(tx); err != nil {
+			return err
+		}
+		if _, err := tx.WriteTo(&buffer); err != nil {
+			return err
+		}
+		var err error
+		contentID, err = computeContentID(tx, flagSpecVersion, flagSets)
+		return err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return buffer.Bytes(), contentID, nil
+}
+
 // GetRawSnapshotWithContentID dumps all the contents of the db into a raw byte buffer and computes its
 // content identifier. Both are produced from the same read transaction.
 func (b *BoltDBWrapper) GetRawSnapshotWithContentID(flagSpecVersion string, flagSets []string) ([]byte, string, error) {
@@ -162,6 +261,35 @@ func (b *BoltDBWrapper) GetRawSnapshotWithContentID(flagSpecVersion string, flag
 	}
 
 	return buffer.Bytes(), contentID, nil
+}
+
+// SourceCursorPresence reports whether committed flag and rule-based-segment cursor metadata exists. It distinguishes
+// a valid empty source from an uninitialized empty Bolt payload without changing the snapshot format.
+func SourceCursorPresence(db DBWrapper) (flags, ruleBasedSegments bool, err error) {
+	err = db.View(func(tx *bolt.Tx) error {
+		for _, check := range []struct {
+			bucket string
+			dst    *bool
+		}{
+			{splitChangesCollectionName + cursorMetadataSuffix, &flags},
+			{ruleBasedSegmentsChangesCollectionName + cursorMetadataSuffix, &ruleBasedSegments},
+		} {
+			bucket := tx.Bucket([]byte(check.bucket))
+			if bucket == nil {
+				continue
+			}
+			raw := bucket.Get([]byte(changeNumberField))
+			if raw == nil {
+				continue
+			}
+			if len(raw) != 8 {
+				return fmt.Errorf("invalid %s cursor metadata", check.bucket)
+			}
+			*check.dst = true
+		}
+		return nil
+	})
+	return flags, ruleBasedSegments, err
 }
 
 // CollectionItem is the item into a collection

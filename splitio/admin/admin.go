@@ -46,6 +46,10 @@ type Options struct {
 	SnapshotFlagSpec string
 	// FlagSetsFilter is the flag sets filter the proxy runs with, used to compute snapshot content ids.
 	FlagSetsFilter []string
+	// ApplicationReadiness optionally overrides only application readiness for known integrity recovery.
+	ApplicationReadiness func() bool
+	// SnapshotGuard refuses unsafe exports before either raw capture method is invoked.
+	SnapshotGuard func() error
 }
 
 type AdminServer struct {
@@ -109,6 +113,7 @@ func NewServer(options *Options) (*AdminServer, error) {
 	if options.Storages.RedisState != nil {
 		healthcheckController.WithBootReport(options.Storages.BootReport)
 	}
+	healthcheckController.WithApplicationReadiness(options.ApplicationReadiness)
 	healthcheckController.Register(router)
 
 	infoController := controllers.NewInfoController(options.Proxy, options.Runtime, options.FullConfig)
@@ -126,6 +131,7 @@ func NewServer(options *Options) (*AdminServer, error) {
 			snapshotFlagSpec = options.FlagSpecVersion
 		}
 		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter)
+		snapshotController.WithSnapshotGuard(options.SnapshotGuard)
 		snapshotController.Register(admin)
 	}
 

@@ -73,6 +73,11 @@ func (s *RedisStateSource) Segments(visit func(redisstate.SegmentState) error) e
 	}
 
 	for _, name := range impl.Names() {
+		recovery := impl.Recovery(name)
+		if recovery.Pending || recovery.HasFloor {
+			// A pending or full-only rebuilt segment must never replace its retained Redis delta history.
+			continue
+		}
 		cn := impl.ChangeNumber(name)
 		item, err := impl.Fetch(name)
 		if err != nil {
