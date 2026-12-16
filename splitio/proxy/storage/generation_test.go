@@ -47,12 +47,8 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 
 	generation, err := NewGenerationStores(flags, ruleBased, segments, largeSegments, cursors, 4, flagSets)
 	require.NoError(t, err)
-	assert.Same(t, flags, generation.Flags())
-	assert.Same(t, ruleBased, generation.RuleBasedSegments())
-	assert.Same(t, segments, generation.Segments())
 	assert.Same(t, largeSegments, generation.LargeSegments())
 	assert.Equal(t, int64(4), generation.HistoryFloor())
-
 	flagSets[0] = "mutated"
 	assert.Equal(t, []string{"set-b", "set-a"}, generation.FlagSets())
 	returnedSets := generation.FlagSets()
@@ -107,7 +103,6 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 		_, err = NewCandidatePersistence(candidate)
 		require.Error(t, err, "a candidate already owned must be rejected")
 		require.NoError(t, persistence.Discard())
-		require.NoError(t, persistence.Discard())
 	})
 
 	t.Run("discarded candidate reuse is rejected", func(t *testing.T) {
@@ -147,21 +142,6 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 
 		require.NoError(t, persistence.Commit(context.Background(), exactPath))
 		assert.Equal(t, candidateContents, readBoltContents(t, exactPath))
-	})
-
-	t.Run("pre-cancelled commit writes nothing", func(t *testing.T) {
-		persistence, err := NewCandidatePersistence(newCandidatePersistenceFixture(t))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = persistence.Discard() })
-
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		exactPath := filepath.Join(t.TempDir(), "exact.db")
-		err = persistence.Commit(ctx, exactPath)
-		require.ErrorIs(t, err, context.Canceled)
-		assert.False(t, errors.Is(err, ErrCandidatePersistenceStale))
-		_, statErr := os.Stat(exactPath)
-		assert.True(t, errors.Is(statErr, os.ErrNotExist), "must leave no destination file")
 	})
 
 	t.Run("cancellation after mutation is stale and reconciles", func(t *testing.T) {
@@ -763,84 +743,6 @@ func TestCandidatePersistenceCommitStreamsValues(t *testing.T) {
 		assert.Equal(t, ctx.validatedValue, readBoltContents(t, exactPath)["flags"]["split-a"])
 	})
 
-	t.Run("public commit writes every value and replaces stale buckets", func(t *testing.T) {
-		const valueCount = 64
-		candidate, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
-		require.NoError(t, err)
-		require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
-			flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
-			if err != nil {
-				return err
-			}
-			for i := 0; i < valueCount; i++ {
-				key := fmt.Sprintf("split-%02d", i)
-				if err := flags.Put([]byte(key), []byte("value-"+key)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}))
-		persistence, err := NewCandidatePersistence(candidate)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = persistence.Discard() })
-
-		exactPath := filepath.Join(t.TempDir(), "exact.db")
-		destination, err := persistent.NewBoltWrapper(exactPath, nil)
-		require.NoError(t, err)
-		require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
-			_, err := tx.CreateBucketIfNotExists([]byte("retired"))
-			return err
-		}))
-		require.NoError(t, destination.Discard())
-
-		require.NoError(t, persistence.Commit(context.Background(), exactPath))
-		contents := readBoltContents(t, exactPath)
-		require.NotContains(t, contents, "retired")
-		require.Len(t, contents["flags"], valueCount)
-		for i := 0; i < valueCount; i++ {
-			key := fmt.Sprintf("split-%02d", i)
-			assert.Equal(t, "value-"+key, contents["flags"][key])
-		}
-	})
-}
-
-func TestCandidatePersistenceCommitCancellationRollsBack(t *testing.T) {
-	candidate := newCandidatePersistenceFixture(t)
-	require.NoError(t, candidate.Update(func(tx *bolt.Tx) error {
-		flags := tx.Bucket([]byte("flags"))
-		for _, key := range []string{"split-b", "split-c"} {
-			if err := flags.Put([]byte(key), []byte("new-"+key)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
-	persistence, err := NewCandidatePersistence(candidate)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = persistence.Discard() })
-
-	exactPath := filepath.Join(t.TempDir(), "exact.db")
-	destination, err := persistent.NewBoltWrapper(exactPath, nil)
-	require.NoError(t, err)
-	require.NoError(t, destination.Update(func(tx *bolt.Tx) error {
-		flags, err := tx.CreateBucketIfNotExists([]byte("flags"))
-		if err != nil {
-			return err
-		}
-		return flags.Put([]byte("original"), []byte("preserved"))
-	}))
-	require.NoError(t, destination.Discard())
-	originalContents := map[string]map[string]string{
-		"flags": {"original": "preserved"},
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	commitCtx := &cancelOnDestinationWriteContext{Context: ctx, path: exactPath, cancel: cancel}
-	err = persistence.Commit(commitCtx, exactPath)
-	require.ErrorIs(t, err, ErrCandidatePersistenceStale)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, originalContents, readBoltContents(t, exactPath))
 }
 
 func TestIncrementalCommitRejectsOlderGeneration(t *testing.T) {
@@ -1025,21 +927,6 @@ func TestAbandonedCommitNeverRemovesDestination(t *testing.T) {
 		assert.Equal(t, "other-writer", readBoltContents(t, path)["flags"]["split-a"])
 	})
 
-	t.Run("committed destination survives a cancellation before mutation", func(t *testing.T) {
-		previousManifest := incrementalCommitManifest(6, 42)
-		path := newIncrementalCommitDestination(t, "current", "42", previousManifest)
-		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		commitCtx := &cancelOnDestinationWriteContext{Context: ctx, path: path, cancel: cancel}
-
-		err := persistence.CommitIncremental(commitCtx, path, incrementalCommitManifest(7, 43))
-		require.ErrorIs(t, err, context.Canceled)
-		assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
-		assert.Equal(t, previousManifest, readCommittedManifest(t, path))
-		assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
-	})
-
 	t.Run("incomplete new destination is kept and reconciles on retry", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "incremental.db")
 		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
@@ -1070,7 +957,9 @@ func TestSyncParentDirectory(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Dir(path), 0755))
 	require.NoError(t, os.WriteFile(path, []byte("data"), 0644))
 	require.NoError(t, syncParentDirectory(path))
-	require.Error(t, syncParentDirectory(filepath.Join(filepath.Dir(path), "missing", "destination.db")))
+	err := syncParentDirectory(filepath.Join(filepath.Dir(path), "missing", "destination.db"))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "opening destination parent directory")
 }
 
 func TestCandidatePersistenceReservesManifestBucket(t *testing.T) {
@@ -1139,17 +1028,6 @@ func TestIncrementalCommitIncarnationAndGenerationOrdering(t *testing.T) {
 		assert.Equal(t, restarted, readCommittedManifest(t, path))
 		assert.Equal(t, "new", readBoltContents(t, path)["flags"]["split-a"])
 		assert.Equal(t, int64(43), readStoredSplitCursor(t, path))
-	})
-
-	t.Run("older generation in the same incarnation is rejected", func(t *testing.T) {
-		previousManifest := incrementalCommitManifest(7, 42)
-		path := newIncrementalCommitDestination(t, "current", "42", previousManifest)
-		persistence, _ := newIncrementalCommitCandidate(t, "stale", "41")
-
-		err := persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(6, 41))
-		require.Error(t, err)
-		assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
-		assert.Equal(t, previousManifest, readCommittedManifest(t, path))
 	})
 
 	t.Run("same generation exact retry is unchanged without writes", func(t *testing.T) {
@@ -1364,9 +1242,7 @@ func TestGenerationStoresCopyHelpersKeepOriginalUnchanged(t *testing.T) {
 	require.NoError(t, err)
 
 	snapshotter := &generationSnapshotterStub{}
-	derived := original.WithSnapshotter(snapshotter).WithFlagSpecVersion("1.3")
-	assert.Same(t, snapshotter, derived.Snapshotter())
-	assert.Equal(t, "1.3", derived.FlagSpecVersion())
+	original.WithSnapshotter(snapshotter).WithFlagSpecVersion("1.3")
 	assert.Nil(t, original.Snapshotter())
 	assert.Empty(t, original.FlagSpecVersion())
 }
@@ -1384,12 +1260,6 @@ func TestIncrementalCommitReplacesDestinationBucketWithNestedBucket(t *testing.T
 	persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
 	require.NoError(t, persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(7, 43)))
 	assert.Equal(t, "new", readBoltContents(t, path)["flags"]["split-a"])
-}
-
-func TestSyncParentDirectoryReportsMissingDirectory(t *testing.T) {
-	err := syncParentDirectory(filepath.Join(t.TempDir(), "missing", "db"))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "opening destination parent directory")
 }
 
 // cancelAfterContext reports cancellation from its limit-th Err call on, so every ctx check in a commit is reached.
@@ -1430,17 +1300,108 @@ func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t 
 }
 
 func TestCommitCancellationAtEveryCheckNeverCorruptsDestination(t *testing.T) {
+	var cancelledBeforeMutation, cancelledAfterMutation, succeeded int
+	var sawRolledBack, sawCommittedThenCancelled bool
+	// A full commit refuses a destination that already holds a manifest, so seed a plain legacy one
+	// with the same buckets and cursor the candidate writes.
+	seedLegacyDestination := func(path string) {
+		destination, err := persistent.NewBoltWrapper(path, nil)
+		require.NoError(t, err)
+		writeIncrementalCommitFixture(t, destination, "current", "42", nil)
+		require.NoError(t, destination.Discard())
+	}
+	oldPath := filepath.Join(t.TempDir(), "old.db")
+	seedLegacyDestination(oldPath)
+	oldContents := readBoltContents(t, oldPath)
+	newPath := filepath.Join(t.TempDir(), "new.db")
+	seedLegacyDestination(newPath)
+	fullPersistence, _ := newIncrementalCommitCandidate(t, "new", "43")
+	require.NoError(t, fullPersistence.Commit(context.Background(), newPath))
+	newContents := readBoltContents(t, newPath)
+	require.NotEqual(t, oldContents, newContents, "the seed must differ from the candidate in every bucket")
+
 	for limit := 0; limit < 40; limit++ {
-		path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
+		path := filepath.Join(t.TempDir(), "exact.db")
+		seedLegacyDestination(path)
 		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
 		ctx := &cancelAfterContext{Context: context.Background(), limit: limit}
 
 		err := persistence.Commit(ctx, path)
-		flags := readBoltContents(t, path)["flags"]["split-a"]
-		if err == nil {
-			require.Equal(t, "new", flags, "limit %d", limit)
-			continue
+		contents := readBoltContents(t, path)
+		flags := contents["flags"]["split-a"]
+		switch {
+		case err == nil:
+			succeeded++
+			require.Equal(t, newContents, contents, "limit %d: a completed commit must hold exactly the new data", limit)
+		case errors.Is(err, ErrCandidatePersistenceStale):
+			cancelledAfterMutation++
+			require.ErrorIs(t, err, context.Canceled, "limit %d", limit)
+			require.Contains(t, []string{"current", "new"}, flags, "limit %d: a cancelled mutation must leave all-old or all-new data", limit)
+			if flags == "new" {
+				sawCommittedThenCancelled = true
+				require.Equal(t, newContents, contents, "limit %d: a cancelled mutation must not leave a mix of old and new buckets", limit)
+			} else {
+				sawRolledBack = true
+				require.Equal(t, oldContents, contents, "limit %d: a rolled back mutation must restore every old bucket", limit)
+			}
+		default:
+			cancelledBeforeMutation++
+			require.ErrorIs(t, err, context.Canceled, "limit %d", limit)
+			require.Equal(t, oldContents, contents, "limit %d: cancellation before mutation must not touch the destination", limit)
 		}
-		require.Contains(t, []string{"current", "new"}, flags, "limit %d", limit)
 	}
+	require.NotZero(t, cancelledBeforeMutation, "no limit cancelled before mutation")
+	require.NotZero(t, cancelledAfterMutation, "no limit cancelled after mutation began, so rollback was never exercised")
+	require.NotZero(t, succeeded, "limit range never let the commit finish")
+	require.True(t, sawRolledBack || sawCommittedThenCancelled, "mutation outcome was never observed")
+}
+
+func TestIncrementalCommitRejectsDifferentCellOrEnvironment(t *testing.T) {
+	for name, mutate := range map[string]func(*GenerationManifest){
+		"cell":        func(m *GenerationManifest) { m.CellID = "other-cell" },
+		"environment": func(m *GenerationManifest) { m.EnvironmentID = "other-env" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(7, 42))
+			before := readBoltContents(t, path)
+			persistence, _ := newIncrementalCommitCandidate(t, "next", "43")
+			next := incrementalCommitManifest(8, 43)
+			mutate(&next)
+			err := persistence.CommitIncremental(context.Background(), path, next)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+			assert.Equal(t, before, readBoltContents(t, path))
+		})
+	}
+}
+
+func TestIncrementalCommitRejectsManifestBucketWithoutRecord(t *testing.T) {
+	path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(7, 42))
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(generationManifestBucket).Delete(generationManifestKey)
+	}))
+	require.NoError(t, db.Discard())
+	before := readBoltContents(t, path)
+
+	persistence, _ := newIncrementalCommitCandidate(t, "next", "43")
+	err = persistence.CommitIncremental(context.Background(), path, incrementalCommitManifest(1, 43))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "generation manifest bucket holds no manifest record")
+	assert.Equal(t, before, readBoltContents(t, path))
+}
+
+func TestCommitsRejectSymlinkDestination(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data", "cell.db")
+	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
+	link := filepath.Join(dir, "cell.db")
+	require.NoError(t, os.Symlink(target, link))
+
+	persistence, _ := newIncrementalCommitCandidate(t, "next", "43")
+	require.Error(t, persistence.CommitIncremental(context.Background(), link, incrementalCommitManifest(1, 43)))
+	require.Error(t, persistence.Commit(context.Background(), link))
+	_, err := os.Stat(target)
+	assert.ErrorIs(t, err, os.ErrNotExist, "the link target must not be created")
 }

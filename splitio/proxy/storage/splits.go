@@ -424,7 +424,7 @@ func snapshotFromDisk(
 // EffectiveFlagCursor is the cursor a snapshot will resume from. A persisted restore cursor wins; legacy snapshots
 // without one keep the max-entity fallback. The boot-source peek and preload both use it so they cannot disagree.
 func EffectiveFlagCursor(stored int64, hasRestoreCap bool, all []dtos.SplitDTO) int64 {
-	maxEntity := int64(0)
+	maxEntity := int64(persistent.NoEntityCursor)
 	for idx := range all {
 		if all[idx].ChangeNumber > maxEntity {
 			maxEntity = all[idx].ChangeNumber

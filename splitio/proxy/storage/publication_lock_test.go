@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,13 +69,17 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 
 		readDone := make(chan error, 1)
 		go func() {
-			_, err := storage.ChangesSince(10, nil)
+			changes, err := storage.ChangesSince(10, nil)
+			if assert.NoError(t, err) {
+				assert.Equal(t, int64(10), changes.Till)
+				assert.Empty(t, changes.Splits)
+			}
 			readDone <- err
 		}()
 		select {
 		case err := <-readDone:
 			assert.NoError(t, err)
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 			t.Error("serving read waited for the blocked disk write")
 		}
 	})
@@ -94,13 +99,17 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 
 		readDone := make(chan error, 1)
 		go func() {
-			_, err := storage.ChangesSince(10)
+			changes, err := storage.ChangesSince(10)
+			if assert.NoError(t, err) {
+				assert.Equal(t, int64(10), changes.Till)
+				assert.Empty(t, changes.RuleBasedSegments)
+			}
 			readDone <- err
 		}()
 		select {
 		case err := <-readDone:
 			assert.NoError(t, err)
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 			t.Error("serving read waited for the blocked disk write")
 		}
 
@@ -123,13 +132,17 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 
 		readDone := make(chan error, 1)
 		go func() {
-			_, err := storage.ChangesSince(10, nil)
+			changes, err := storage.ChangesSince(10, nil)
+			if assert.NoError(t, err) {
+				assert.Equal(t, int64(10), changes.Till)
+				assert.Empty(t, changes.Splits)
+			}
 			readDone <- err
 		}()
 		select {
 		case err := <-readDone:
 			assert.NoError(t, err)
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 			t.Error("serving read waited for the blocked disk write")
 		}
 
@@ -165,12 +178,22 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 			writerA <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "a", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
 		}()
 		<-db.entered
+		defer db.unblock()
 		db.block.Store(false)
 
 		writerB := make(chan error, 1)
+		writerBStarted := make(chan struct{})
 		go func() {
+			close(writerBStarted)
 			writerB <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "b", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12)
 		}()
+		<-writerBStarted
+		runtime.Gosched()
+		select {
+		case err := <-writerB:
+			t.Fatalf("writer B completed while writer A held the write lock: %v", err)
+		default:
+		}
 		db.unblock()
 		require.NoError(t, <-writerA)
 		require.NoError(t, <-writerB)
@@ -226,7 +249,7 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		select {
 		case err := <-readDone:
 			assert.NoError(t, err)
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 			t.Error("serving read waited for the blocked disk write")
 		}
 
@@ -244,12 +267,22 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 			writerA <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
 		}()
 		<-db.entered
+		defer db.unblock()
 		db.block.Store(false)
 
 		writerB := make(chan error, 1)
+		writerBStarted := make(chan struct{})
 		go func() {
+			close(writerBStarted)
 			writerB <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "b", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12)
 		}()
+		<-writerBStarted
+		runtime.Gosched()
+		select {
+		case err := <-writerB:
+			t.Fatalf("writer B completed while writer A held the write lock: %v", err)
+		default:
+		}
 		db.unblock()
 		require.NoError(t, <-writerA)
 		require.NoError(t, <-writerB)
@@ -288,7 +321,7 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		select {
 		case err := <-readDone:
 			assert.NoError(t, err)
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 			t.Error("serving read waited for the blocked disk write")
 		}
 

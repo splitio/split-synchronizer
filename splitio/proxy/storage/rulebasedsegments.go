@@ -100,7 +100,7 @@ func snapshotFromDiskRB(
 
 	var filtered []dtos.RuleBasedSegmentDTO
 	_, hasRestoreCap := src.ServedTillCap()
-	maxEntity := int64(0)
+	maxEntity := int64(persistent.NoEntityCursor)
 	for idx := range all {
 		if all[idx].ChangeNumber > maxEntity {
 			maxEntity = all[idx].ChangeNumber

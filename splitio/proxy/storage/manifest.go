@@ -111,7 +111,7 @@ func ReadGenerationManifest(db persistent.DBWrapper) (GenerationManifest, error)
 		}
 		encoded := bucket.Get(generationManifestKey)
 		if encoded == nil {
-			return ErrGenerationManifestMissing
+			return errors.New("generation manifest bucket holds no manifest record")
 		}
 		if len(encoded) > maxGenerationManifestBytes {
 			return fmt.Errorf("generation manifest is %d bytes, exceeds the %d byte limit", len(encoded), maxGenerationManifestBytes)

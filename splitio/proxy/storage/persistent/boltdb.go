@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	bolt "go.etcd.io/bbolt" // new fork maintained by etcd
@@ -105,6 +107,11 @@ func (b *BoltDBWrapper) Discard() error {
 		return errors.Join(closeErr, fmt.Errorf("error removing db file: %w", err))
 	}
 	return closeErr
+}
+
+// Sync flushes the open database file to disk.
+func (b *BoltDBWrapper) Sync() error {
+	return b.wrapped.Sync()
 }
 
 // Update executes a RW function within a transaction
@@ -326,6 +333,9 @@ func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[st
 			if err != nil {
 				return err
 			}
+			if item.Name != string(name) {
+				return fmt.Errorf("segment record %q holds segment %q", name, item.Name)
+			}
 			storedSegments[string(name)] = item.effectiveCursor()
 			return nil
 		}); err != nil {
@@ -343,6 +353,9 @@ func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[st
 	}
 	return nil
 }
+
+// NoEntityCursor is the maxEntity value for a collection without entities, so a stored cursor such as -1 is kept.
+const NoEntityCursor = math.MinInt64
 
 // EffectiveCursor is the cursor a flag or rule-based segment snapshot resumes from. A persisted restore cap means the
 // stored cursor is authoritative; legacy snapshots without one advance to the newest entity. Publication, restore and
@@ -373,8 +386,10 @@ func readMetadataInt64Tx(tx *bolt.Tx, collection, field string) (int64, bool, er
 	return value, true, nil
 }
 
-// effectiveCollectionCursor applies EffectiveCursor to a flag or rule-based segment collection inside tx. Entities
-// that FetchAll would skip as undecodable are skipped here too.
+// effectiveCollectionCursor applies EffectiveCursor to a flag or rule-based segment collection inside tx. Restore
+// skips undecodable entities, but publication must not certify them, so every record is decoded exactly as restore
+// does, even under a restore cap, and an unreadable one is reported by collection and key. An absent entity bucket
+// counts as an empty collection at the stored cursor; preload and boot resume from -1 for it, which only re-fetches.
 func effectiveCollectionCursor(tx *bolt.Tx, collection string) (int64, error) {
 	stored, _, err := readMetadataInt64Tx(tx, collection, changeNumberField)
 	if err != nil {
@@ -384,26 +399,36 @@ func effectiveCollectionCursor(tx *bolt.Tx, collection string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	maxEntity := int64(0)
-	if bucket := tx.Bucket([]byte(collection)); bucket != nil && !hasCap {
-		if err := bucket.ForEach(func(_, value []byte) error {
-			var item ChangesItem
-			if gob.NewDecoder(bytes.NewReader(value)).Decode(&item) != nil {
-				return nil
-			}
-			var parsed struct {
-				ChangeNumber int64 `json:"changeNumber"`
-			}
-			if json.Unmarshal([]byte(item.JSON), &parsed) != nil {
-				return nil
-			}
-			if parsed.ChangeNumber > maxEntity {
-				maxEntity = parsed.ChangeNumber
-			}
-			return nil
-		}); err != nil {
-			return 0, err
+	maxEntity := int64(NoEntityCursor)
+	bucket := tx.Bucket([]byte(collection))
+	if bucket == nil {
+		return EffectiveCursor(stored, hasCap, maxEntity), nil
+	}
+	if err := bucket.ForEach(func(key, value []byte) error {
+		var item ChangesItem
+		if gob.NewDecoder(bytes.NewReader(value)).Decode(&item) != nil {
+			return fmt.Errorf("%s record %q is unreadable", collection, key)
 		}
+		var changeNumber int64
+		if collection == ruleBasedSegmentsChangesCollectionName {
+			var parsed dtos.RuleBasedSegmentDTO
+			if json.Unmarshal([]byte(item.JSON), &parsed) != nil {
+				return fmt.Errorf("%s record %q is unreadable", collection, key)
+			}
+			changeNumber = parsed.ChangeNumber
+		} else {
+			var parsed dtos.SplitDTO
+			if json.Unmarshal([]byte(item.JSON), &parsed) != nil {
+				return fmt.Errorf("%s record %q is unreadable", collection, key)
+			}
+			changeNumber = parsed.ChangeNumber
+		}
+		if changeNumber > maxEntity {
+			maxEntity = changeNumber
+		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	return EffectiveCursor(stored, hasCap, maxEntity), nil
 }

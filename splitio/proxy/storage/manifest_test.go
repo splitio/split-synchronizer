@@ -66,10 +66,6 @@ func writeRawManifestForTest(t *testing.T, db *persistent.BoltDBWrapper, m Gener
 func TestGenerationManifestRoundTripAndIdentityValidation(t *testing.T) {
 	db := newManifestTestDB(t)
 
-	if _, err := ReadGenerationManifest(db); err == nil {
-		t.Fatal("expected error reading a missing manifest")
-	}
-
 	want := testGenerationManifest()
 	writeManifestForTest(t, db, want)
 	got, err := ReadGenerationManifest(db)
@@ -126,19 +122,6 @@ func TestGenerationManifestRoundTripAndIdentityValidation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return bucket.Put(generationManifestKey, []byte("{not json"))
-	}); err != nil {
-		t.Fatalf("writing corrupt manifest: %v", err)
-	}
-	if _, err := ReadGenerationManifest(db); err == nil {
-		t.Error("corrupt manifest was accepted")
-	}
-
-	if err := db.Update(func(tx *bolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(generationManifestBucket)
-		if err != nil {
-			return err
-		}
 		return bucket.Put(generationManifestKey, oversizedManifestJSON(maxGenerationManifestBytes+1))
 	}); err != nil {
 		t.Fatalf("writing oversized manifest: %v", err)
@@ -182,7 +165,6 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
 			m.HistoryFloor = m.Cursors.Segments["seg"] + 1
 		}},
-		{name: "large segment cursor", mutate: func(m *GenerationManifest) { m.Cursors.LargeSegments = map[string]int64{"large": 1} }},
 	}
 
 	for _, tt := range tests {

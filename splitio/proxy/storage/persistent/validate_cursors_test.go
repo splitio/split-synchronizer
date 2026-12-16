@@ -2,6 +2,7 @@ package persistent
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/gob"
 	"testing"
 
@@ -71,7 +72,7 @@ func TestValidateStoredCursorsUsesEffectiveRuleBasedCursor(t *testing.T) {
 	require.NoError(t, validateCursors(t, db, 0, 7, map[string]int64{}))
 }
 
-func TestValidateStoredCursorsSkipsUndecodableEntities(t *testing.T) {
+func TestValidateStoredCursorsRejectsUndecodableEntities(t *testing.T) {
 	db := newCursorTestDB(t)
 	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
 		bucket, err := tx.CreateBucketIfNotExists([]byte(splitChangesCollectionName))
@@ -80,10 +81,13 @@ func TestValidateStoredCursorsSkipsUndecodableEntities(t *testing.T) {
 		}
 		return bucket.Put([]byte("garbage"), []byte("not gob"))
 	}))
-	require.NoError(t, validateCursors(t, db, 0, 0, map[string]int64{}))
+	err := validateCursors(t, db, 0, 0, map[string]int64{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"garbage"`)
+	assert.NotContains(t, err.Error(), "not gob", "record contents must not be reported")
 }
 
-func TestValidateStoredCursorsSkipsEntitiesWithUnreadableJSON(t *testing.T) {
+func TestValidateStoredCursorsRejectsEntitiesWithUnreadableJSON(t *testing.T) {
 	db := newCursorTestDB(t)
 	flags := NewSplitChangesCollection(db, logging.NewLogger(nil))
 	require.NoError(t, flags.UpdateWithError([]dtos.SplitDTO{{Name: "f", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5))
@@ -92,7 +96,37 @@ func TestValidateStoredCursorsSkipsEntitiesWithUnreadableJSON(t *testing.T) {
 	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
 		return tx.Bucket([]byte(splitChangesCollectionName)).Put([]byte("bad-json"), encoded.Bytes())
 	}))
-	require.NoError(t, validateCursors(t, db, 5, 0, map[string]int64{}))
+	err := validateCursors(t, db, 5, 0, map[string]int64{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"bad-json"`)
+}
+
+func TestEffectiveCursorKeepsNegativeStoredCursorWithoutEntities(t *testing.T) {
+	assert.Equal(t, int64(-1), EffectiveCursor(-1, false, NoEntityCursor))
+	assert.Equal(t, int64(0), EffectiveCursor(-1, false, 0), "an entity at zero is newer than -1")
+
+	db := newCursorTestDB(t)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		for _, collection := range []string{splitChangesCollectionName, ruleBasedSegmentsChangesCollectionName} {
+			metadata, err := tx.CreateBucketIfNotExists([]byte(collection + cursorMetadataSuffix))
+			if err != nil {
+				return err
+			}
+			encoded, err := binary.Append(nil, binary.BigEndian, int64(-1))
+			if err != nil {
+				return err
+			}
+			if err := metadata.Put([]byte(changeNumberField), encoded); err != nil {
+				return err
+			}
+			if _, err := tx.CreateBucketIfNotExists([]byte(collection)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, validateCursors(t, db, -1, -1, map[string]int64{}))
+	require.Error(t, validateCursors(t, db, 0, 0, map[string]int64{}))
 }
 
 func TestValidateStoredCursorsRejectsCorruptMetadata(t *testing.T) {
@@ -147,4 +181,52 @@ func TestValidateStoredCursorsRejectsUnreadableSegmentRecords(t *testing.T) {
 		}))
 		require.Error(t, validateCursors(t, db, 0, 0, map[string]int64{"nested": 0}))
 	})
+}
+
+func TestValidateStoredCursorsRejectsUndecodableEntitiesUnderRestoreCap(t *testing.T) {
+	db := newCursorTestDB(t)
+	flags := NewSplitChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, flags.UpdateWithError([]dtos.SplitDTO{{Name: "f", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5))
+	require.NoError(t, flags.SetRestoreCursor(5))
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(splitChangesCollectionName)).Put([]byte("garbage"), []byte("not gob"))
+	}))
+	err := validateCursors(t, db, 5, 0, map[string]int64{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"garbage"`)
+}
+
+func TestValidateStoredCursorsRejectsRecordsRestoreWouldDrop(t *testing.T) {
+	for name, collection := range map[string]string{"flags": splitChangesCollectionName, "rules": ruleBasedSegmentsChangesCollectionName} {
+		t.Run(name, func(t *testing.T) {
+			db := newCursorTestDB(t)
+			var encoded bytes.Buffer
+			require.NoError(t, gob.NewEncoder(&encoded).Encode(ChangesItem{Name: "bad", JSON: `{"name":"bad","changeNumber":5,"status":7}`}))
+			require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+				bucket, err := tx.CreateBucketIfNotExists([]byte(collection))
+				if err != nil {
+					return err
+				}
+				return bucket.Put([]byte("bad"), encoded.Bytes())
+			}))
+			err := validateCursors(t, db, 0, 0, map[string]int64{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `"bad"`)
+		})
+	}
+}
+
+func TestValidateStoredCursorsRequiresSegmentKeyToMatchName(t *testing.T) {
+	db := newCursorTestDB(t)
+	segments := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, segments.Update("seg-b", set.NewSet("k"), set.NewSet(), 23))
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		value := bucket.Get([]byte("seg-b"))
+		return bucket.Put([]byte("seg-a"), append([]byte(nil), value...))
+	}))
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(segmentChangesCollectionName)).Delete([]byte("seg-b"))
+	}))
+	require.Error(t, validateCursors(t, db, 0, 0, map[string]int64{"seg-a": 23}))
 }

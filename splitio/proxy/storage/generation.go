@@ -277,8 +277,10 @@ func bucketHasNestedBucket(bucket *bolt.Bucket) (bool, error) {
 }
 
 func putCandidateBucket(ctx context.Context, destination, candidate *bolt.Bucket, name []byte, observe candidateWriteObserver) error {
-	if err := destination.SetSequence(candidate.Sequence()); err != nil {
-		return err
+	if destination.Sequence() != candidate.Sequence() {
+		if err := destination.SetSequence(candidate.Sequence()); err != nil {
+			return err
+		}
 	}
 	return candidate.ForEach(func(key, value []byte) error {
 		if err := ctx.Err(); err != nil {
@@ -298,8 +300,10 @@ func putCandidateBucket(ctx context.Context, destination, candidate *bolt.Bucket
 }
 
 func syncBucketEntries(ctx context.Context, candidate, destination *bolt.Bucket, name []byte, observe candidateWriteObserver) error {
-	if err := destination.SetSequence(candidate.Sequence()); err != nil {
-		return err
+	if destination.Sequence() != candidate.Sequence() {
+		if err := destination.SetSequence(candidate.Sequence()); err != nil {
+			return err
+		}
 	}
 	candidateCursor := candidate.Cursor()
 	destinationCursor := destination.Cursor()
@@ -435,6 +439,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return err
 	}
 
+	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
+		return err
+	}
 	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
@@ -452,6 +459,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return abandon(fmt.Errorf("reading destination generation manifest: %w", manifestErr))
 	}
 	if manifestErr == nil {
+		if manifest.CellID != previousManifest.CellID || manifest.EnvironmentID != previousManifest.EnvironmentID {
+			return abandon(errors.New("destination holds a generation of a different cell or environment"))
+		}
 		if manifest.Incarnation < previousManifest.Incarnation {
 			return abandon(fmt.Errorf("candidate incarnation %d is older than durable incarnation %d", manifest.Incarnation, previousManifest.Incarnation))
 		}
@@ -475,6 +485,10 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return abandon(fmt.Errorf("candidate diverges from durable generation %d", manifest.Generation))
 	}
 	if unchanged {
+		// A cached meta page may not have reached disk if an earlier commit failed its file sync, so flush first.
+		if err := destination.Sync(); err != nil {
+			return abandon(fmt.Errorf("%w: syncing destination database: %w", ErrCandidatePersistenceStale, err))
+		}
 		if err := destination.Discard(); err != nil {
 			return fmt.Errorf("closing destination database: %w", err)
 		}
@@ -543,6 +557,9 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 		return err
 	}
 
+	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
+		return err
+	}
 	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
@@ -629,6 +646,22 @@ func (c *CandidatePersistence) validateCandidate() error {
 			})
 		})
 	})
+}
+
+// rejectSymlinkDestination refuses a final-component symlink: Bolt would create the file in the link target's
+// directory while the parent sync covered only the link's directory.
+func rejectSymlinkDestination(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspecting destination path: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("destination database path must not be a symlink")
+	}
+	return nil
 }
 
 func syncParentDirectory(path string) error {
