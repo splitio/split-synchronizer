@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -153,18 +154,44 @@ func TestGenerationManifestRoundTripAndIdentityValidation(t *testing.T) {
 	}
 }
 
+func TestValidateGenerationManifestIdentityFlagSetOrder(t *testing.T) {
+	m := testGenerationManifest()
+	validate := func(flagSets []string) error {
+		return ValidateGenerationManifestIdentity(m, m.CellID, m.EnvironmentID, "env-1", m.SpecVersion, flagSets)
+	}
+
+	reordered := []string{"set-b", "set-a"}
+	if err := validate(reordered); err != nil {
+		t.Fatalf("reordered but equal flag sets rejected: %v", err)
+	}
+	if reordered[0] != "set-b" || reordered[1] != "set-a" {
+		t.Fatalf("input flag sets were mutated: %v", reordered)
+	}
+	if err := validate([]string{"set-a", "set-c"}); err == nil {
+		t.Fatal("different flag sets accepted")
+	}
+	if err := validate([]string{"set-a"}); err == nil {
+		t.Fatal("subset of flag sets accepted")
+	}
+	if m.FlagSets[0] != "set-a" || m.FlagSets[1] != "set-b" {
+		t.Fatalf("manifest flag sets were mutated: %v", m.FlagSets)
+	}
+}
+
 func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*GenerationManifest)
+		name    string
+		mutate  func(*GenerationManifest)
+		wantErr string
 	}{
 		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
 		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
 		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
 		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
-			m.HistoryFloor = m.Cursors.Segments["seg"] + 1
-		}},
+			// Only the segment cursor falls below the floor; splits (21) and rule-based segments (22) stay above it.
+			m.Cursors.Segments["seg"] = m.HistoryFloor - 1
+		}, wantErr: "exceeds cursor 10"},
 	}
 
 	for _, tt := range tests {
@@ -173,8 +200,12 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 			manifest := testGenerationManifest()
 			tt.mutate(&manifest)
 			writeRawManifestForTest(t, db, manifest)
-			if _, err := ReadGenerationManifest(db); err == nil {
+			_, err := ReadGenerationManifest(db)
+			if err == nil {
 				t.Fatal("invalid generation manifest was accepted")
+			}
+			if tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tt.wantErr)
 			}
 		})
 	}

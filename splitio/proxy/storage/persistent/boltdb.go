@@ -405,23 +405,9 @@ func effectiveCollectionCursor(tx *bolt.Tx, collection string) (int64, error) {
 		return EffectiveCursor(stored, hasCap, maxEntity), nil
 	}
 	if err := bucket.ForEach(func(key, value []byte) error {
-		var item ChangesItem
-		if gob.NewDecoder(bytes.NewReader(value)).Decode(&item) != nil {
-			return fmt.Errorf("%s record %q is unreadable", collection, key)
-		}
-		var changeNumber int64
-		if collection == ruleBasedSegmentsChangesCollectionName {
-			var parsed dtos.RuleBasedSegmentDTO
-			if json.Unmarshal([]byte(item.JSON), &parsed) != nil {
-				return fmt.Errorf("%s record %q is unreadable", collection, key)
-			}
-			changeNumber = parsed.ChangeNumber
-		} else {
-			var parsed dtos.SplitDTO
-			if json.Unmarshal([]byte(item.JSON), &parsed) != nil {
-				return fmt.Errorf("%s record %q is unreadable", collection, key)
-			}
-			changeNumber = parsed.ChangeNumber
+		changeNumber, err := entityChangeNumber(collection, key, value)
+		if err != nil {
+			return err
 		}
 		if changeNumber > maxEntity {
 			maxEntity = changeNumber
@@ -431,6 +417,27 @@ func effectiveCollectionCursor(tx *bolt.Tx, collection string) (int64, error) {
 		return 0, err
 	}
 	return EffectiveCursor(stored, hasCap, maxEntity), nil
+}
+
+// entityChangeNumber decodes one stored record of a flag or rule-based segment collection and returns its change
+// number. The error names the collection and key only, never the record content.
+func entityChangeNumber(collection string, key, value []byte) (int64, error) {
+	var item ChangesItem
+	if err := gob.NewDecoder(bytes.NewReader(value)).Decode(&item); err != nil {
+		return 0, fmt.Errorf("%s record %q is unreadable: %w", collection, key, err)
+	}
+	if collection == ruleBasedSegmentsChangesCollectionName {
+		var parsed dtos.RuleBasedSegmentDTO
+		if err := json.Unmarshal([]byte(item.JSON), &parsed); err != nil {
+			return 0, fmt.Errorf("%s record %q is unreadable: %w", collection, key, err)
+		}
+		return parsed.ChangeNumber, nil
+	}
+	var parsed dtos.SplitDTO
+	if err := json.Unmarshal([]byte(item.JSON), &parsed); err != nil {
+		return 0, fmt.Errorf("%s record %q is unreadable: %w", collection, key, err)
+	}
+	return parsed.ChangeNumber, nil
 }
 
 // saveRestoreCursor stores the committed cursor and its restore cap together.

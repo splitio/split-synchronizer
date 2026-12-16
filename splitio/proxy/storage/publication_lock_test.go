@@ -25,6 +25,7 @@ type blockingUpdateDB struct {
 	release     chan struct{}
 	err         error
 	releaseOnce sync.Once
+	enteredOnce sync.Once
 }
 
 func (b *blockingUpdateDB) unblock() {
@@ -33,7 +34,7 @@ func (b *blockingUpdateDB) unblock() {
 
 func (b *blockingUpdateDB) Update(fn func(*bolt.Tx) error) error {
 	if b.block.Load() {
-		close(b.entered)
+		b.enteredOnce.Do(func() { close(b.entered) })
 		<-b.release
 		if b.err != nil {
 			return b.err

@@ -16,7 +16,7 @@ const (
 	generationCrashExitStatus = 3
 )
 
-// TestGenerationCrashHelper runs only in the child process started by TestCommitIncrementalCrashDuringMutation.
+// TestGenerationCrashHelper runs only in the child process started by TestCommitIncrementalCrashDuringMutationKeepsPreviousGeneration.
 // It exits the process at the first entity write, while the destination transaction is still uncommitted.
 func TestGenerationCrashHelper(t *testing.T) {
 	path := os.Getenv(generationCrashHelperEnv)

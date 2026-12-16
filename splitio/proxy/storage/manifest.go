@@ -130,6 +130,18 @@ func ReadGenerationManifest(db persistent.DBWrapper) (GenerationManifest, error)
 	return manifest, nil
 }
 
+// sameFlagSets reports whether a and b hold the same flag set names, ignoring order. The inputs are not modified.
+func sameFlagSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sortedA := slices.Clone(a)
+	sortedB := slices.Clone(b)
+	slices.Sort(sortedA)
+	slices.Sort(sortedB)
+	return slices.Equal(sortedA, sortedB)
+}
+
 // ValidateGenerationManifestIdentity checks that the manifest belongs to the given cell, environment ID, environment secret, spec and flag sets.
 func ValidateGenerationManifestIdentity(manifest GenerationManifest, cellID, environmentID, environment, specVersion string, flagSets []string) error {
 	if manifest.CellID != cellID {
@@ -144,7 +156,7 @@ func ValidateGenerationManifestIdentity(manifest GenerationManifest, cellID, env
 	if manifest.SpecVersion != specVersion {
 		return fmt.Errorf("generation manifest spec %q does not match %q", manifest.SpecVersion, specVersion)
 	}
-	if !slices.Equal(manifest.FlagSets, flagSets) {
+	if !sameFlagSets(manifest.FlagSets, flagSets) {
 		return errors.New("generation manifest flag sets do not match")
 	}
 	return nil

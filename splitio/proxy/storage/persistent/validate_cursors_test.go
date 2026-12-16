@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -99,6 +100,36 @@ func TestValidateStoredCursorsRejectsEntitiesWithUnreadableJSON(t *testing.T) {
 	err := validateCursors(t, db, 5, 0, map[string]int64{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `"bad-json"`)
+}
+
+func TestValidateStoredCursorsKeepsUnreadableRecordCause(t *testing.T) {
+	var badJSON bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&badJSON).Encode(ChangesItem{Name: "bad", JSON: "{not json"}))
+	cases := []struct {
+		name, key string
+		value     []byte
+		raw       string
+	}{
+		{name: "corrupt gob", key: "garbage", value: []byte("not gob"), raw: "not gob"},
+		{name: "bad json", key: "bad-json", value: badJSON.Bytes(), raw: "{not json"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newCursorTestDB(t)
+			require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+				bucket, err := tx.CreateBucketIfNotExists([]byte(splitChangesCollectionName))
+				if err != nil {
+					return err
+				}
+				return bucket.Put([]byte(tc.key), tc.value)
+			}))
+			err := validateCursors(t, db, 0, 0, map[string]int64{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.key)
+			assert.NotContains(t, err.Error(), tc.raw, "record contents must not be reported")
+			assert.NotNil(t, errors.Unwrap(err), "the decode cause must be retained")
+		})
+	}
 }
 
 func TestEffectiveCursorKeepsNegativeStoredCursorWithoutEntities(t *testing.T) {

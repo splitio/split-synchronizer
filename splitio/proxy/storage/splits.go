@@ -425,9 +425,11 @@ func snapshotFromDisk(
 // without one keep the max-entity fallback. The boot-source peek and preload both use it so they cannot disagree.
 func EffectiveFlagCursor(stored int64, hasRestoreCap bool, all []dtos.SplitDTO) int64 {
 	maxEntity := int64(persistent.NoEntityCursor)
-	for idx := range all {
-		if all[idx].ChangeNumber > maxEntity {
-			maxEntity = all[idx].ChangeNumber
+	if !hasRestoreCap {
+		for idx := range all {
+			if all[idx].ChangeNumber > maxEntity {
+				maxEntity = all[idx].ChangeNumber
+			}
 		}
 	}
 	return persistent.EffectiveCursor(stored, hasRestoreCap, maxEntity)

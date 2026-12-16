@@ -881,14 +881,14 @@ func TestCandidatePersistenceRejectsTemporaryDestination(t *testing.T) {
 		t.Cleanup(func() { _ = persistence.Discard() })
 
 		err = persistence.Commit(context.Background(), persistent.BoltInMemoryMode)
-		require.Error(t, err)
+		require.ErrorContains(t, err, "destination database must use a durable path")
 		assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
 	})
 
 	t.Run("incremental", func(t *testing.T) {
 		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
 		err := persistence.CommitIncremental(context.Background(), persistent.BoltInMemoryMode, incrementalCommitManifest(7, 43))
-		require.Error(t, err)
+		require.ErrorContains(t, err, "destination database must use a durable path")
 		assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
 	})
 }
