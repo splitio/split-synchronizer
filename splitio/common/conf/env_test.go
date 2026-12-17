@@ -3,6 +3,7 @@ package conf
 import (
 	"flag"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/splitio/go-toolkit/v5/common"
@@ -127,16 +128,23 @@ func TestPopulateFromEnvironmentRejectsInvalidValues(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		value string
+		want  string
 	}{
-		{name: "SPLIT_TEST_F1", value: "not-an-integer"},
-		{name: "SPLIT_TEST_F3", value: "not-a-boolean"},
+		{name: "SPLIT_TEST_F1", value: "not-an-integer", want: "base-0 integer"},
+		{name: "SPLIT_TEST_F3", value: "not-a-boolean", want: "boolean"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv(test.name, test.value)
 			target := &someConf{}
 			PopulateDefaults(target)
-			if err := PopulateFromEnvironment(target, "SPLIT_TEST"); err == nil {
+			err := PopulateFromEnvironment(target, "SPLIT_TEST")
+			if err == nil {
 				t.Fatalf("expected %s to be rejected", test.name)
+			}
+			for _, expected := range []string{test.name, test.value, test.want} {
+				if !strings.Contains(err.Error(), expected) {
+					t.Errorf("expected error to contain %q. Got: %v", expected, err)
+				}
 			}
 		})
 	}

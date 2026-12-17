@@ -51,7 +51,14 @@ func populateEnvironmentArgsRecursive(val reflect.Value, cliPrefix string, envPr
 		}
 
 		if err := registry.Set(cliArgName, raw); err != nil {
-			return fmt.Errorf("invalid %s: %w", envName, err)
+			switch typeField.Type.String() {
+			case typeInt, typeInt64:
+				return fmt.Errorf("invalid %s value %q: expected base-0 integer: %w", envName, raw, err)
+			case typeBool:
+				return fmt.Errorf("invalid %s value %q: expected boolean (true/false): %w", envName, raw, err)
+			default:
+				return fmt.Errorf("invalid %s: %w", envName, err)
+			}
 		}
 	}
 	return nil
