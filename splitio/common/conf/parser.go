@@ -24,8 +24,12 @@ const (
 
 // MakeCliArgMapFor returns a list of cli parameter struct
 func MakeCliArgMapFor(source interface{}) ArgMap {
+	return makeCliArgMapFor(source, flag.CommandLine)
+}
+
+func makeCliArgMapFor(source interface{}, registry *flag.FlagSet) ArgMap {
 	val := reflect.ValueOf(source).Elem()
-	return cliParametersRecursive(val, "")
+	return cliParametersRecursive(val, "", registry)
 }
 
 // PopulateDefaults iterates the passed structure and populates the fields with the value defined in the `s-def` tag
@@ -223,7 +227,7 @@ func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefi
 	}
 }
 
-func cliParametersRecursive(val reflect.Value, prefix string) ArgMap {
+func cliParametersRecursive(val reflect.Value, prefix string, registry *flag.FlagSet) ArgMap {
 	var toReturn = make(ArgMap)
 
 	for i := 0; i < val.NumField(); i++ {
@@ -234,7 +238,7 @@ func cliParametersRecursive(val reflect.Value, prefix string) ArgMap {
 		// If it's a nested structure, process the child members and then merge the results
 		if len(tag.Get(tagNested)) > 0 {
 			nextPrefix := buildPrefix(prefix, tag.Get(tagCliPrefix))
-			children := cliParametersRecursive(valueField, nextPrefix)
+			children := cliParametersRecursive(valueField, nextPrefix, registry)
 			for k, v := range children {
 				toReturn[k] = v
 			}
@@ -253,11 +257,11 @@ func cliParametersRecursive(val reflect.Value, prefix string) ArgMap {
 		desc := tag.Get(tagDescription)
 		switch typeField.Type.String() {
 		case typeString, typeStringSlice: // flags for string & []string are set as strings
-			toReturn[cliArgName] = flag.String(cliArgName, def, desc)
+			toReturn[cliArgName] = registry.String(cliArgName, def, desc)
 		case typeInt, typeInt64:
-			toReturn[cliArgName] = flag.Int64(cliArgName, defaultInt64FromString(def), desc)
+			toReturn[cliArgName] = registry.Int64(cliArgName, defaultInt64FromString(def), desc)
 		case typeBool:
-			toReturn[cliArgName] = flag.Bool(cliArgName, defaultBoolFromString(def), desc)
+			toReturn[cliArgName] = registry.Bool(cliArgName, defaultBoolFromString(def), desc)
 		}
 	}
 	return toReturn

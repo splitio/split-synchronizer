@@ -1,24 +1,29 @@
 package conf
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 )
 
 // PopulateFromEnvironment applies configuration values from environment variables using the CLI metadata.
 func PopulateFromEnvironment(target interface{}, prefix string) error {
-	argMap := make(ArgMap)
-	if err := populateEnvironmentArgsRecursive(reflect.ValueOf(target).Elem(), "", prefix, argMap); err != nil {
+	registry := flag.NewFlagSet("environment", flag.ContinueOnError)
+	allArguments := makeCliArgMapFor(target, registry)
+	if err := populateEnvironmentArgsRecursive(reflect.ValueOf(target).Elem(), "", prefix, registry); err != nil {
 		return err
 	}
+	argMap := make(ArgMap)
+	registry.Visit(func(f *flag.Flag) {
+		argMap[f.Name] = allArguments[f.Name]
+	})
 	PopulateFromArguments(target, argMap)
 	return nil
 }
 
-func populateEnvironmentArgsRecursive(val reflect.Value, cliPrefix string, envPrefix string, argMap ArgMap) error {
+func populateEnvironmentArgsRecursive(val reflect.Value, cliPrefix string, envPrefix string, registry *flag.FlagSet) error {
 	for i := 0; i < val.NumField(); i++ {
 		valueField := val.Field(i)
 		typeField := val.Type().Field(i)
@@ -26,7 +31,7 @@ func populateEnvironmentArgsRecursive(val reflect.Value, cliPrefix string, envPr
 
 		if len(tag.Get(tagNested)) > 0 {
 			nextPrefix := buildPrefix(cliPrefix, tag.Get(tagCliPrefix))
-			if err := populateEnvironmentArgsRecursive(valueField, nextPrefix, envPrefix, argMap); err != nil {
+			if err := populateEnvironmentArgsRecursive(valueField, nextPrefix, envPrefix, registry); err != nil {
 				return err
 			}
 		}
@@ -45,22 +50,8 @@ func populateEnvironmentArgsRecursive(val reflect.Value, cliPrefix string, envPr
 			continue
 		}
 
-		switch typeField.Type.String() {
-		case typeString, typeStringSlice:
-			value := raw
-			argMap[cliArgName] = &value
-		case typeInt, typeInt64:
-			value, err := strconv.ParseInt(raw, 0, 64)
-			if err != nil {
-				return fmt.Errorf("invalid %s: %w", envName, err)
-			}
-			argMap[cliArgName] = &value
-		case typeBool:
-			value, err := strconv.ParseBool(raw)
-			if err != nil {
-				return fmt.Errorf("invalid %s: %w", envName, err)
-			}
-			argMap[cliArgName] = &value
+		if err := registry.Set(cliArgName, raw); err != nil {
+			return fmt.Errorf("invalid %s: %w", envName, err)
 		}
 	}
 	return nil
