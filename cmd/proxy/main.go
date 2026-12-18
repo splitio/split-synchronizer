@@ -36,7 +36,7 @@ func setupConfig(cliArgs *cconf.CliFlags) (*conf.Main, error) {
 	if err := cconf.PopulateFromEnvironment(&proxyConf, "SPLIT_PROXY"); err != nil {
 		return nil, err
 	}
-	cconf.PopulateFromArguments(&proxyConf, cliArgs.RawConfig)
+	cconf.PopulateFromExplicitArguments(&proxyConf, cliArgs.RawConfig)
 
 	var err error
 	proxyConf.FlagSetsFilter, err = cconf.ValidateFlagsets(proxyConf.FlagSetsFilter)

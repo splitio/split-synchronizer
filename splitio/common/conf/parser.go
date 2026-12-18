@@ -39,9 +39,14 @@ func PopulateDefaults(target interface{}) error {
 	return nil
 }
 
-// PopulateFromArguments examines target fields by reflection and populates them with the contents of argMap
+// PopulateFromArguments applies values that differ from their registered defaults.
 func PopulateFromArguments(target interface{}, argMap ArgMap) {
-	populateFromArgsRecursive(reflect.ValueOf(target).Elem(), argMap, "")
+	populateFromArgsRecursive(reflect.ValueOf(target).Elem(), argMap, "", false)
+}
+
+// PopulateFromExplicitArguments applies every supplied value, including values equal to defaults.
+func PopulateFromExplicitArguments(target interface{}, argMap ArgMap) {
+	populateFromArgsRecursive(reflect.ValueOf(target).Elem(), argMap, "", true)
 }
 
 // ArgMap is a type alias used to hold values parsed from CLI arguments, used to populate a config structure
@@ -175,7 +180,7 @@ func loadDefaultValuesRecursive(val reflect.Value) {
 	}
 }
 
-func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefix string) {
+func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefix string, explicit bool) {
 	for i := 0; i < val.NumField(); i++ {
 		valueField := val.Field(i)
 		typeField := val.Type().Field(i)
@@ -184,7 +189,7 @@ func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefi
 		// load child
 		if len(tag.Get(tagNested)) > 0 {
 			nextPrefix := buildPrefix(prefix, tag.Get(tagCliPrefix))
-			populateFromArgsRecursive(valueField, cliParametersMap, nextPrefix)
+			populateFromArgsRecursive(valueField, cliParametersMap, nextPrefix, explicit)
 		}
 
 		// If the current property does not have a CLI-mapping, ignore
@@ -198,15 +203,16 @@ func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefi
 		}
 
 		attributeType := fmt.Sprintf("%s", typeField.Type)
+		defaultVal := tag.Get(tagDefault)
 		switch attributeType {
 		case typeString:
 			v, ok := cliParametersMap.getString(cliArgName)
-			if ok {
+			if ok && (explicit || v != defaultVal) {
 				val.Field(i).SetString(v)
 			}
 		case typeStringSlice:
 			v, ok := cliParametersMap.getStringSlice(cliArgName)
-			if ok {
+			if ok && (explicit || !reflect.DeepEqual(v, strings.Split(defaultVal, ","))) {
 				rval := reflect.MakeSlice(typeField.Type, len(v), cap(v))
 				for idx, item := range v {
 					rval.Index(idx).SetString(item)
@@ -215,12 +221,12 @@ func populateFromArgsRecursive(val reflect.Value, cliParametersMap ArgMap, prefi
 			}
 		case typeInt, typeInt64:
 			v, ok := cliParametersMap.getInt64(cliArgName)
-			if ok {
+			if ok && (explicit || v != defaultInt64FromString(defaultVal)) {
 				val.Field(i).SetInt(v)
 			}
 		case typeBool:
 			v, ok := cliParametersMap.getBool(cliArgName)
-			if ok {
+			if ok && (explicit || v != defaultBoolFromString(defaultVal)) {
 				val.Field(i).SetBool(v)
 			}
 		}

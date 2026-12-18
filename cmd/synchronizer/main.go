@@ -36,7 +36,7 @@ func setupConfig(cliArgs *cconf.CliFlags) (*conf.Main, error) {
 	if err := cconf.PopulateFromEnvironment(&syncConf, "SPLIT_SYNC"); err != nil {
 		return nil, err
 	}
-	cconf.PopulateFromArguments(&syncConf, cliArgs.RawConfig)
+	cconf.PopulateFromExplicitArguments(&syncConf, cliArgs.RawConfig)
 
 	var err error
 	syncConf.FlagSetsFilter, err = cconf.ValidateFlagsets(syncConf.FlagSetsFilter)

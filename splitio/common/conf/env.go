@@ -19,7 +19,7 @@ func PopulateFromEnvironment(target interface{}, prefix string) error {
 	registry.Visit(func(f *flag.Flag) {
 		argMap[f.Name] = allArguments[f.Name]
 	})
-	PopulateFromArguments(target, argMap)
+	PopulateFromExplicitArguments(target, argMap)
 	return nil
 }
 

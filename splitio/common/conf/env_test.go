@@ -46,7 +46,7 @@ func TestPopulateFromEnvironment(t *testing.T) {
 		t.Error("expected F6.F1 == CHAU3. Got: ", target.F6.F1)
 	}
 
-	PopulateFromArguments(target, ArgMap{"f2": common.StringRef("CLI")})
+	PopulateFromExplicitArguments(target, ArgMap{"f2": common.StringRef("CLI")})
 	if target.F2 != "CLI" {
 		t.Error("expected explicit CLI argument to override environment. Got: ", target.F2)
 	}
@@ -81,7 +81,7 @@ func TestDefaultValuedOverridesAreApplied(t *testing.T) {
 	}
 
 	target.F1 = 999
-	PopulateFromArguments(target, ArgMap{"f1": common.Int64Ref(123)})
+	PopulateFromExplicitArguments(target, ArgMap{"f1": common.Int64Ref(123)})
 	if target.F1 != 123 {
 		t.Error("explicit CLI value equal to the default was not applied: ", target.F1)
 	}
@@ -102,7 +102,7 @@ func TestParseCliArgsOnlyIncludesVisitedFlags(t *testing.T) {
 		t.Fatal("expected only the explicitly visited flag. Got: ", flags.RawConfig)
 	}
 	target := &someConf{F1: 999, F2: "custom"}
-	PopulateFromArguments(target, flags.RawConfig)
+	PopulateFromExplicitArguments(target, flags.RawConfig)
 	if target.F1 != 123 || target.F2 != "custom" {
 		t.Error("visited default value was not applied or an unvisited flag overwrote config: ", target)
 	}
@@ -121,6 +121,25 @@ func TestPopulateFromEnvironmentPreservesIntegerSyntax(t *testing.T) {
 	}
 	if target.F1 != 32 {
 		t.Error("expected hexadecimal integer to retain base-0 semantics. Got: ", target.F1)
+	}
+}
+
+func TestExportedArgumentFlowPreservesUnvisitedValues(t *testing.T) {
+	originalCommandLine := flag.CommandLine
+	originalArgs := os.Args
+	flag.CommandLine = flag.NewFlagSet("test", flag.ContinueOnError)
+	os.Args = []string{"test"}
+	t.Cleanup(func() {
+		flag.CommandLine = originalCommandLine
+		os.Args = originalArgs
+	})
+
+	target := &someConf{F1: 999, F2: "custom", F3: true}
+	argMap := MakeCliArgMapFor(target)
+	flag.Parse()
+	PopulateFromArguments(target, argMap)
+	if target.F1 != 999 || target.F2 != "custom" || !target.F3 {
+		t.Error("unvisited flags overwrote pre-populated values: ", target)
 	}
 }
 
