@@ -3,7 +3,9 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/flagsets"
@@ -150,4 +152,190 @@ func rbsNames(rbs []dtos.RuleBasedSegmentDTO) []string {
 		names = append(names, rb.Name)
 	}
 	return names
+}
+
+type flagRedisCapture struct {
+	changeNumbers []int64
+}
+
+func (c *flagRedisCapture) PutFlags(_ []dtos.SplitDTO, _ []dtos.SplitDTO, cn int64) {
+	c.changeNumbers = append(c.changeNumbers, cn)
+}
+
+type rbsRedisCapture struct {
+	changeNumbers []int64
+}
+
+func (c *rbsRedisCapture) PutRuleBasedSegments(_ []dtos.RuleBasedSegmentDTO, _ []dtos.RuleBasedSegmentDTO, cn int64) {
+	c.changeNumbers = append(c.changeNumbers, cn)
+}
+
+type restoreTestBoltWrapper struct {
+	*persistent.BoltDBWrapper
+	committed chan struct{}
+	armed     bool
+	once      sync.Once
+}
+
+func (w *restoreTestBoltWrapper) Update(f func(*bolt.Tx) error) error {
+	err := w.BoltDBWrapper.Update(f)
+	if err == nil && w.armed {
+		w.once.Do(func() { close(w.committed) })
+	}
+	return err
+}
+
+func TestFlagRestoreSerializesInFlightStaleUpdate(t *testing.T) {
+	update := func(splits *ProxySplitStorageImpl, stale dtos.SplitDTO) error {
+		return splits.UpdateWithError([]dtos.SplitDTO{stale}, nil, 5)
+	}
+	t.Run("nonempty", func(t *testing.T) {
+		testFlagRestoreRejectsStaleUpdate(t, update, false)
+	})
+	t.Run("restore between durable update and publication", func(t *testing.T) {
+		testFlagRestoreRejectsStaleUpdate(t, update, true)
+	})
+	t.Run("empty page", func(t *testing.T) {
+		testFlagRestoreRejectsStaleUpdate(t, func(splits *ProxySplitStorageImpl, _ dtos.SplitDTO) error {
+			return splits.UpdateWithError(nil, nil, 5)
+		}, false)
+	})
+	t.Run("candidate", func(t *testing.T) {
+		testFlagRestoreRejectsStaleUpdate(t, func(splits *ProxySplitStorageImpl, stale dtos.SplitDTO) error {
+			return splits.UpdateCandidate([]dtos.SplitDTO{stale}, nil, 5)
+		}, false)
+	})
+}
+
+func testFlagRestoreRejectsStaleUpdate(
+	t *testing.T,
+	update func(*ProxySplitStorageImpl, dtos.SplitDTO) error,
+	restoreAfterCommit bool,
+) {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	wrapper := &restoreTestBoltWrapper{BoltDBWrapper: db, committed: make(chan struct{})}
+	logger := logging.NewLogger(nil)
+	splits := NewProxySplitStorage(wrapper, logger, flagsets.NewFlagSetFilter(nil), false)
+	rbs := NewProxyRuleBasedSegmentsStorage(wrapper, logger, false)
+	persisted := dtos.SplitDTO{Name: "persisted", ChangeNumber: 4, Status: "ACTIVE"}
+	require.NoError(t, splits.UpdateWithError([]dtos.SplitDTO{persisted}, nil, 4))
+	redis := &flagRedisCapture{}
+	splits.WithRedisWriter(redis)
+	stale := dtos.SplitDTO{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}
+
+	if restoreAfterCommit {
+		wrapper.armed = true
+		updateResult := make(chan error, 1)
+		restoreErr := func() error {
+			splits.mtx.Lock()
+			defer splits.mtx.Unlock()
+			go func() { updateResult <- update(splits, stale) }()
+			select {
+			case <-wrapper.committed:
+			case err := <-updateResult:
+				t.Fatalf("stale update finished before the restore: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the stale update to commit")
+			}
+			return persistent.ApplyRestoreCursors(splits.db, rbs.db, nil, 10, 11, nil)
+		}()
+		updateErr := <-updateResult
+		require.NoError(t, restoreErr)
+		require.NoError(t, updateErr)
+	} else {
+		require.NoError(t, persistent.ApplyRestoreCursors(splits.db, rbs.db, nil, 10, 11, nil))
+		require.NoError(t, update(splits, stale))
+	}
+
+	durable := persistent.NewSplitChangesCollection(db, logger)
+	assert.Equal(t, int64(10), durable.ChangeNumber(), "stale update must not regress the restored durable cursor")
+	all, err := durable.FetchAll()
+	require.NoError(t, err)
+	if !restoreAfterCommit {
+		assert.Equal(t, []string{"persisted"}, splitNames(all), "stale update must not change durable entities")
+	}
+	assert.Equal(t, int64(4), mustCN(t, splits), "stale update must not publish the restored proxy snapshot")
+	assert.Equal(t, []string{"persisted"}, splitNames(splits.All()), "stale update must not change served entities")
+	changes, err := splits.ChangesSince(4, nil)
+	require.NoError(t, err)
+	assert.Empty(t, changes.Splits, "stale update must not enter served history")
+	assert.Empty(t, redis.changeNumbers, "stale update must not enqueue Redis state")
+}
+
+func TestRBSRestoreSerializesInFlightStaleUpdate(t *testing.T) {
+	update := func(rbs *ProxyRuleBasedSegmentsStorageImpl, stale dtos.RuleBasedSegmentDTO) error {
+		return rbs.UpdateWithoutLogging([]dtos.RuleBasedSegmentDTO{stale}, nil, 5)
+	}
+	t.Run("nonempty", func(t *testing.T) {
+		testRBSRestoreRejectsStaleUpdate(t, update, false)
+	})
+	t.Run("restore between durable update and publication", func(t *testing.T) {
+		testRBSRestoreRejectsStaleUpdate(t, update, true)
+	})
+	t.Run("empty page", func(t *testing.T) {
+		testRBSRestoreRejectsStaleUpdate(t, func(rbs *ProxyRuleBasedSegmentsStorageImpl, _ dtos.RuleBasedSegmentDTO) error {
+			return rbs.UpdateWithoutLogging(nil, nil, 5)
+		}, false)
+	})
+}
+
+func testRBSRestoreRejectsStaleUpdate(
+	t *testing.T,
+	update func(*ProxyRuleBasedSegmentsStorageImpl, dtos.RuleBasedSegmentDTO) error,
+	restoreAfterCommit bool,
+) {
+	t.Helper()
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	wrapper := &restoreTestBoltWrapper{BoltDBWrapper: db, committed: make(chan struct{})}
+	logger := logging.NewLogger(nil)
+	splits := NewProxySplitStorage(wrapper, logger, flagsets.NewFlagSetFilter(nil), false)
+	rbs := NewProxyRuleBasedSegmentsStorage(wrapper, logger, false)
+	persisted := dtos.RuleBasedSegmentDTO{Name: "persisted", ChangeNumber: 4, Status: "ACTIVE"}
+	require.NoError(t, rbs.UpdateWithoutLogging([]dtos.RuleBasedSegmentDTO{persisted}, nil, 4))
+	redis := &rbsRedisCapture{}
+	rbs.WithRedisWriter(redis)
+	stale := dtos.RuleBasedSegmentDTO{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}
+
+	if restoreAfterCommit {
+		wrapper.armed = true
+		updateResult := make(chan error, 1)
+		restoreErr := func() error {
+			rbs.mtx.Lock()
+			defer rbs.mtx.Unlock()
+			go func() { updateResult <- update(rbs, stale) }()
+			select {
+			case <-wrapper.committed:
+			case err := <-updateResult:
+				t.Fatalf("stale update finished before the restore: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the stale update to commit")
+			}
+			return persistent.ApplyRestoreCursors(splits.db, rbs.db, nil, 10, 11, nil)
+		}()
+		updateErr := <-updateResult
+		require.NoError(t, restoreErr)
+		require.NoError(t, updateErr)
+	} else {
+		require.NoError(t, persistent.ApplyRestoreCursors(splits.db, rbs.db, nil, 10, 11, nil))
+		require.NoError(t, update(rbs, stale))
+	}
+
+	durable := persistent.NewRBChangesCollection(db, logger)
+	assert.Equal(t, int64(11), durable.ChangeNumber(), "stale update must not regress the restored durable cursor")
+	all, err := durable.FetchAll()
+	require.NoError(t, err)
+	if !restoreAfterCommit {
+		assert.Equal(t, []string{"persisted"}, rbsNames(all), "stale update must not change durable entities")
+	}
+	assert.Equal(t, int64(4), mustRBCN(t, rbs), "stale update must not publish the restored proxy snapshot")
+	assert.Equal(t, []string{"persisted"}, rbsNames(rbs.All()), "stale update must not change served entities")
+	changes, err := rbs.ChangesSince(4)
+	require.NoError(t, err)
+	assert.Empty(t, changes.RuleBasedSegments, "stale update must not enter served history")
+	assert.Empty(t, redis.changeNumbers, "stale update must not enqueue Redis state")
 }

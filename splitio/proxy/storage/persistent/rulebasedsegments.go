@@ -66,6 +66,9 @@ func (c *RBChangesCollection) UpdateWithError(
 
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if cn < c.changeNumber {
+		return nil
+	}
 	if atomic, ok := c.collection.(interface {
 		saveChangesBatch([]encodedChange, int64) error
 	}); ok {
@@ -212,6 +215,17 @@ func (c *RBChangesCollection) ChangeNumber() int64 {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	return c.changeNumber
+}
+
+// PublishIfCurrent invokes publish only while the committed cursor still equals cn.
+func (c *RBChangesCollection) PublishIfCurrent(cn int64, publish func()) bool {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	if c.changeNumber != cn {
+		return false
+	}
+	publish()
+	return true
 }
 
 // SetChangeNumber seeds the cursor after stored data was loaded at startup

@@ -46,6 +46,7 @@ func closedDB(t *testing.T) *BoltDBWrapper {
 	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
 	require.NoError(t, err)
 	require.NoError(t, dbw.wrapped.Close())
+	t.Cleanup(func() { _ = dbw.Discard() })
 	return dbw
 }
 
@@ -182,19 +183,25 @@ func (f *saveFailCollection) SaveAs(key []byte, item interface{}) error {
 
 func (f *saveFailCollection) Logger() logging.LoggerInterface { return f.logger }
 
-func TestSplitChangesCollectionCursorAdvancesOnlyWhenSaved(t *testing.T) {
-	logger := logging.NewLogger(nil)
-	failing := &SplitChangesCollection{collection: &saveFailCollection{fail: true, logger: logger}}
-	failing.Update([]dtos.SplitDTO{{Name: "f", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
-	if cn := failing.ChangeNumber(); cn != 0 {
-		t.Errorf("cursor must not advance when a save fails, got %d", cn)
-	}
+func TestSplitChangesCollectionCursorAdvancesAfterAtomicCommit(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbw.Discard() })
+	c := NewSplitChangesCollection(dbw, logging.NewLogger(nil))
 
-	ok := &SplitChangesCollection{collection: &saveFailCollection{logger: logger}}
-	ok.Update([]dtos.SplitDTO{{Name: "f", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
-	if cn := ok.ChangeNumber(); cn != 5 {
-		t.Errorf("cursor should advance after successful saves, got %d", cn)
-	}
+	require.NoError(t, c.UpdateWithError([]dtos.SplitDTO{
+		{Name: "a", ChangeNumber: 5, Status: "ACTIVE"},
+		{Name: "b", ChangeNumber: 5, Status: "ACTIVE"},
+	}, nil, 5))
+	assert.Equal(t, int64(5), c.ChangeNumber(), "cursor should advance after the atomic commit")
+
+	stored, err := c.FetchAll()
+	require.NoError(t, err)
+	require.Len(t, stored, 2)
+	assert.Equal(t, "a", stored[0].Name)
+	assert.Equal(t, "b", stored[1].Name)
+	assert.Equal(t, int64(5), NewSplitChangesCollection(dbw, logging.NewLogger(nil)).ChangeNumber(),
+		"the cursor should be persisted with the records")
 }
 func TestBoltInMemoryNoSyncRoundTrip(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
@@ -273,28 +280,35 @@ func TestDiscardTwiceIsSafe(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "db file should be gone after Discard")
 }
 
-type failOnKeyCollection struct {
-	CollectionWrapper
-	failKey string
-	logger  logging.LoggerInterface
-}
-
-func (f *failOnKeyCollection) SaveAs(key []byte, item interface{}) error {
-	if string(key) == f.failKey {
-		return errors.New("save failed")
-	}
-	return nil
-}
-
-func (f *failOnKeyCollection) Logger() logging.LoggerInterface { return f.logger }
-
 func TestSplitChangesCollectionCursorHoldsOnPartialFailure(t *testing.T) {
-	c := &SplitChangesCollection{collection: &failOnKeyCollection{failKey: "bad", logger: logging.NewLogger(nil)}}
-	err := c.UpdateWithError([]dtos.SplitDTO{
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbw.Discard() })
+	c := NewSplitChangesCollection(dbw, logging.NewLogger(nil))
+	require.NoError(t, c.UpdateWithError([]dtos.SplitDTO{
+		{Name: "before", ChangeNumber: 1, Status: "ACTIVE"},
+	}, nil, 1))
+
+	err = c.UpdateWithError([]dtos.SplitDTO{
 		{Name: "good", ChangeNumber: 5, Status: "ACTIVE"},
-		{Name: "bad", ChangeNumber: 5, Status: "ACTIVE"},
+		{Name: "", ChangeNumber: 5, Status: "ACTIVE"},
 	}, nil, 5)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "bad")
-	assert.Equal(t, int64(0), c.ChangeNumber(), "cursor must not advance when any item failed")
+	assert.Contains(t, err.Error(), `saving ""`)
+	assert.Equal(t, int64(1), c.ChangeNumber(), "cursor must not advance when the transaction fails")
+
+	stored, err := c.FetchAll()
+	require.NoError(t, err)
+	require.Len(t, stored, 1, "the failed transaction must roll back its first record")
+	assert.Equal(t, "before", stored[0].Name)
+	assert.Equal(t, int64(1), NewSplitChangesCollection(dbw, logging.NewLogger(nil)).ChangeNumber(),
+		"the persisted cursor must remain unchanged")
+}
+
+func TestSplitChangesCollectionRequiresAtomicWrites(t *testing.T) {
+	c := &SplitChangesCollection{collection: &saveFailCollection{logger: logging.NewLogger(nil)}}
+	err := c.UpdateWithError([]dtos.SplitDTO{{Name: "f", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "atomic batch support")
+	assert.Equal(t, int64(0), c.ChangeNumber())
 }

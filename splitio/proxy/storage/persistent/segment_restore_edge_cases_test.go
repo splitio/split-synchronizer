@@ -50,11 +50,31 @@ func TestApplyRestoreCursorsValidationAndRollback(t *testing.T) {
 	splits := NewSplitChangesCollection(db, logging.NewLogger(nil))
 	rules := NewRBChangesCollection(db, logging.NewLogger(nil))
 	segments := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, splits.UpdateWithError(nil, nil, 1))
+	require.NoError(t, rules.UpdateWithError(nil, nil, 1))
+	require.NoError(t, segments.Update("seg", set.NewSet("key"), set.NewSet(), 1))
+	assertUnchanged := func(t *testing.T) {
+		t.Helper()
+		assert.Equal(t, int64(1), splits.ChangeNumber())
+		assert.Equal(t, int64(1), rules.ChangeNumber())
+		assert.Equal(t, int64(1), segments.ChangeNumber("seg"))
+
+		reloadedSplits := NewSplitChangesCollection(db, logging.NewLogger(nil))
+		reloadedRules := NewRBChangesCollection(db, logging.NewLogger(nil))
+		reloadedSegments := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+		assert.Equal(t, int64(1), reloadedSplits.ChangeNumber())
+		assert.Equal(t, int64(1), reloadedRules.ChangeNumber())
+		assert.Equal(t, int64(1), reloadedSegments.ChangeNumber("seg"))
+	}
 
 	require.Error(t, ApplyRestoreCursors(splits, nil, segments, -1, 2, nil))
+	assertUnchanged(t)
 	require.Error(t, ApplyRestoreCursors(splits, &RBChangesCollection{collection: &nonBoltCollection{}}, segments, -1, 2, nil))
+	assertUnchanged(t)
 	require.Error(t, ApplyRestoreCursors(splits, rules, nil, -1, -1, map[string]int64{"seg": 3}))
-	require.ErrorIs(t, ApplyRestoreCursors(splits, rules, segments, -1, -1, map[string]int64{"missing": 3}), ErrorKeyNotFound)
+	assertUnchanged(t)
+	require.ErrorIs(t, ApplyRestoreCursors(splits, rules, segments, 2, 3, map[string]int64{"missing": 4}), ErrorKeyNotFound)
+	assertUnchanged(t)
 }
 
 func TestApplyRestoreCursorsDoesNotRequireUnusedSplitCollection(t *testing.T) {
@@ -120,6 +140,33 @@ func TestApplyRestoreCursorsCommitsEveryCollection(t *testing.T) {
 	assert.Equal(t, int64(11), reloadedRules.ChangeNumber())
 	assert.Equal(t, int64(12), reloadedSegments.ChangeNumber("seg"))
 	assert.Equal(t, map[string]int64{"seg": 12}, reloadedSegments.ServedTillCaps())
+}
+
+func TestApplyRestoreCursorsFreshDBCreatesEntityBuckets(t *testing.T) {
+	db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	splits := NewSplitChangesCollection(db, logging.NewLogger(nil))
+	rules := NewRBChangesCollection(db, logging.NewLogger(nil))
+
+	require.NoError(t, ApplyRestoreCursors(splits, rules, nil, 10, 11, nil))
+
+	reloadedSplits := NewSplitChangesCollection(db, logging.NewLogger(nil))
+	reloadedRules := NewRBChangesCollection(db, logging.NewLogger(nil))
+	flags, err := reloadedSplits.FetchAll()
+	assert.NoError(t, err)
+	assert.Empty(t, flags)
+	ruleBasedSegments, err := reloadedRules.FetchAll()
+	assert.NoError(t, err)
+	assert.Empty(t, ruleBasedSegments)
+	assert.Equal(t, int64(10), reloadedSplits.ChangeNumber())
+	assert.Equal(t, int64(11), reloadedRules.ChangeNumber())
+	flagCap, ok := reloadedSplits.ServedTillCap()
+	assert.True(t, ok)
+	assert.Equal(t, int64(10), flagCap)
+	ruleCap, ok := reloadedRules.ServedTillCap()
+	assert.True(t, ok)
+	assert.Equal(t, int64(11), ruleCap)
 }
 
 func TestApplyRestoreCursorsRejectsReadOnlyAndCorruptRecords(t *testing.T) {
@@ -229,6 +276,14 @@ func TestApplyRestoreCursorsRejectsCollectionsOnDifferentDatabases(t *testing.T)
 	segments := NewSegmentChangesCollection(ruleDB, logging.NewLogger(nil))
 
 	require.Error(t, ApplyRestoreCursors(splits, rules, nil, 5, 6, nil))
-	require.Error(t, ApplyRestoreCursors(splits, nil, segments, 5, -1, map[string]int64{"seg": 3}))
-	assert.Equal(t, int64(0), rules.ChangeNumber(), "a rejected restore must not advance in-memory cursors")
+	require.NoError(t, segments.Update("seg", set.NewSet("key"), set.NewSet(), 1))
+	err = ApplyRestoreCursors(splits, nil, segments, 5, -1, map[string]int64{"seg": 3})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrorKeyNotFound)
+	assert.Equal(t, int64(0), splits.ChangeNumber(), "a rejected restore must not advance the split cursor")
+	assert.Equal(t, int64(0), rules.ChangeNumber(), "a rejected restore must not advance the rule cursor")
+	assert.Equal(t, int64(1), segments.ChangeNumber("seg"), "a rejected restore must not advance the segment cursor")
+	assert.Equal(t, int64(0), NewSplitChangesCollection(flagDB, logging.NewLogger(nil)).ChangeNumber())
+	assert.Equal(t, int64(0), NewRBChangesCollection(ruleDB, logging.NewLogger(nil)).ChangeNumber())
+	assert.Equal(t, int64(1), NewSegmentChangesCollection(ruleDB, logging.NewLogger(nil)).ChangeNumber("seg"))
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -3008,4 +3009,18 @@ func TestBootPeekFailureThenRedisFullReadFailsExits2(t *testing.T) {
 	if !logger.has("redis state holds no entities") {
 		t.Errorf("expected the empty redis state to fall back\nlogs:\n%s", logger.dump())
 	}
+}
+
+func TestPeekSnapshotFlagCNMetadataOnlyRestore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata-only.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	splits := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, persistent.ApplyRestoreCursors(splits, nil, nil, 10, -1, nil))
+	require.NoError(t, db.Discard())
+
+	cn, err := peekSnapshotFlagCN(path, logging.NewLogger(nil))
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), cn)
 }

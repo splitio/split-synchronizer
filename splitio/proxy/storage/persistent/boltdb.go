@@ -256,6 +256,9 @@ func (c *BoltDBCollectionWrapper) saveChangeNumberTx(tx *bolt.Tx, changeNumber i
 }
 
 func (c *BoltDBCollectionWrapper) saveRestoreCursorTx(tx *bolt.Tx, changeNumber int64) error {
+	if _, err := tx.CreateBucketIfNotExists([]byte(c.name)); err != nil {
+		return err
+	}
 	if err := c.saveChangeNumberTx(tx, changeNumber); err != nil {
 		return err
 	}

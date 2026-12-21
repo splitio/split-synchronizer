@@ -652,8 +652,17 @@ func (w *Writer) waitAndDrop() int {
 // one. It does nothing before Start, when Start got no Source, after Stop, or after an environment mismatch. A
 // requested resync is not counted in Status.Resyncs.
 func (w *Writer) RequestResync() {
+	w.requestResync(false)
+}
+
+// requestResyncIfDegraded checks the degraded state and schedules atomically with the other resync guards.
+func (w *Writer) requestResyncIfDegraded() {
+	w.requestResync(true)
+}
+
+func (w *Writer) requestResync(onlyIfDegraded bool) {
 	w.mtx.Lock()
-	ok := w.canResync && !w.mismatch && !w.dead && !w.fenced && !w.stopped()
+	ok := (!onlyIfDegraded || w.degraded) && w.canResync && !w.mismatch && !w.dead && !w.fenced && !w.stopped()
 	if ok {
 		w.scheduleResyncLocked()
 	}

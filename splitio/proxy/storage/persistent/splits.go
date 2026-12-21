@@ -15,6 +15,9 @@ import (
 
 const splitChangesCollectionName = "SPLIT_CHANGES_COLLECTION"
 
+// SplitChangesCollectionCursorBucket is the Bolt bucket containing feature flag cursor metadata.
+const SplitChangesCollectionCursorBucket = splitChangesCollectionName + cursorMetadataSuffix
+
 // SplitChangesCollection represents a collection of SplitChangesItem
 type SplitChangesCollection struct {
 	collection       CollectionWrapper
@@ -44,7 +47,7 @@ func NewSplitChangesCollection(db DBWrapper, logger logging.LoggerInterface) *Sp
 	return result
 }
 
-// Update persists the entity batch and cursor atomically when backed by Bolt.
+// Update persists the entity batch and cursor atomically.
 // Errors are logged, not returned; use UpdateWithError when the caller must stop on a failed write.
 func (c *SplitChangesCollection) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, cn int64) {
 	if err := c.UpdateWithError(toAdd, toRemove, cn); err != nil {
@@ -55,40 +58,33 @@ func (c *SplitChangesCollection) Update(toAdd []dtos.SplitDTO, toRemove []dtos.S
 // UpdateWithError is Update returning the write errors instead of logging them.
 // The changeNumber advances only after the atomic transaction commits.
 func (c *SplitChangesCollection) UpdateWithError(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, cn int64) error {
-	items, encoded, err := encodeChanges(toAdd, toRemove)
+	encoded, err := encodeChanges(toAdd, toRemove)
 	if err != nil {
 		return err
 	}
 
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	if atomic, ok := c.collection.(interface {
-		saveChangesBatch([]encodedChange, int64) error
-	}); ok {
-		if err := atomic.saveChangesBatch(encoded, cn); err != nil {
-			return fmt.Errorf("saving feature flags and cursor: %w", err)
-		}
-		c.changeNumber = cn
+	if cn < c.changeNumber {
 		return nil
 	}
-
-	var errs []error
-	for idx := range items {
-		if err := c.collection.SaveAs([]byte(items[idx].Name), items[idx]); err != nil {
-			errs = append(errs, fmt.Errorf("saving feature flag %q: %w", items[idx].Name, err))
-		}
+	atomic, ok := c.collection.(interface {
+		saveChangesBatch([]encodedChange, int64) error
+	})
+	if !ok {
+		return errors.New("saving feature flags requires atomic batch support")
 	}
-	// The cursor only advances when every item was stored, so it never gets ahead of the stored data
-	if len(errs) == 0 {
-		c.changeNumber = cn
+	if err := atomic.saveChangesBatch(encoded, cn); err != nil {
+		return fmt.Errorf("saving feature flags and cursor: %w", err)
 	}
-	return errors.Join(errs...)
+	c.changeNumber = cn
+	return nil
 }
 
 // ReplaceAllWithError replaces every stored entity and the cursor in one transaction: entities absent from splits are removed.
 // The cursor advances only after the transaction commits.
 func (c *SplitChangesCollection) ReplaceAllWithError(splits []dtos.SplitDTO, cn int64) error {
-	_, encoded, err := encodeChanges(splits, nil)
+	encoded, err := encodeChanges(splits, nil)
 	if err != nil {
 		return err
 	}
@@ -125,8 +121,8 @@ func (c *SplitChangesCollection) ReplaceAllWithError(splits []dtos.SplitDTO, cn 
 	return nil
 }
 
-// encodeChanges converts the entity batch into the Bolt records and the per-item list used by non-atomic collections
-func encodeChanges(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO) ([]ChangesItem, []encodedChange, error) {
+// encodeChanges converts the entity batch into Bolt records.
+func encodeChanges(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO) ([]encodedChange, error) {
 	items := NewChangesItems(len(toAdd) + len(toRemove))
 	var errs []error
 	process := func(split *dtos.SplitDTO) {
@@ -161,9 +157,9 @@ func encodeChanges(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO) ([]ChangesIt
 		encoded = append(encoded, encodedChange{key: []byte(items.items[idx].Name), value: value})
 	}
 	if len(errs) > 0 {
-		return nil, nil, errors.Join(errs...)
+		return nil, errors.Join(errs...)
 	}
-	return items.items, encoded, nil
+	return encoded, nil
 }
 
 // FetchAll return a SplitChangesItem
@@ -208,6 +204,17 @@ func (c *SplitChangesCollection) ChangeNumber() int64 {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	return c.changeNumber
+}
+
+// PublishIfCurrent invokes publish only while the committed cursor still equals cn.
+func (c *SplitChangesCollection) PublishIfCurrent(cn int64, publish func()) bool {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	if c.changeNumber != cn {
+		return false
+	}
+	publish()
+	return true
 }
 
 // SetChangeNumber seeds the cursor after stored data was loaded at startup

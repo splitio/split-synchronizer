@@ -2,6 +2,8 @@ package caching
 
 import (
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -17,12 +19,104 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 )
 
+type splitUpdateErrorTracker struct {
+	err error
+}
+
+func (t *splitUpdateErrorTracker) record(err error) {
+	if t.err == nil {
+		t.err = err
+	}
+}
+
+type splitTelemetryWithUpdateErrorTracking struct {
+	storage.TelemetryRuntimeProducer
+	updateErrors *splitUpdateErrorTracker
+}
+
+func (t splitTelemetryWithUpdateErrorTracking) RecordSuccessfulSync(resource int, when time.Time) {
+	if t.updateErrors.err != nil {
+		return
+	}
+	t.TelemetryRuntimeProducer.RecordSuccessfulSync(resource, when)
+}
+
+type splitStorageWithUpdateErrorTracking struct {
+	storage.SplitStorage
+	updateErrors *splitUpdateErrorTracker
+}
+
+func (s splitStorageWithUpdateErrorTracking) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, changeNumber int64) {
+	if updater, ok := s.SplitStorage.(interface {
+		UpdateWithError([]dtos.SplitDTO, []dtos.SplitDTO, int64) error
+	}); ok {
+		err := updater.UpdateWithError(toAdd, toRemove, changeNumber)
+		if err != nil {
+			err = fmt.Errorf("updating feature flags at change number %d: %w", changeNumber, err)
+		}
+		s.updateErrors.record(err)
+		return
+	}
+	s.SplitStorage.Update(toAdd, toRemove, changeNumber)
+}
+
+type ruleBasedStorageWithUpdateErrorTracking struct {
+	storage.RuleBasedSegmentsStorage
+	updateErrors *splitUpdateErrorTracker
+}
+
+func (s ruleBasedStorageWithUpdateErrorTracking) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
+	var err error
+	if updater, ok := s.RuleBasedSegmentsStorage.(interface {
+		UpdateWithoutLogging([]dtos.RuleBasedSegmentDTO, []dtos.RuleBasedSegmentDTO, int64) error
+	}); ok {
+		err = updater.UpdateWithoutLogging(toAdd, toRemove, changeNumber)
+	} else {
+		err = s.RuleBasedSegmentsStorage.Update(toAdd, toRemove, changeNumber)
+	}
+	if err != nil {
+		err = fmt.Errorf("updating rule-based segments at change number %d: %w", changeNumber, err)
+	}
+	s.updateErrors.record(err)
+	return err
+}
+
+type splitFetcherWithUpdateErrorTracking struct {
+	service.SplitFetcher
+	updateErrors *splitUpdateErrorTracker
+}
+
+func (f splitFetcherWithUpdateErrorTracking) Fetch(options *service.FlagRequestParams) (dtos.FFResponse, error) {
+	if f.updateErrors.err != nil {
+		return nil, f.updateErrors.err
+	}
+	response, err := f.SplitFetcher.Fetch(options)
+	if err != nil {
+		return response, err
+	}
+	return ffResponseWithUpdateErrorTracking{FFResponse: response, updateErrors: f.updateErrors}, nil
+}
+
+type ffResponseWithUpdateErrorTracking struct {
+	dtos.FFResponse
+	updateErrors *splitUpdateErrorTracker
+}
+
+func (r ffResponseWithUpdateErrorTracking) NeedsAnotherFetch() bool {
+	// Pinned commons v10.2.1 breaks fetchUntil when this is true, after both storage updates.
+	return r.updateErrors.err != nil || r.FFResponse.NeedsAnotherFetch()
+}
+
 // CacheAwareSplitSynchronizer wraps a SplitSynchronizer and flushes cache when an update happens
 type CacheAwareSplitSynchronizer struct {
 	splitStorage storage.SplitStorage
 	rbStorage    storage.RuleBasedSegmentsStorage
 	wrapped      split.Updater
 	cacheFlusher gincache.CacheFlusher
+	// syncMutex must remain held for the whole synchronization: the persistent updater's tracking wrappers
+	// share updateErrors, which is reset per call and must not be observed by another synchronization.
+	syncMutex    sync.Mutex
+	updateErrors splitUpdateErrorTracker
 }
 
 // NewCacheAwareSplitSync constructs a split-sync wrapper that evicts cache on updates
@@ -38,16 +132,25 @@ func NewCacheAwareSplitSync(
 	specVersion string,
 	ruleBuilder grammar.RuleBuilder,
 ) *CacheAwareSplitSynchronizer {
-	return &CacheAwareSplitSynchronizer{
-		wrapped:      split.NewSplitUpdater(splitStorage, ruleBasedStorage, splitFetcher, logger, runtimeTelemetry, appMonitor, flagSetsFilter, ruleBuilder, false, specVersion),
+	synchronizer := &CacheAwareSplitSynchronizer{
 		splitStorage: splitStorage,
 		rbStorage:    ruleBasedStorage,
 		cacheFlusher: cacheFlusher,
 	}
+	trackedSplitStorage := splitStorageWithUpdateErrorTracking{SplitStorage: splitStorage, updateErrors: &synchronizer.updateErrors}
+	trackedRuleBasedStorage := ruleBasedStorageWithUpdateErrorTracking{RuleBasedSegmentsStorage: ruleBasedStorage, updateErrors: &synchronizer.updateErrors}
+	trackedFetcher := splitFetcherWithUpdateErrorTracking{SplitFetcher: splitFetcher, updateErrors: &synchronizer.updateErrors}
+	trackedTelemetry := splitTelemetryWithUpdateErrorTracking{TelemetryRuntimeProducer: runtimeTelemetry, updateErrors: &synchronizer.updateErrors}
+	synchronizer.wrapped = split.NewSplitUpdater(trackedSplitStorage, trackedRuleBasedStorage, trackedFetcher, logger, trackedTelemetry, appMonitor, flagSetsFilter, ruleBuilder, false, specVersion)
+	return synchronizer
 }
 
 // SynchronizeSplits synchronizes feature flags and if something changes, purges the cache appropriately
 func (c *CacheAwareSplitSynchronizer) SynchronizeSplits(till *int64) (*split.UpdateResult, error) {
+	c.syncMutex.Lock()
+	defer c.syncMutex.Unlock()
+	c.updateErrors.err = nil
+
 	previous, _ := c.splitStorage.ChangeNumber()
 	previousRB, _ := c.rbStorage.ChangeNumber()
 
@@ -55,13 +158,17 @@ func (c *CacheAwareSplitSynchronizer) SynchronizeSplits(till *int64) (*split.Upd
 	if err != nil {
 		return nil, err
 	}
+	err = c.updateErrors.err
 	current, _ := c.splitStorage.ChangeNumber()
 	currentRB, _ := c.rbStorage.ChangeNumber()
 	if current > previous || (previous != -1 && current == -1) || currentRB > previousRB || (previousRB != -1 && currentRB == -1) {
 		// if the changenumber was updated, evict splitChanges responses from cache
 		c.cacheFlusher.EvictBySurrogate(SplitSurrogate)
 	}
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // LocalKill kills a feature flag locally and purges splitChanges entries from the http cache
@@ -73,20 +180,36 @@ func (c *CacheAwareSplitSynchronizer) LocalKill(splitName string, defaultTreatme
 
 // SynchronizeFeatureFlags synchronizes feature flags and if something changes, purges the cache appropriately
 func (c *CacheAwareSplitSynchronizer) SynchronizeFeatureFlags(ffChange *dtos.SplitChangeUpdate) (*split.UpdateResult, error) {
+	c.syncMutex.Lock()
+	defer c.syncMutex.Unlock()
+	c.updateErrors.err = nil
+
 	previous, _ := c.splitStorage.ChangeNumber()
 	previousRB, _ := c.rbStorage.ChangeNumber()
 
 	result, err := c.wrapped.SynchronizeFeatureFlags(ffChange)
 	if err != nil {
-		return nil, err
+		if result == nil {
+			// SynchronizerImpl reads result references before returning the error.
+			result = &split.UpdateResult{}
+		}
+		return result, err
 	}
+	err = c.updateErrors.err
 	current, _ := c.splitStorage.ChangeNumber()
 	currentRB, _ := c.rbStorage.ChangeNumber()
 	if current > previous || (previous != -1 && current == -1) || currentRB > previousRB || (previousRB != -1 && currentRB == -1) {
 		// if the changenumber was updated, evict splitChanges responses from cache
 		c.cacheFlusher.EvictBySurrogate(SplitSurrogate)
 	}
-	return result, err
+	if err != nil {
+		if result == nil {
+			// SynchronizerImpl reads result references before returning the error.
+			result = &split.UpdateResult{}
+		}
+		return result, err
+	}
+	return result, nil
 }
 
 type cursorAdvancingSegmentFetcher struct {
@@ -97,12 +220,21 @@ type cursorAdvancingSegmentFetcher struct {
 
 func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
 	changes, err := f.wrapped.Fetch(name, options)
-	if err != nil || changes.Since == -1 || changes.Till <= changes.Since || len(changes.Added) > 0 || len(changes.Removed) > 0 {
+	if err != nil || (changes.Since != -1 && changes.Till <= changes.Since && len(changes.Added) == 0 && len(changes.Removed) == 0) {
 		return changes, err
 	}
 
-	// The commons updater skips incremental empty pages and reads the storage cursor before its next request.
-	// Commit the cursor here so the next request advances instead of fetching the same page repeatedly.
+	// The commons updater discards storage errors. Commit every page here so a failure is returned from Fetch
+	// instead of leaving the cursor unchanged and repeatedly requesting the same page. Incremental empty pages
+	// also need this write because commons skips them while reading the storage cursor before its next request.
+	toAdd := set.NewSet()
+	for _, key := range changes.Added {
+		toAdd.Add(key)
+	}
+	toRemove := set.NewSet()
+	for _, key := range changes.Removed {
+		toRemove.Add(key)
+	}
 	update := f.storage.Update
 	if f.suppressErrorLog {
 		if unlogged, ok := f.storage.(interface {
@@ -112,10 +244,20 @@ func (f cursorAdvancingSegmentFetcher) Fetch(name string, options *service.Segme
 			update = unlogged.UpdateWithoutLogging
 		}
 	}
-	if err := update(name, set.NewSet(), set.NewSet(), changes.Till); err != nil {
-		return nil, fmt.Errorf("persisting empty segment page %q at change number %d: %w", name, changes.Till, err)
+	if err := update(name, toAdd, toRemove, changes.Till); err != nil {
+		return nil, fmt.Errorf("persisting segment page %q at change number %d: %w", name, changes.Till, err)
 	}
 	return changes, nil
+}
+
+// precommittedSegmentStorage prevents commons from repeating a write already committed by its paired fetcher.
+// Commons discards Update errors, so this adapter is valid only with cursorAdvancingSegmentFetcher as the sole writer.
+type precommittedSegmentStorage struct {
+	storage.SegmentStorage
+}
+
+func (precommittedSegmentStorage) Update(string, *set.ThreadUnsafeSet, *set.ThreadUnsafeSet, int64) error {
+	return nil
 }
 
 // CacheAwareSegmentSynchronizer wraps a segment-sync with cache-friendly logic
@@ -169,7 +311,7 @@ func newCacheAwareSegmentSync(
 	newUpdater := func(suppressErrorLog bool) segment.Updater {
 		return segment.NewSegmentUpdater(
 			splitStorage,
-			segmentStorage,
+			precommittedSegmentStorage{SegmentStorage: segmentStorage},
 			ruleBasedStorage,
 			cursorAdvancingSegmentFetcher{wrapped: segmentFetcher, storage: segmentStorage, suppressErrorLog: suppressErrorLog},
 			logger,
@@ -229,7 +371,12 @@ func (c *CacheAwareSegmentSynchronizer) SynchronizeSegments() (map[string]segmen
 		}
 	}
 
-	results, err := c.wrapped.SynchronizeSegments()
+	updater := c.wrapped
+	if c.fireAndForgetWrapped != nil {
+		// Non-polling sync-all callers rely on storage-level failure logging.
+		updater = c.fireAndForgetWrapped
+	}
+	results, err := updater.SynchronizeSegments()
 	if err != nil {
 		return nil, err
 	}

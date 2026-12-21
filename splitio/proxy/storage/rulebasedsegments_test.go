@@ -1,16 +1,21 @@
 package storage
 
 import (
+	"bytes"
+	"errors"
 	"sync/atomic"
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/storage"
+	"github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRBFromDisk(t *testing.T) {
@@ -341,4 +346,120 @@ func TestRBSWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
 
 	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 201, Status: "ACTIVE"}}, nil, 201))
 	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
+}
+
+func TestRBSStalePublicationLogsAndSkipsRedis(t *testing.T) {
+	tests := []struct {
+		name   string
+		update func(*ProxyRuleBasedSegmentsStorageImpl) error
+	}{
+		{
+			name: "update",
+			update: func(rbs *ProxyRuleBasedSegmentsStorageImpl) error {
+				return rbs.UpdateWithoutLogging([]dtos.RuleBasedSegmentDTO{{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
+			},
+		},
+		{
+			name: "empty update",
+			update: func(rbs *ProxyRuleBasedSegmentsStorageImpl) error {
+				return rbs.UpdateWithoutLogging(nil, nil, 5)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := logging.NewLogger(&logging.LoggerOptions{DebugWriter: &buf, LogLevel: logging.LevelDebug})
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			splits := persistent.NewSplitChangesCollection(db, logger)
+			rbs := NewProxyRuleBasedSegmentsStorage(db, logger, false)
+			require.NoError(t, persistent.ApplyRestoreCursors(splits, rbs.db, nil, 10, 11, nil))
+			writer := &recordingRBWriter{}
+			rbs.WithRedisWriter(writer)
+
+			require.NoError(t, test.update(rbs))
+			assert.Contains(t, buf.String(), "skipping stale rule-based segment publication at change number 5")
+			assert.Equal(t, 0, writer.calls, "stale state must not be enqueued to Redis")
+		})
+	}
+}
+
+type erroringRuleBasedSegmentSnapshot struct {
+	storage.RuleBasedSegmentsStorage
+	err error
+}
+
+func (s *erroringRuleBasedSegmentSnapshot) Update(_, _ []dtos.RuleBasedSegmentDTO, _ int64) error {
+	return s.err
+}
+
+func TestRBSUpdatePublishesHistoryAndQueuesRedisOnSnapshotFailure(t *testing.T) {
+	var buf bytes.Buffer
+	logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &buf, LogLevel: logging.LevelError})
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	rbs := NewProxyRuleBasedSegmentsStorage(db, logger, false)
+	rbs.snapshot = &erroringRuleBasedSegmentSnapshot{
+		RuleBasedSegmentsStorage: mutexmap.NewRuleBasedSegmentsStorage(),
+		err:                      errors.New("injected snapshot failure"),
+	}
+	writer := &recordingRBWriter{}
+	rbs.WithRedisWriter(writer)
+	toAdd := []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 5, Status: "ACTIVE"}}
+
+	err = rbs.Update(toAdd, nil, 5)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "error updating rule-based segments snapshot")
+	assert.Contains(t, buf.String(), "error updating rule-based segments snapshot")
+	assert.Equal(t, 1, writer.calls, "the committed batch must still reach Redis")
+	assert.Equal(t, toAdd, writer.toAdd)
+	assert.Equal(t, int64(5), writer.cn)
+	durable := persistent.NewRBChangesCollection(db, logger)
+	assert.Equal(t, int64(5), durable.ChangeNumber())
+	stored, err := durable.FetchAll()
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "rb1", stored[0].Name)
+	history := rbs.historic.GetUpdatedSince(-1)
+	require.Len(t, history, 1, "the committed batch must still reach history")
+	assert.Equal(t, "rb1", history[0].Name)
+}
+
+func TestRBSReplaceAllSnapshotFailureRetainsPreviousState(t *testing.T) {
+	var buf bytes.Buffer
+	logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &buf, LogLevel: logging.LevelError})
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	rbs := NewProxyRuleBasedSegmentsStorage(db, logger, false)
+	require.NoError(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "old", ChangeNumber: 1, Status: "ACTIVE"}}, nil, 1))
+	previousHistory := rbs.historic.GetUpdatedSince(-1)
+	require.Len(t, previousHistory, 1)
+	snapshotFailure := errors.New("injected snapshot failure")
+	rbs.buildSnapshot = func(_, _ []dtos.RuleBasedSegmentDTO, _ int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
+		return nil, snapshotFailure
+	}
+
+	buf.Reset()
+	err = rbs.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "new", ChangeNumber: 5, Status: "ACTIVE"}}, 5)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "building rule-based segment replacement")
+	assert.ErrorIs(t, err, snapshotFailure)
+	assert.Empty(t, buf.String(), "ReplaceAll leaves error logging to the caller")
+	serving, readErr := rbs.ChangesSince(-1)
+	require.NoError(t, readErr)
+	assert.Equal(t, int64(1), serving.Till)
+	assert.Equal(t, []string{"old"}, rbsNames(serving.RuleBasedSegments))
+	assert.Equal(t, previousHistory, rbs.historic.GetUpdatedSince(-1))
+	assert.Equal(t, int64(1), rbs.OldestKnownCN())
+	durable := persistent.NewRBChangesCollection(db, logger)
+	assert.Equal(t, int64(1), durable.ChangeNumber())
+	stored, err := durable.FetchAll()
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "old", stored[0].Name)
 }

@@ -28,7 +28,7 @@ func TestLiftServedTillCapsLiftsWhenPersistedClearFails(t *testing.T) {
 	require.Equal(t, int64(4), capped.Till)
 
 	wrapper.down = true
-	require.NoError(t, ss.LiftServedTillCaps(), "a failed persisted clear must not keep the in-memory cap")
+	require.Error(t, ss.LiftServedTillCaps(), "a failed persisted clear must be reported")
 	wrapper.down = false
 
 	lifted, err := ss.ChangesSince("seg", 0)

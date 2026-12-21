@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 )
@@ -66,12 +67,14 @@ func (h *HistoricChangesImpl) ReplaceHistory(views []FeatureView) {
 	h.mutex.Unlock()
 }
 
+// SizeBytes returns the approximate retained size, including struct and string contents but excluding unused capacity.
 func (h *HistoricChangesImpl) SizeBytes() int64 {
 	h.mutex.RLock()
 	defer h.mutex.RUnlock()
-	size := int64(len(h.data)) * 80
+	size := int64(len(h.data)) * int64(unsafe.Sizeof(FeatureView{}))
 	for idx := range h.data {
-		size += int64(len(h.data[idx].Name) + len(h.data[idx].TrafficTypeName) + len(h.data[idx].FlagSets)*32)
+		size += int64(len(h.data[idx].Name) + len(h.data[idx].TrafficTypeName))
+		size += int64(len(h.data[idx].FlagSets)) * int64(unsafe.Sizeof(FlagSetView{}))
 		for _, flagSet := range h.data[idx].FlagSets {
 			size += int64(len(flagSet.Name))
 		}

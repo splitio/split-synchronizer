@@ -18,6 +18,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	pstorageMocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/mocks"
 	taskMocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks/mocks"
@@ -126,7 +127,11 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 		Return(&dtos.RuleBasedSegmentsDTO{}, storage.ErrSinceParamTooOld).
 		Run(func(mock.Arguments) { order.add("local-rule-based") }).Once()
 
-	stage := func(interface{}) error { return nil }
+	staged := make(chan interface{}, 2)
+	stage := func(data interface{}) error {
+		staged <- data
+		return nil
+	}
 	opts := makeOpts()
 	opts.APIKeys = []string{"test-key"}
 	opts.DebugOn = false
@@ -172,9 +177,28 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, []byte("null"), impressionBody)
-	status, largeBody, _ := goldenRequest(t, client, http.MethodPost, proxyServer.URL+"/api/events/bulk", bytes.Repeat([]byte("a"), 4<<20+1), auth)
+	largeEvents := bytes.Repeat([]byte("a"), 4<<20+1)
+	status, largeBody, _ := goldenRequest(t, client, http.MethodPost, proxyServer.URL+"/api/events/bulk", largeEvents, auth)
 	assert.Equal(t, http.StatusOK, status, "legacy default request bodies remain unlimited")
 	assert.Equal(t, []byte("null"), largeBody)
+	nextStaged := func() interface{} {
+		t.Helper()
+		select {
+		case data := <-staged:
+			return data
+		case <-time.After(2 * time.Second):
+			t.Fatal("legacy sink did not receive a staged payload")
+			return nil
+		}
+	}
+	stagedImpressionData := nextStaged()
+	stagedImpressions, ok := stagedImpressionData.(*internal.RawImpressions)
+	require.True(t, ok, "impressions sink received %T", stagedImpressionData)
+	assert.Equal(t, impressions, stagedImpressions.Payload)
+	stagedEventData := nextStaged()
+	stagedEvents, ok := stagedEventData.(*internal.RawEvents)
+	require.True(t, ok, "events sink received %T", stagedEventData)
+	assert.True(t, bytes.Equal(largeEvents, stagedEvents.Payload), "events sink received the complete large payload")
 	select {
 	case body := <-listenerBodies:
 		expectedListener := []byte(`{"impressions":[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on","time":1,"changeNumber":7,"label":"label","bucketingKey":"bucket","pt":2,"properties":"{\"p\":1}"}]}],"sdkVersion":"go-test","machineIP":"1.2.3.4","machineName":"test-machine"}`)

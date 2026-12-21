@@ -48,13 +48,14 @@ func (s *ProxySegmentStorageImpl) CapServedTill(name string, cn int64) {
 // logged and the in-memory caps are lifted anyway, matching the flag and rule-based segment implementations: leaving
 // them set would serve a stale till for every later request.
 func (s *ProxySegmentStorageImpl) LiftServedTillCaps() error {
+	var clearErr error
 	if disk, ok := s.db.(*persistent.SegmentChangesCollectionImpl); ok {
-		if err := disk.ClearServedTillCaps(); err != nil {
-			s.logger.Error("error clearing persisted segment restore caps: ", err)
+		if clearErr = disk.ClearServedTillCaps(); clearErr != nil {
+			s.logger.Error("error clearing persisted segment restore caps: ", clearErr)
 		}
 	}
 	s.tillCap.lift()
-	return nil
+	return clearErr
 }
 
 // WithRedisWriter sets the writer that mirrors segment key changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
