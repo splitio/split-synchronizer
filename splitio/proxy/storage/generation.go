@@ -458,7 +458,7 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return err
 	}
 	exactBoltPath = resolvedPath
-	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
+	if err := checkDestinationFileEntry(exactBoltPath); err != nil {
 		return err
 	}
 	destination, err := c.open(exactBoltPath)
@@ -584,7 +584,7 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 		return err
 	}
 	exactBoltPath = resolvedPath
-	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
+	if err := checkDestinationFileEntry(exactBoltPath); err != nil {
 		return err
 	}
 	destination, err := c.open(exactBoltPath)
@@ -684,9 +684,9 @@ func resolveDestinationPath(path string) (string, error) {
 	return filepath.Join(parent, filepath.Base(path)), nil
 }
 
-// rejectSymlinkDestination refuses a final-component symlink: Bolt would create the file in the link target's
-// directory while the parent sync covered only the link's directory.
-func rejectSymlinkDestination(path string) error {
+// checkDestinationFileEntry rejects symlinks and non-regular files before open.
+// A missing destination may still be created.
+func checkDestinationFileEntry(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -697,14 +697,34 @@ func rejectSymlinkDestination(path string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("destination database path must not be a symlink")
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("destination database path must be a regular file before open, got %s", info.Mode().Type())
+	}
 	return nil
 }
 
 // openDestinationFileWithRecheck avoids following a dangling symlink during creation, then verifies the opened handle.
 func openDestinationFileWithRecheck(path string, flag int, perm os.FileMode) (*os.File, error) {
-	file, err := os.OpenFile(path, flag&^os.O_CREATE, perm)
+	return openDestinationFileWithRecheckFunc(path, flag, perm, os.OpenFile)
+}
+
+func openDestinationFileWithRecheckFunc(path string, flag int, perm os.FileMode, openFile func(string, int, os.FileMode) (*os.File, error)) (*os.File, error) {
+	if flag&os.O_TRUNC != 0 {
+		return nil, errors.New("destination database open must not request truncation")
+	}
+	if err := checkDestinationFileEntry(path); err != nil {
+		return nil, err
+	}
+	openFlags := flag &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
+	file, err := openFile(path, openFlags, perm)
 	if errors.Is(err, os.ErrNotExist) && flag&os.O_CREATE != 0 {
-		file, err = os.OpenFile(path, flag|os.O_EXCL, perm)
+		file, err = openFile(path, openFlags|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			if err := checkDestinationFileEntry(path); err != nil {
+				return nil, err
+			}
+			file, err = openFile(path, openFlags, perm)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -724,6 +744,9 @@ func verifyOpenedDestination(path string, file *os.File) error {
 	pathInfo, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("rechecking destination path: %w", err)
+	}
+	if !openedInfo.Mode().IsRegular() || !pathInfo.Mode().IsRegular() {
+		return errors.New("destination database changed to a non-regular file during open")
 	}
 	if pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(openedInfo, pathInfo) {
 		return errors.New("destination database path is a symlink or changed identity during open")

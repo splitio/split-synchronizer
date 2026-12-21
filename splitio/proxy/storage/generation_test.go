@@ -1583,6 +1583,44 @@ func TestDestinationOpenRecheckCreatesRegularFile(t *testing.T) {
 	require.NoError(t, file.Close())
 }
 
+func TestDestinationOpenRecheckRetriesExclusiveCreateConflict(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cell.db")
+	var flags []int
+	openFile := func(path string, flag int, perm os.FileMode) (*os.File, error) {
+		flags = append(flags, flag)
+		if len(flags) == 2 {
+			require.NoError(t, os.WriteFile(path, []byte("winning writer"), perm))
+			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrExist}
+		}
+		return os.OpenFile(path, flag, perm)
+	}
+
+	file, err := openDestinationFileWithRecheckFunc(path, os.O_RDWR|os.O_CREATE, 0o600, openFile)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	require.Len(t, flags, 3)
+	assert.Zero(t, flags[0]&(os.O_CREATE|os.O_EXCL))
+	assert.NotZero(t, flags[1]&os.O_CREATE)
+	assert.NotZero(t, flags[1]&os.O_EXCL)
+	assert.Zero(t, flags[2]&(os.O_CREATE|os.O_EXCL))
+}
+
+func TestDestinationOpenRecheckRejectsTruncation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cell.db")
+	original := []byte("destination contents must survive")
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+
+	file, err := openDestinationFileWithRecheck(path, os.O_RDWR|os.O_TRUNC, 0o600)
+	if err == nil {
+		require.NoError(t, file.Close())
+	}
+	assert.Error(t, err)
+	assert.ErrorContains(t, err, "truncation")
+	contents, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, original, contents)
+}
+
 func TestDestinationOpenRecheckRejectsFinalSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.db")
