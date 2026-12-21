@@ -62,6 +62,14 @@ func TestValidateMultiEnvironmentCellDependencies(t *testing.T) {
 		{name: "interior space upstream key", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "upstream a" }, wantErr: "contains whitespace or invisible characters", secret: "upstream a"},
 		{name: "interior NBSP upstream key", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "upstream\u00a0a" }, wantErr: "contains whitespace or invisible characters", secret: "upstream\u00a0a"},
 		{name: "duplicate upstream key", mutate: func(m *Main) { m.MultiEnvironment.Cells[1].UpstreamAPIKey = "upstream-a" }, wantErr: "duplicates another cell's upstream API key", secret: "upstream-a"},
+		{name: "malformed flag set reuses upstream key", mutate: func(m *Main) {
+			m.MultiEnvironment.Cells[0].UpstreamAPIKey = "Secret@123"
+			m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"Secret@123"}
+		}, wantErr: "invalid flagSetsFilter", secret: "Secret@123"},
+		{name: "malformed flag set reuses downstream credential", mutate: func(m *Main) {
+			m.MultiEnvironment.Credentials[0].Credential = "Secret@123"
+			m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"Secret@123"}
+		}, wantErr: "invalid flagSetsFilter", secret: "Secret@123"},
 		{name: "missing bolt path", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].BoltPath = "" }, wantErr: "requires a boltPath"},
 		{name: "bolt-to-bolt alias", mutate: func(m *Main) { m.MultiEnvironment.Cells[1].BoltPath = "./cell-a.db" }, wantErr: `cell paths "cell-a bolt path" and "cell-b bolt path" alias`},
 		{name: "snapshot-to-snapshot alias", mutate: func(m *Main) {
@@ -78,7 +86,7 @@ func TestValidateMultiEnvironmentCellDependencies(t *testing.T) {
 				t.Fatalf("ValidateMultiEnvironment() error = %v, want substring %q", err, tc.wantErr)
 			}
 			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
-				t.Fatalf("diagnostic leaked upstream API key: %v", err)
+				t.Fatalf("diagnostic leaked credential material: %v", err)
 			}
 		})
 	}

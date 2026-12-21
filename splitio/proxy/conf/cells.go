@@ -218,7 +218,7 @@ func validateMultiEnvironment(config *Main) error {
 		}
 		sanitizedSets, err := commonconf.ValidateFlagsets(cell.FlagSetsFilter)
 		if err != nil {
-			return fmt.Errorf("multi-environment cell %q has invalid flagSetsFilter: %w", cell.Reference, err)
+			return fmt.Errorf("multi-environment cell %q has invalid flagSetsFilter", cell.Reference)
 		}
 		cell.FlagSetsFilter = sanitizedSets
 		if cell.UpstreamAPIKey == "" {

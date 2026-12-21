@@ -19,6 +19,8 @@ func TestMakeProxyCacheUsesConfiguredLimitAndSmallInitialCapacity(t *testing.T) 
 	})
 
 	t.Run("ConfiguredLimit", func(t *testing.T) {
+		priorMode := gin.Mode()
+		t.Cleanup(func() { gin.SetMode(priorMode) })
 		gin.SetMode(gin.TestMode)
 		cache := MakeProxyCacheWithSize(1)
 		router := gin.New()

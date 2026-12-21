@@ -1125,8 +1125,54 @@ func writeBadSnapshotFile(t *testing.T) string {
 	return path
 }
 
-// Redis empty and cloud down with no snapshot file: Start returns an InitError with ExitTaskInitialization.
-func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
+type startupRejectionObservation struct {
+	admissionCalls    atomic.Int32
+	cacheCalls        atomic.Int32
+	splitAPICalls     atomic.Int32
+	dbOpenCalls       atomic.Int32
+	afterRestoreCalls atomic.Int32
+}
+
+func observeStartupRejection(t *testing.T) *startupRejectionObservation {
+	t.Helper()
+	observed := &startupRejectionObservation{}
+
+	previousAdmission := newFetchAdmission
+	newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+		observed.admissionCalls.Add(1)
+		return previousAdmission(resources)
+	}
+	t.Cleanup(func() { newFetchAdmission = previousAdmission })
+
+	previousCache := makeProxyCache
+	makeProxyCache = func(size int) *gincache.Middleware {
+		observed.cacheCalls.Add(1)
+		return previousCache(size)
+	}
+	t.Cleanup(func() { makeProxyCache = previousCache })
+
+	previousSplitAPI := newSplitAPI
+	newSplitAPI = func(apikey string, advanced config.AdvancedConfig, logger logging.LoggerInterface, metadata dtos.Metadata) *commonsapi.SplitAPI {
+		observed.splitAPICalls.Add(1)
+		return previousSplitAPI(apikey, advanced, logger, metadata)
+	}
+	t.Cleanup(func() { newSplitAPI = previousSplitAPI })
+
+	previousBoltWrapper := newBoltWrapper
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		observed.dbOpenCalls.Add(1)
+		return previousBoltWrapper(path, options)
+	}
+	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
+
+	previousAfterRestoreHook := afterRestoreHook
+	afterRestoreHook = func(*storage.ProxySplitStorageImpl) { observed.afterRestoreCalls.Add(1) }
+	t.Cleanup(func() { afterRestoreHook = previousAfterRestoreHook })
+	return observed
+}
+
+func startMultiEnvironmentRejectionConfig(t *testing.T, secretPrefix string) (*pconf.Main, string) {
+	t.Helper()
 	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
 	cfg.Storage.Redis.Enabled = false
 	cfg.FlagSpecVersion = "1.3"
@@ -1135,92 +1181,97 @@ func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
 
 	root := t.TempDir()
 	cellsDir := filepath.Join(root, "cells")
-	if mkdirErr := os.Mkdir(cellsDir, 0755); mkdirErr != nil {
-		t.Fatalf("create cell database parent: %v", mkdirErr)
+	if err := os.Mkdir(cellsDir, 0755); err != nil {
+		t.Fatalf("create cell database parent: %v", err)
 	}
 	cfg.MultiEnvironment = pconf.MultiEnvironment{
 		Enabled: true,
 		Cells: []pconf.CellConfig{
-			{Reference: "cell-a", EnvironmentID: "environment-a", UpstreamAPIKey: "t69-upstream-a", BoltPath: filepath.Join(cellsDir, "cell-a.db")},
-			{Reference: "cell-b", EnvironmentID: "environment-b", UpstreamAPIKey: "t69-upstream-b", BoltPath: filepath.Join(cellsDir, "cell-b.db")},
+			{Reference: "cell-a", EnvironmentID: "environment-a", UpstreamAPIKey: secretPrefix + "-upstream-a", BoltPath: filepath.Join(cellsDir, "cell-a.db")},
+			{Reference: "cell-b", EnvironmentID: "environment-b", UpstreamAPIKey: secretPrefix + "-upstream-b", BoltPath: filepath.Join(cellsDir, "cell-b.db")},
 		},
 		Credentials: []pconf.CredentialBinding{
-			{Credential: "t69-sdk-credential", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK}},
-			{Credential: "t69-events-credential", CellReference: "cell-b", Scopes: []string{pconf.ScopeEvents, pconf.ScopeTelemetry}},
+			{Credential: secretPrefix + "-sdk-credential", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK}},
+			{Credential: secretPrefix + "-events-credential", CellReference: "cell-b", Scopes: []string{pconf.ScopeEvents, pconf.ScopeTelemetry}},
 		},
 		Resources: pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1, MaxProcessBytes: 4096, MaxCellBytes: 1024},
 	}
-
-	if validateErr := pconf.ValidateMultiEnvironment(cfg); validateErr != nil {
-		t.Fatalf("invalid multi-environment test fixture: %v", validateErr)
+	if err := pconf.ValidateMultiEnvironment(cfg); err != nil {
+		t.Fatalf("invalid multi-environment test fixture: %v", err)
 	}
+	return cfg, cellsDir
+}
 
-	var admissionCalls atomic.Int32
-	previousAdmission := newFetchAdmission
-	newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
-		admissionCalls.Add(1)
-		return previousAdmission(resources)
+func assertStartupCredentialsMasked(t *testing.T, cfg *pconf.Main, err error, logger *startTestLogger) {
+	t.Helper()
+	values := []string{cfg.Apikey}
+	for _, cell := range cfg.MultiEnvironment.Cells {
+		values = append(values, cell.UpstreamAPIKey)
 	}
-	t.Cleanup(func() { newFetchAdmission = previousAdmission })
-
-	var cacheCalls atomic.Int32
-	previousCache := makeProxyCache
-	makeProxyCache = func(size int) *gincache.Middleware {
-		cacheCalls.Add(1)
-		return previousCache(size)
+	for _, binding := range cfg.MultiEnvironment.Credentials {
+		values = append(values, binding.Credential)
 	}
-	t.Cleanup(func() { makeProxyCache = previousCache })
-
-	var splitAPICalls atomic.Int32
-	previousSplitAPI := newSplitAPI
-	newSplitAPI = func(apikey string, advanced config.AdvancedConfig, logger logging.LoggerInterface, metadata dtos.Metadata) *commonsapi.SplitAPI {
-		splitAPICalls.Add(1)
-		return previousSplitAPI(apikey, advanced, logger, metadata)
-	}
-	t.Cleanup(func() { newSplitAPI = previousSplitAPI })
-
-	var dbOpenCalls atomic.Int32
-	previousBoltWrapper := newBoltWrapper
-	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
-		dbOpenCalls.Add(1)
-		return previousBoltWrapper(path, options)
-	}
-	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
-
-	var afterRestoreCalls atomic.Int32
-	previousAfterRestoreHook := afterRestoreHook
-	afterRestoreHook = func(*storage.ProxySplitStorageImpl) { afterRestoreCalls.Add(1) }
-	t.Cleanup(func() { afterRestoreHook = previousAfterRestoreHook })
-
-	// The enabled multi-environment rejection test does not replace these fail-closed side-effect assertions.
-	// Zero calls through every early construction seam also proves that startup
-	// could not have spawned legacy runtime goroutines before rejecting.
-	err := start(&startTestLogger{}, cfg)
-
-	if err == nil {
-		t.Fatal("enabled multi-environment startup must fail until runtime wiring exists")
-	}
-	if code, ok := exitCodeOf(err); !ok || code != common.ExitInvalidConfiguration {
-		t.Fatalf("start error = %v, code = %d, valid = %t; want invalid-configuration InitError", err, code, ok)
-	}
-	if !strings.Contains(err.Error(), "multi-environment startup is not wired in this version") {
-		t.Fatalf("start error = %q, want the explicit multi-environment wiring rejection", err)
-	}
-	for _, credential := range []string{"t69-upstream-a", "t69-upstream-b", "t69-sdk-credential", "t69-events-credential"} {
-		if strings.Contains(err.Error(), credential) {
-			t.Error("startup rejection leaked a cell API key or credential")
+	seen := make(map[string]struct{})
+	for _, value := range values {
+		for _, candidate := range []string{value, strings.TrimSpace(value)} {
+			if candidate == "" {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			if strings.Contains(err.Error(), candidate) || strings.Contains(logger.dump(), candidate) {
+				t.Error("startup rejection exposed credential material")
+			}
 		}
 	}
+}
+
+func runStartupRejection(t *testing.T, cfg *pconf.Main, cellsDir string, wantErr string) {
+	t.Helper()
+	runStartupRejectionWithExpectation(t, cfg, cellsDir, func() string { return wantErr })
+}
+
+func runStartupRejectionWithExpectation(t *testing.T, cfg *pconf.Main, cellsDir string, expectError func() string) {
+	t.Helper()
+	observed := observeStartupRejection(t)
+	logger := &startTestLogger{}
+	goroutinesBefore := runtime.NumGoroutine()
+	err := start(logger, cfg)
+
+	if err == nil {
+		t.Fatal("multi-environment startup must reject the supplied configuration")
+	}
+	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
+	assertStartupCredentialsMasked(t, cfg, err, logger)
+	wantErr := expectError()
+	goroutinesAfter := runtime.NumGoroutine()
+	if !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("start error = %q, want validation diagnostic %q", err, wantErr)
+	}
+
 	for name, calls := range map[string]int32{
-		"admission factory":  admissionCalls.Load(),
-		"cache construction": cacheCalls.Load(),
-		"SplitAPI factory":   splitAPICalls.Load(),
-		"DB open":            dbOpenCalls.Load(),
-		"after-restore hook": afterRestoreCalls.Load(),
+		"admission factory":  observed.admissionCalls.Load(),
+		"cache construction": observed.cacheCalls.Load(),
+		"SplitAPI factory":   observed.splitAPICalls.Load(),
+		"DB open":            observed.dbOpenCalls.Load(),
+		"after-restore hook": observed.afterRestoreCalls.Load(),
 	} {
 		if calls != 0 {
 			t.Errorf("%s calls on the rejection path = %d, want zero", name, calls)
 		}
+	}
+	if goroutinesAfter > goroutinesBefore {
+		t.Errorf("goroutines after rejection = %d, before = %d; want no startup goroutine growth", goroutinesAfter, goroutinesBefore)
+	}
+
+	rootEntries, readErr := os.ReadDir(filepath.Dir(cellsDir))
+	if readErr != nil {
+		t.Fatalf("read rejected startup root: %v", readErr)
+	}
+	if len(rootEntries) != 1 || rootEntries[0].Name() != filepath.Base(cellsDir) || !rootEntries[0].IsDir() {
+		t.Errorf("startup created unexpected entries under the rejected cell root: %v", rootEntries)
 	}
 	entries, readErr := os.ReadDir(cellsDir)
 	if readErr != nil {
@@ -1239,6 +1290,100 @@ func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
 			t.Errorf("close %s probe listener: %v", name, closeErr)
 		}
 	}
+}
+
+func currentDirectoryPathAlias(path string) string {
+	separator := string(os.PathSeparator)
+	return filepath.Dir(path) + separator + "." + separator + filepath.Base(path)
+}
+
+func TestStartRejectsInvalidMultiEnvironmentWithoutSideEffects(t *testing.T) {
+	// The expected diagnostic comes from the validator itself, after startup
+	// receives the original input and while side-effect observation is active.
+	// Keeping only mutations here avoids a second validation-expectation table.
+	tests := []struct {
+		name   string
+		mutate func(*pconf.Main)
+	}{
+		{name: "missing cells", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells = nil }},
+		{name: "empty reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = "" }},
+		{name: "reserved legacy reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = "legacy" }},
+		{name: "blank reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = "  " }},
+		{name: "ambiguous surrounding whitespace", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = " cell-a " }},
+		{name: "duplicate reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[1].Reference = "cell-a" }},
+		{name: "missing credentials", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials = nil }},
+		{name: "empty credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Credential = "" }},
+		{name: "padded credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Credential = " padded-secret " }},
+		{name: "whitespace only credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Credential = "\t " }},
+		{name: "duplicate credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[1].Credential = "t3-sdk-credential" }},
+		{name: "missing binding reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].CellReference = "" }},
+		{name: "unknown binding reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].CellReference = "missing" }},
+		{name: "missing scopes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Scopes = nil }},
+		{name: "empty scope", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Scopes = []string{""} }},
+		{name: "duplicate scope", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Credentials[0].Scopes = []string{pconf.ScopeSDK, pconf.ScopeSDK}
+		}},
+		{name: "unknown scope", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Scopes = []string{"unknown"} }},
+		{name: "zero fetch permits", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.FetchPermits = 0 }},
+		{name: "negative fetch permits", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.FetchPermits = -1 }},
+		{name: "negative jitter", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxJitterMs = -1 }},
+		{name: "zero http timeout", mutate: func(m *pconf.Main) { m.Sync.Advanced.HTTPTimeoutMs = 0 }},
+		{name: "negative http timeout", mutate: func(m *pconf.Main) { m.Sync.Advanced.HTTPTimeoutMs = -1 }},
+		{name: "zero initialization timeout", mutate: func(m *pconf.Main) { m.Initialization.TimeoutMs = 0 }},
+		{name: "negative initialization timeout", mutate: func(m *pconf.Main) { m.Initialization.TimeoutMs = -1 }},
+		{name: "zero process bytes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 0 }},
+		{name: "negative cell bytes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxCellBytes = -1 }},
+		{name: "cell exceeds process", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxCellBytes = 4097 }},
+		{name: "offline conflict", mutate: func(m *pconf.Main) { m.Offline = true }},
+		{name: "legacy redis state conflict", mutate: func(m *pconf.Main) { m.Storage.Redis.Enabled = true }},
+		{name: "reserved per cell redis", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`{}`) }},
+		{name: "reserved null per cell redis", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`null`) }},
+		{name: "missing upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "" }},
+		{name: "placeholder upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "SDK_API_KEY" }},
+		{name: "padded upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = " t3-upstream-a " }},
+		{name: "whitespace only upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "   " }},
+		{name: "interior space upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "t3-upstream a" }},
+		{name: "interior NBSP upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "t3-upstream\u00a0a" }},
+		{name: "duplicate upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[1].UpstreamAPIKey = "t3-upstream-a" }},
+		{name: "malformed flag set reuses upstream key", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Cells[0].UpstreamAPIKey = "Secret@123"
+			m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"Secret@123"}
+		}},
+		{name: "malformed flag set reuses downstream credential", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Credentials[0].Credential = "Secret@123"
+			m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"Secret@123"}
+		}},
+		{name: "missing bolt path", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].BoltPath = "" }},
+		{name: "bolt-to-bolt alias", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Cells[1].BoltPath = currentDirectoryPathAlias(m.MultiEnvironment.Cells[0].BoltPath)
+		}},
+		{name: "snapshot-to-snapshot alias", mutate: func(m *pconf.Main) {
+			sharedSnapshot := filepath.Join(filepath.Dir(m.MultiEnvironment.Cells[0].BoltPath), "shared.snapshot")
+			m.MultiEnvironment.Cells[0].SnapshotPath = sharedSnapshot
+			m.MultiEnvironment.Cells[1].SnapshotPath = currentDirectoryPathAlias(sharedSnapshot)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, cellsDir := startMultiEnvironmentRejectionConfig(t, "t3")
+			tc.mutate(cfg)
+			runStartupRejectionWithExpectation(t, cfg, cellsDir, func() string {
+				validationErr := pconf.ValidateMultiEnvironment(cfg)
+				if validationErr == nil {
+					t.Fatal("invalid multi-environment test fixture was accepted")
+				}
+				return validationErr.Error()
+			})
+		})
+	}
+}
+
+// Redis empty and cloud down with no snapshot file: Start returns an InitError with ExitTaskInitialization.
+func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
+	cfg, cellsDir := startMultiEnvironmentRejectionConfig(t, "t69")
+	// Revision 14 continues to defer listener, runtime and worker entry-point
+	// observation. This test uses only existing construction seams and residual state.
+	runStartupRejection(t, cfg, cellsDir, "multi-environment startup is not wired in this version")
 }
 
 func TestStartEmptyRedisCloudDownNoSnapshotFails(t *testing.T) {
