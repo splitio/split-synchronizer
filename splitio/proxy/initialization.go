@@ -459,6 +459,8 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 	case errors.Is(err, errUnrecoverable):
 		logger.Error("Initial synchronization failed. Either Split is unreachable or the SDK key is incorrect. Aborting execution.")
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return common.NewInitError(fmt.Errorf("synchronizer start canceled: %w", err), common.ExitTaskInitialization)
 	default:
 		return common.NewInitError(fmt.Errorf("error starting synchronizer: %w", err), common.ExitTaskInitialization)
 	}
@@ -596,6 +598,27 @@ func maskAdminConfigSecrets(cfg *pconf.Main) {
 			}
 		}
 		cfg.Server.ClientApikeys = masked
+	}
+	if cfg.MultiEnvironment.Cells != nil {
+		masked := make([]pconf.CellConfig, len(cfg.MultiEnvironment.Cells))
+		for i, cell := range cfg.MultiEnvironment.Cells {
+			masked[i] = cell
+			if cell.UpstreamAPIKey != "" {
+				masked[i].UpstreamAPIKey = maskedSecret
+			}
+			masked[i].Redis = nil
+		}
+		cfg.MultiEnvironment.Cells = masked
+	}
+	if cfg.MultiEnvironment.Credentials != nil {
+		masked := make([]pconf.CredentialBinding, len(cfg.MultiEnvironment.Credentials))
+		for i, binding := range cfg.MultiEnvironment.Credentials {
+			masked[i] = binding
+			if binding.Credential != "" {
+				masked[i].Credential = maskedSecret
+			}
+		}
+		cfg.MultiEnvironment.Credentials = masked
 	}
 }
 

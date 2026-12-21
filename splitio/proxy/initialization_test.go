@@ -258,6 +258,9 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		select {
 		case err := <-done:
 			assertStartExit(t, err, common.ExitTaskInitialization, logger)
+			if !strings.Contains(err.Error(), "synchronizer start canceled:") {
+				t.Fatalf("startup cancellation diagnostic = %v", err)
+			}
 			if !strings.Contains(err.Error(), context.Canceled.Error()) {
 				t.Fatalf("startup cancellation error = %v", err)
 			}
@@ -648,16 +651,39 @@ func TestMaskAdminConfigSecrets(t *testing.T) {
 	live.MultiEnvironment = pconf.MultiEnvironment{
 		Enabled: false,
 		Cells: []pconf.CellConfig{{
-			Reference: "cell-a", UpstreamAPIKey: "upstream-secret",
-			Redis: json.RawMessage(`{"connection":{"password":"cell-redis-secret"}}`),
+			Reference:       "cell-a",
+			EnvironmentID:   "env-a",
+			UpstreamAPIKey:  "upstream-secret",
+			BoltPath:        "/var/lib/split/cell-a.bolt",
+			SnapshotPath:    "/var/lib/split/cell-a.json",
+			FlagSpecVersion: "1.2",
+			FlagSetsFilter:  []string{"team-a"},
+			DownloadHosts:   []string{"https://cell-a.example.test"},
+			Redis:           json.RawMessage(`{"connection":{"password":"cell-redis-secret"}}`),
 		}},
 		Credentials: []pconf.CredentialBinding{{
 			Credential: "downstream-secret", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK},
 		}},
 	}
 
+	originalCells := append([]pconf.CellConfig(nil), live.MultiEnvironment.Cells...)
+	originalCredentials := append([]pconf.CredentialBinding(nil), live.MultiEnvironment.Credentials...)
 	cfgForAdmin := *live
 	maskAdminConfigSecrets(&cfgForAdmin)
+
+	maskedCell := cfgForAdmin.MultiEnvironment.Cells[0]
+	maskedBinding := cfgForAdmin.MultiEnvironment.Credentials[0]
+	if maskedCell.UpstreamAPIKey != maskedSecret || maskedCell.Redis != nil || maskedBinding.Credential != maskedSecret {
+		t.Fatalf("multi-environment admin copy was not masked: %+v", cfgForAdmin.MultiEnvironment)
+	}
+	if maskedCell.Reference != "cell-a" || maskedCell.EnvironmentID != "env-a" ||
+		maskedCell.BoltPath != "/var/lib/split/cell-a.bolt" || maskedCell.SnapshotPath != "/var/lib/split/cell-a.json" ||
+		maskedCell.FlagSpecVersion != "1.2" || maskedBinding.CellReference != "cell-a" {
+		t.Fatalf("non-secret multi-environment fields were changed: %+v", cfgForAdmin.MultiEnvironment)
+	}
+	assert.Equal(t, []string{"team-a"}, maskedCell.FlagSetsFilter)
+	assert.Equal(t, []string{"https://cell-a.example.test"}, maskedCell.DownloadHosts)
+	assert.Equal(t, []string{pconf.ScopeSDK}, maskedBinding.Scopes)
 
 	reported, err := json.Marshal(cfgForAdmin)
 	if err != nil {
@@ -678,11 +704,21 @@ func TestMaskAdminConfigSecrets(t *testing.T) {
 	if cell.UpstreamAPIKey != maskedSecret || cell.Redis != nil || decoded.MultiEnvironment.Credentials[0].Credential != maskedSecret {
 		t.Fatalf("multi-environment admin JSON was not masked: %+v", decoded.MultiEnvironment)
 	}
+	if cell.Reference != "cell-a" || cell.EnvironmentID != "env-a" ||
+		cell.BoltPath != "/var/lib/split/cell-a.bolt" || cell.SnapshotPath != "/var/lib/split/cell-a.json" ||
+		cell.FlagSpecVersion != "1.2" || decoded.MultiEnvironment.Credentials[0].CellReference != "cell-a" {
+		t.Fatalf("non-secret multi-environment JSON fields were changed: %+v", decoded.MultiEnvironment)
+	}
+	assert.Equal(t, []string{"team-a"}, cell.FlagSetsFilter)
+	assert.Equal(t, []string{"https://cell-a.example.test"}, cell.DownloadHosts)
+	assert.Equal(t, []string{pconf.ScopeSDK}, decoded.MultiEnvironment.Credentials[0].Scopes)
 	if live.MultiEnvironment.Cells[0].UpstreamAPIKey != "upstream-secret" ||
 		live.MultiEnvironment.Credentials[0].Credential != "downstream-secret" ||
 		string(live.MultiEnvironment.Cells[0].Redis) != `{"connection":{"password":"cell-redis-secret"}}` {
 		t.Fatal("live multi-environment config was mutated")
 	}
+	assert.Equal(t, originalCells, live.MultiEnvironment.Cells)
+	assert.Equal(t, originalCredentials, live.MultiEnvironment.Credentials)
 
 	conn := cfgForAdmin.Storage.Redis.Connection
 	if conn.Username != maskedSecret || conn.Pass != maskedSecret || conn.TLSClientKey != maskedSecret {

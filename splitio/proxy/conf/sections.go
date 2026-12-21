@@ -166,11 +166,11 @@ func ValidRouteScopes() []string {
 
 // MultiEnvironment configuration options
 type MultiEnvironment struct {
-	Enabled         bool                `json:"enabled" s-cli:"multi-environment-enabled" s-def:"false" s-desc:"Serve multiple environments (cells) from this proxy, each with its own upstream API key and storage, selected by downstream credential (not yet supported; startup rejects enabled)"`
+	Enabled         bool                `json:"enabled" s-cli:"multi-environment-enabled" s-def:"false" s-desc:"Serve multiple environments (cells) from this proxy, each with its own upstream API key and storage, selected by downstream credential (not yet supported; startup rejects an enabled configuration)"`
 	Cells           []CellConfig        `json:"cells"`
-	CellsJSON       string              `json:"-" s-cli:"multi-environment-cells-json" s-def:"" s-desc:"JSON array of multi-environment cells, including upstream API keys; visible in process listings, so prefer the config file (not yet supported; startup rejects enabled)"`
+	CellsJSON       string              `json:"-" s-cli:"multi-environment-cells-json" s-def:"" s-desc:"JSON array of multi-environment cells, including upstream API keys; visible in process listings, so prefer the config file (not yet supported; startup rejects an enabled configuration)"`
 	Credentials     []CredentialBinding `json:"credentials"`
-	CredentialsJSON string              `json:"-" s-cli:"multi-environment-credentials-json" s-def:"" s-desc:"JSON array of credential bindings, including credentials; visible in process listings, so prefer the config file (not yet supported; startup rejects enabled)"`
+	CredentialsJSON string              `json:"-" s-cli:"multi-environment-credentials-json" s-def:"" s-desc:"JSON array of credential bindings, including credentials; visible in process listings, so prefer the config file (not yet supported; startup rejects an enabled configuration)"`
 	Resources       ResourceConfig      `json:"resources" s-nested:"true"`
 }
 
