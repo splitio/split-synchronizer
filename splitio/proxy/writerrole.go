@@ -243,6 +243,7 @@ func (s *redisStateSupervisor) reportAcquireError(err error) {
 // term is one lease term: one lease token and one Writer.
 type term struct {
 	token    int64
+	sent     time.Duration // immutable pre-Acquire Elapsed reading; anchors the fence and first renewal
 	keys     redisstate.Keys
 	w        roleWriter
 	started  atomic.Bool
@@ -253,6 +254,7 @@ type term struct {
 	// not bring the lease info or the active writer back after that. Guarded by the supervisor mutex for writes.
 	fencedNow atomic.Bool
 	done      chan struct{} // closed when the term ends, stops the watcher
+	watchDone chan struct{} // closed when the watcher has returned and finished its cleanup
 	// startDone is closed when the start goroutine of hold has returned. It stays nil until hold starts it.
 	startDone chan struct{}
 }
@@ -296,7 +298,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 		s.newTerm = true
 		return nil, fmt.Errorf("creating the redis state writer: %w", err)
 	}
-	t := &term{token: token, keys: keys, w: w, moved: make(chan struct{}, 1), fenced: make(chan struct{}), done: make(chan struct{})}
+	t := &term{token: token, sent: sent, keys: keys, w: w, moved: make(chan struct{}, 1), fenced: make(chan struct{}), done: make(chan struct{}), watchDone: make(chan struct{})}
 	t.deadline.Store(int64(sent + s.leaseTTL - s.leaseTTL/3))
 	s.setLease(token, sentWall)
 	// The fence is the term number. It carries no host name or process id, so it is safe to log and lets an operator
@@ -334,6 +336,7 @@ func (s *redisStateSupervisor) writerOptions() redisstate.Options {
 // watch is the independent self-fence timer (D3, INV-7): it aborts the Writer at the deadline even when the renew call
 // is stuck. A renew that succeeds in time moves the deadline and wakes the watcher.
 func (s *redisStateSupervisor) watch(t *term) {
+	defer close(t.watchDone)
 	for {
 		wait := time.Duration(t.deadline.Load()) - s.deps.clock.Elapsed()
 		if wait < 0 {
@@ -350,9 +353,11 @@ func (s *redisStateSupervisor) watch(t *term) {
 			if int64(s.deps.clock.Elapsed()) < t.deadline.Load() {
 				continue
 			}
-			// Publish the fenced state before Abort: Abort waits for the worker to exit, and a stalled Redis call
-			// would keep health and lease.holder positive. The role loop may reach stepDown much later.
+			// Publish the fenced state, then release with this term's token before Abort. A Renew admitted just
+			// before publication may still enter Redis, but it cannot extend a lease deleted by this Release.
+			// Abort waits for the worker to exit, so the role loop may reach stepDown much later.
 			s.publishWriterStopped(t, "lease deadline passed, writer aborted")
+			s.releaseBestEffort(t.keys, t.token)
 			t.w.Abort()
 			close(t.fenced)
 			return
@@ -383,9 +388,15 @@ func (s *redisStateSupervisor) publishWriterStopped(t *term, reason string) {
 	}
 }
 
+// errRenewSkipped means the term is fenced or its deadline passed before a Renew could be admitted.
+var errRenewSkipped = errors.New("lease renewal skipped after the fence")
+
 // renewOnce renews the lease and returns nil when the lease is still ours at this token.
 func (s *redisStateSupervisor) renewOnce(t *term) (lost bool, err error) {
 	sentElapsed := s.deps.clock.Elapsed()
+	if t.fencedNow.Load() || sentElapsed >= time.Duration(t.deadline.Load()) {
+		return false, errRenewSkipped
+	}
 	sentWall := s.deps.clock.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -397,8 +408,8 @@ func (s *redisStateSupervisor) renewOnce(t *term) (lost bool, err error) {
 		return true, fmt.Errorf("fence is %d, this term holds %d", fence, t.token)
 	}
 	deadline := sentElapsed + s.leaseTTL - s.leaseTTL/3
-	if s.deps.clock.Elapsed() < deadline {
-		// A renew that completes at or after its own deadline does not extend the self-fence deadline.
+	if s.deps.clock.Elapsed() < time.Duration(t.deadline.Load()) {
+		// Only completion before the deadline currently in force may move it to this renewal's candidate.
 		t.deadline.Store(int64(deadline))
 		select {
 		case t.moved <- struct{}{}:
@@ -432,7 +443,10 @@ func startBackoff(retry time.Duration, failures int) time.Duration {
 // Start failed with a permanent error (a *common.InitializationError such as Redis < 5.0 or a rejected probe).
 func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 	go s.watch(t)
-	defer close(t.done)
+	defer func() {
+		close(t.done)
+		<-t.watchDone
+	}()
 	s.lastRenew = s.deps.clock.Elapsed()
 
 	startRes := make(chan error, 1)
@@ -443,7 +457,12 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 	}()
 
 	interval := s.leaseTTL / 3
-	timer := s.deps.clock.NewTimer(interval)
+	first := interval - (s.deps.clock.Elapsed() - t.sent)
+	if first < 0 {
+		first = 0
+	}
+	timer := s.deps.clock.NewTimer(first)
+	timerC := timer.C()
 	defer func() { timer.Stop() }()
 	for {
 		select {
@@ -455,9 +474,12 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 			return false
 		case err := <-startRes:
 			startRes = nil
-			if errors.Is(err, errTermFenced) {
-				// The self-fence timer already published the stop. Wait for t.fenced, which closes once Abort
-				// returns, so the step down keeps the original reason and logs once.
+			if errors.Is(err, errTermFenced) || (err != nil && t.fencedNow.Load()) {
+				// The watcher already published the stop and owns Release plus Abort. Keep the original cause,
+				// leave a failed Reset pending, and wait for t.fenced before stepping down once.
+				if err != nil {
+					s.logger.Debug(fmt.Sprintf("redis state: the fenced writer start returned: %v", err))
+				}
 				continue
 			}
 			if err != nil {
@@ -466,40 +488,57 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 				return errors.As(err, &initErr)
 			}
 			t.started.Store(true)
-		case <-timer.C():
-			if reason := s.renewTick(t); reason != "" {
+		case <-timerC:
+			skipped, reason := s.renewTickResult(t)
+			if reason != "" {
 				s.stepDown(t, startRes, reason, true)
 				return false
+			}
+			if skipped {
+				timerC = nil
+				continue
 			}
 			next := interval - (s.deps.clock.Elapsed() - s.lastRenew)
 			if next < 0 {
 				next = 0
 			}
 			timer = s.deps.clock.NewTimer(next)
+			timerC = timer.C()
 		}
 	}
 }
 
-// renewTick checks the Writer, then renews with one immediate retry. It returns the step-down reason, or "" to carry on.
+// renewTick checks the Writer, then renews with one immediate retry and returns the step-down reason.
 func (s *redisStateSupervisor) renewTick(t *term) string {
+	_, reason := s.renewTickResult(t)
+	return reason
+}
+
+// renewTickResult also reports a skipped renewal so hold can disable only its local timer channel.
+func (s *redisStateSupervisor) renewTickResult(t *term) (skipped bool, reason string) {
 	if t.started.Load() && t.w.Dead() {
-		return "the writer stopped (worker died, environment mismatch or fenced)"
+		return false, "the writer stopped (worker died, environment mismatch or fenced)"
 	}
 	lost, err := s.renewOnce(t)
+	if errors.Is(err, errRenewSkipped) {
+		return true, ""
+	}
 	if err == nil {
-		return ""
+		return false, ""
 	}
 	if lost {
-		return fmt.Sprintf("lease lost: %v", err)
+		return false, fmt.Sprintf("lease lost: %v", err)
 	}
 	s.logger.Warning(fmt.Sprintf("redis state: lease renew failed, retrying once: %v", err))
-	if lost, err = s.renewOnce(t); err != nil {
+	if lost, err = s.renewOnce(t); errors.Is(err, errRenewSkipped) {
+		return true, ""
+	} else if err != nil {
 		if lost {
-			return fmt.Sprintf("lease lost: %v", err)
+			return false, fmt.Sprintf("lease lost: %v", err)
 		}
-		return fmt.Sprintf("lease renew failed twice: %v", err)
+		return false, fmt.Sprintf("lease renew failed twice: %v", err)
 	}
-	return ""
+	return false, ""
 }
 
 // startWriter runs the fenced Reset (once per process, D9), wires the facades and starts the Writer.
@@ -581,7 +620,7 @@ func (s *redisStateSupervisor) abandon(t *term, reason string) {
 	s.newTerm = true
 }
 
-// shutdown drains the Writer while the lease keeps being renewed, then releases it (D10).
+// shutdown drains the Writer while an unfenced lease keeps being renewed, then releases it (D10).
 func (s *redisStateSupervisor) shutdown(t *term, startRes <-chan error, timer roleTimer) {
 	s.detach()
 	if startRes != nil {
@@ -601,6 +640,7 @@ func (s *redisStateSupervisor) shutdown(t *term, startRes <-chan error, timer ro
 		close(drained)
 	}()
 	fenced := t.fenced
+	timerC := timer.C()
 	for {
 		select {
 		case <-drained:
@@ -608,19 +648,23 @@ func (s *redisStateSupervisor) shutdown(t *term, startRes <-chan error, timer ro
 			s.writer.Store(nil)
 			return
 		case <-fenced:
-			// The self-fence timer aborted the writer, so Stop returns at once.
+			// The self-fence timer released the lease and aborted the writer, so Stop returns at once.
 			fenced = nil
-		case <-timer.C():
-			if _, err := s.renewOnce(t); err != nil {
+		case <-timerC:
+			if _, err := s.renewOnce(t); errors.Is(err, errRenewSkipped) {
+				timerC = nil
+				continue
+			} else if err != nil {
 				s.logger.Warning(fmt.Sprintf("redis state: lease renew during the shutdown drain failed: %v", err))
 			}
 			timer = s.deps.clock.NewTimer(s.leaseTTL / 3)
+			timerC = timer.C()
 		}
 	}
 }
 
-// releaseBestEffort deletes the lease when it is still ours at this token. The error is logged and ignored. Every
-// caller ends the term, so it also clears the lease info.
+// releaseBestEffort deletes the lease when it is still ours at this token. The error is logged and ignored. The
+// watcher calls it before Abort; the later step-down call is idempotent. Every call also clears the local lease info.
 func (s *redisStateSupervisor) releaseBestEffort(keys redisstate.Keys, token int64) {
 	defer s.clearLease()
 	if err := s.deps.lease.Release(context.Background(), keys, s.owner, token); err != nil {

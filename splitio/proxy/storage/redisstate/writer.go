@@ -406,6 +406,8 @@ type Writer struct {
 
 	// tick is the maintenance tick the worker reads in next(). Nil means run creates a ticker; a test sets a channel before Start.
 	tick <-chan time.Time
+	// beforeSelect is a nil-by-default test seam invoked after the empty-queue unlock and before next selects.
+	beforeSelect func()
 	// slowResyncAt, purgeAt and purgeDue are owned by the worker goroutine. A zero time means not armed.
 	slowResyncAt time.Time
 	purgeAt      time.Time
@@ -1556,12 +1558,21 @@ func (w *Writer) next() (job, bool) {
 			}
 		}
 		w.mtx.Unlock()
+		if w.beforeSelect != nil {
+			w.beforeSelect()
+		}
 
 		select {
 		case <-w.signal:
 		case <-w.tick:
 			w.onTick()
 		case <-w.stop:
+			w.mtx.Lock()
+			serveQueuedChanges := !w.aborted() && !w.fenced && !w.mismatch && len(w.queue) > 0
+			w.mtx.Unlock()
+			if serveQueuedChanges {
+				continue
+			}
 			return job{}, false
 		}
 	}

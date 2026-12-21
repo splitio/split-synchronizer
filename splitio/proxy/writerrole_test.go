@@ -96,10 +96,24 @@ func (c *fakeClock) NewTimer(d time.Duration) roleTimer {
 
 // Advance moves the clock by d and fires every timer that comes due, in order. Goroutines get a chance to run after each fire.
 func (c *fakeClock) Advance(d time.Duration) {
+	c.advance(d, 0)
+}
+
+// advanceBounded fails instead of looping when a buggy role keeps creating immediately due timers.
+func (c *fakeClock) advanceBounded(t *testing.T, d time.Duration, maxDue int) {
+	t.Helper()
+	if fired := c.advance(d, maxDue); fired > maxDue {
+		t.Fatalf("too many due timers: fired %d, limit %d", fired, maxDue)
+	}
+}
+
+// advance fires at most maxDue timers when maxDue is positive and returns maxDue+1 when another timer is already due.
+func (c *fakeClock) advance(d time.Duration, maxDue int) int {
 	settle()
 	c.mu.Lock()
 	target := c.now.Add(d)
 	c.mu.Unlock()
+	fired := 0
 	for {
 		c.mu.Lock()
 		var next *fakeTimer
@@ -114,7 +128,12 @@ func (c *fakeClock) Advance(d time.Duration) {
 		if next == nil {
 			c.now = target
 			c.mu.Unlock()
-			break
+			settle()
+			return fired
+		}
+		if maxDue > 0 && fired == maxDue {
+			c.mu.Unlock()
+			return fired + 1
 		}
 		c.removeLocked(next)
 		if next.when.After(c.now) {
@@ -123,9 +142,21 @@ func (c *fakeClock) Advance(d time.Duration) {
 		now := c.now
 		c.mu.Unlock()
 		next.ch <- now
+		fired++
 		settle()
 	}
-	settle()
+}
+
+func (c *fakeClock) pendingTimers() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.timers)
+}
+
+func (c *fakeClock) createdTimers() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.seq
 }
 
 func (c *fakeClock) removeLocked(tm *fakeTimer) bool {
@@ -177,24 +208,37 @@ type releaseCall struct {
 
 // fakeLease is a scriptable leaseAPI. Each method pops one scripted error per call, when one is queued.
 type fakeLease struct {
-	mu           sync.Mutex
-	token        int64
-	acquireErrs  []error
-	renewErrs    []error
-	releaseErrs  []error
-	renewGate    *gate
-	releaseGate  *gate
-	panicRenew   bool
-	panicAcquire bool
-	gates        []*gate
-	acquires     []acquireCall
-	renews       int
-	renewsDone   int
-	releases     []releaseCall
-	closes       int
+	mu            sync.Mutex
+	token         int64
+	acquireErrs   []error
+	renewErrs     []error
+	releaseErrs   []error
+	acquireGate   *gate
+	renewGate     *gate
+	releaseGate   *gate
+	panicRenew    bool
+	panicAcquire  bool
+	gates         []*gate
+	acquires      []acquireCall
+	acquiresEntry int
+	renews        int
+	renewsDone    int
+	releasesEntry int
+	releases      []releaseCall
+	closes        int
+	onRenewEntry  func()
+	afterRenew    func(call int, err error)
 }
 
 func (f *fakeLease) Acquire(_ context.Context, _ redisstate.Keys, owner, fingerprint string, _ time.Duration, newTerm, forceFresh bool) (int64, error) {
+	f.mu.Lock()
+	f.acquiresEntry++
+	g := f.acquireGate
+	f.acquireGate = nil
+	f.mu.Unlock()
+	if g != nil {
+		<-g.ch
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.panicAcquire {
@@ -216,10 +260,15 @@ func (f *fakeLease) Acquire(_ context.Context, _ redisstate.Keys, owner, fingerp
 func (f *fakeLease) Renew(_ context.Context, _ redisstate.Keys, _ string, _ time.Duration) (int64, error) {
 	f.mu.Lock()
 	f.renews++
+	call := f.renews
 	g := f.renewGate
 	f.renewGate = nil
 	boom := f.panicRenew
+	entry := f.onRenewEntry
 	f.mu.Unlock()
+	if entry != nil {
+		entry()
+	}
 	if boom {
 		panic("injected renew panic")
 	}
@@ -227,18 +276,27 @@ func (f *fakeLease) Renew(_ context.Context, _ redisstate.Keys, _ string, _ time
 		<-g.ch
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.renewsDone++
+	var err error
 	if len(f.renewErrs) > 0 {
-		err := f.renewErrs[0]
+		err = f.renewErrs[0]
 		f.renewErrs = f.renewErrs[1:]
+	}
+	token := f.token
+	after := f.afterRenew
+	f.mu.Unlock()
+	if after != nil {
+		after(call, err)
+	}
+	if err != nil {
 		return 0, err
 	}
-	return f.token, nil
+	return token, nil
 }
 
 func (f *fakeLease) Release(_ context.Context, _ redisstate.Keys, owner string, token int64) error {
 	f.mu.Lock()
+	f.releasesEntry++
 	g := f.releaseGate
 	f.releaseGate = nil
 	f.mu.Unlock()
@@ -275,12 +333,32 @@ func (f *fakeLease) failRenew(errs ...error) {
 	f.renewErrs = append(f.renewErrs, errs...)
 }
 
+// blockNextAcquire makes the next Acquire call hang until the returned gate is opened.
+func (f *fakeLease) blockNextAcquire() *gate {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := newGate()
+	f.acquireGate = g
+	f.gates = append(f.gates, g)
+	return g
+}
+
 // blockNextRenew makes the next Renew call hang until the returned gate is opened.
 func (f *fakeLease) blockNextRenew() *gate {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	g := newGate()
 	f.renewGate = g
+	f.gates = append(f.gates, g)
+	return g
+}
+
+// blockNextRelease makes the next Release call hang until the returned gate is opened.
+func (f *fakeLease) blockNextRelease() *gate {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := newGate()
+	f.releaseGate = g
 	f.gates = append(f.gates, g)
 	return g
 }
@@ -305,6 +383,12 @@ func (f *fakeLease) acquireCount() int {
 	return len(f.acquires)
 }
 
+func (f *fakeLease) acquireEntryCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.acquiresEntry
+}
+
 // renewsReturned counts the Renew calls that came back from their gate, with or without an error.
 func (f *fakeLease) renewsReturned() int {
 	f.mu.Lock()
@@ -322,6 +406,12 @@ func (f *fakeLease) releaseCalls() []releaseCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]releaseCall(nil), f.releases...)
+}
+
+func (f *fakeLease) releaseEntryCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.releasesEntry
 }
 
 func (f *fakeLease) closeCount() int {
@@ -474,6 +564,157 @@ func (w *fakeWriter) blockStop() *gate {
 	return w.stopGate
 }
 
+// blockAbort makes Abort hang until the returned gate is opened.
+func (w *fakeWriter) blockAbort() *gate {
+	g := newGate()
+	w.abortGate.Store(g)
+	return g
+}
+
+// statefulLease models the owner and token checks in RenewScript and ReleaseScript on a manual clock.
+type statefulLease struct {
+	mu              sync.Mutex
+	clock           *fakeClock
+	owner           string
+	token           int64
+	expires         time.Duration
+	renewGate       *gate
+	renewAfterApply bool
+	releaseErrs     []error
+	gates           []*gate
+	renews          int
+	renewsApplied   int
+	renewsDone      int
+	releases        []releaseCall
+}
+
+func (f *statefulLease) Acquire(_ context.Context, _ redisstate.Keys, owner, _ string, ttl time.Duration, _, _ bool) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.token++
+	f.owner = owner
+	f.expires = f.clock.Elapsed() + ttl
+	return f.token, nil
+}
+
+func (f *statefulLease) Renew(_ context.Context, _ redisstate.Keys, owner string, ttl time.Duration) (int64, error) {
+	f.mu.Lock()
+	f.renews++
+	g := f.renewGate
+	afterApply := f.renewAfterApply
+	f.renewGate = nil
+	f.renewAfterApply = false
+	if g == nil || afterApply {
+		token, err := f.applyRenewLocked(owner, ttl)
+		f.mu.Unlock()
+		if g != nil {
+			<-g.ch
+		}
+		f.mu.Lock()
+		f.renewsDone++
+		f.mu.Unlock()
+		return token, err
+	}
+	f.mu.Unlock()
+	<-g.ch
+	f.mu.Lock()
+	token, err := f.applyRenewLocked(owner, ttl)
+	f.renewsDone++
+	f.mu.Unlock()
+	return token, err
+}
+
+func (f *statefulLease) applyRenewLocked(owner string, ttl time.Duration) (int64, error) {
+	f.expireLocked()
+	if f.owner == "" || f.owner != owner {
+		return 0, redisstate.ErrLeaseLost
+	}
+	f.expires = f.clock.Elapsed() + ttl
+	f.renewsApplied++
+	return f.token, nil
+}
+
+func (f *statefulLease) Release(_ context.Context, _ redisstate.Keys, owner string, token int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases = append(f.releases, releaseCall{owner: owner, token: token})
+	if len(f.releaseErrs) > 0 {
+		err := f.releaseErrs[0]
+		f.releaseErrs = f.releaseErrs[1:]
+		return err
+	}
+	f.expireLocked()
+	if f.owner == owner && f.token == token {
+		f.owner = ""
+		f.expires = 0
+	}
+	return nil
+}
+
+func (f *statefulLease) Close() error { return nil }
+
+func (f *statefulLease) expireLocked() {
+	if f.owner != "" && f.clock.Elapsed() >= f.expires {
+		f.owner = ""
+		f.expires = 0
+	}
+}
+
+func (f *statefulLease) blockNextRenew(afterApply bool) *gate {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := newGate()
+	f.renewGate = g
+	f.renewAfterApply = afterApply
+	f.gates = append(f.gates, g)
+	return g
+}
+
+func (f *statefulLease) failRelease(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releaseErrs = append(f.releaseErrs, err)
+}
+
+func (f *statefulLease) openGates() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, g := range f.gates {
+		g.open()
+	}
+}
+
+func (f *statefulLease) renewCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renews
+}
+
+func (f *statefulLease) renewAppliedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renewsApplied
+}
+
+func (f *statefulLease) renewsReturned() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renewsDone
+}
+
+func (f *statefulLease) releaseCalls() []releaseCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]releaseCall(nil), f.releases...)
+}
+
+func (f *statefulLease) snapshot() (string, time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expireLocked()
+	return f.owner, f.expires
+}
+
 // syncBuffer is a logger sink safe for concurrent writes.
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -508,13 +749,19 @@ type roleHarness struct {
 // newRoleHarness builds a supervisor with a 6s lease (renew and retry every 2s on the fake clock) and starts its role loop.
 func newRoleHarness(t *testing.T, forceFresh, gateOpen bool) *roleHarness {
 	t.Helper()
+	return newRoleHarnessWithLease(t, forceFresh, gateOpen, &fakeLease{}, newFakeClock())
+}
+
+// newRoleHarnessWithLease allows the stateful lease fake to reuse the same supervisor and writer harness.
+func newRoleHarnessWithLease(t *testing.T, forceFresh, gateOpen bool, lease leaseAPI, clock *fakeClock) *roleHarness {
+	t.Helper()
 	cfg := redisStateTestConfig(t)
 	cfg.Storage.Redis.LeaseTtlMs = 6000
 	cfg.Initialization.ForceFreshStartup = forceFresh
 
 	logs := &syncBuffer{}
 	logger := logging.NewLogger(&logging.LoggerOptions{
-		LogLevel:      logging.LevelInfo,
+		LogLevel:      logging.LevelDebug,
 		ErrorWriter:   logs,
 		WarningWriter: logs,
 		InfoWriter:    logs,
@@ -534,15 +781,17 @@ func newRoleHarness(t *testing.T, forceFresh, gateOpen bool) *roleHarness {
 
 	h := &roleHarness{
 		t:      t,
-		clock:  newFakeClock(),
-		lease:  &fakeLease{},
+		clock:  clock,
 		gate:   newSourceGate(gateOpen),
 		script: &writerScript{},
 		logs:   logs,
 	}
+	if scripted, ok := lease.(*fakeLease); ok {
+		h.lease = scripted
+	}
 	h.sup = newRedisStateSupervisor(cfg, logger, splits, rbs, segments, h.gate, roleDeps{
 		clock: h.clock,
-		lease: h.lease,
+		lease: lease,
 		newClient: func() (*redis.PrefixedRedisClient, error) {
 			return client, nil
 		},
@@ -551,7 +800,9 @@ func newRoleHarness(t *testing.T, forceFresh, gateOpen bool) *roleHarness {
 		},
 	})
 	t.Cleanup(func() {
-		h.lease.openGates()
+		if opener, ok := lease.(interface{ openGates() }); ok {
+			opener.openGates()
+		}
 		h.mu.Lock()
 		ws := append([]*fakeWriter(nil), h.writers...)
 		h.mu.Unlock()
@@ -560,6 +811,9 @@ func newRoleHarness(t *testing.T, forceFresh, gateOpen bool) *roleHarness {
 			g := w.stopGate
 			w.mu.Unlock()
 			if g != nil {
+				g.open()
+			}
+			if g := w.abortGate.Load(); g != nil {
 				g.open()
 			}
 		}
@@ -705,10 +959,10 @@ func TestWriterRoleSelfFencesOnRenewFailure(t *testing.T) {
 		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
 		h.clock.Advance(2 * time.Second) // T0+4, the acquire deadline
 		eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort while renew hangs")
-		assert.Empty(t, h.lease.releaseCalls(), "no step down while the renew is still in flight")
+		require.Len(t, h.lease.releaseCalls(), 1, "the watcher releases before its blocked Abort")
 
 		hung.open()
-		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step down after renew returns")
+		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 2 }, "step down after renew returns")
 		assert.Equal(t, int32(1), w.aborts.Load())
 	})
 
@@ -761,6 +1015,427 @@ func TestWriterRoleStop(t *testing.T) {
 		t.Fatal("supervisor Stop did not return within 3s")
 	}
 	eventually(t, func() bool { return h.lease.closeCount() == 1 }, "lease client closed")
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for: %s", msg)
+	}
+}
+
+func newRenewFixture(lease leaseAPI, clock *fakeClock) (*redisStateSupervisor, *syncBuffer) {
+	logs := &syncBuffer{}
+	logger := logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelDebug,
+		ErrorWriter:   logs,
+		WarningWriter: logs,
+		InfoWriter:    logs,
+		DebugWriter:   logs,
+		VerboseWriter: logs,
+	})
+	return &redisStateSupervisor{
+		deps:     roleDeps{clock: clock, lease: lease},
+		logger:   logger,
+		owner:    "owner",
+		leaseTTL: 6 * time.Second,
+	}, logs
+}
+
+func TestFencedTermStopsRenewingWhileAbortBlocked(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	w := h.writerAt(0)
+	abort := w.blockAbort()
+	hung := h.lease.blockNextRenew()
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "watcher Abort blocked")
+
+	admitted := h.lease.renewCount()
+	timersBeforeReturn := h.clock.createdTimers()
+	hung.open()
+	eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "in-flight renew returned")
+	eventually(t, func() bool { return h.clock.createdTimers() > timersBeforeReturn }, "post-Renew timer rearm")
+	h.clock.advanceBounded(t, 10*time.Second, 4)
+	assert.Equal(t, admitted, h.lease.renewCount(), "a fenced term must not admit another Renew")
+	assert.LessOrEqual(t, h.clock.pendingTimers(), 1, "a fenced term must not accumulate timers")
+
+	abort.open()
+	eventually(t, func() bool {
+		return h.logCount("redis state: stepping down: self-fence: no successful renew before the deadline") == 1
+	}, "bounded step-down after Abort returns")
+	assert.Nil(t, h.active())
+	assert.False(t, h.sup.Lease().Holder)
+}
+
+func TestFirstRenewAnchoredAtAcquireSend(t *testing.T) {
+	tests := []struct {
+		name    string
+		latency time.Duration
+		late    bool
+	}{
+		{name: "below_interval/fast", latency: time.Second},
+		{name: "below_interval/late", latency: time.Second, late: true},
+		{name: "between_interval_and_fence/fast", latency: 3 * time.Second},
+		{name: "between_interval_and_fence/late", latency: 3 * time.Second, late: true},
+		{name: "exactly_at_fence", latency: 4 * time.Second},
+		{name: "beyond_fence", latency: 5 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRoleHarness(t, false, false)
+			acquire := h.lease.blockNextAcquire()
+			entries := make(chan time.Duration, 4)
+			h.lease.onRenewEntry = func() { entries <- h.clock.Elapsed() }
+			var late *gate
+			if tc.late {
+				late = h.lease.blockNextRenew()
+			}
+			h.gate.open()
+			eventually(t, func() bool { return h.lease.acquireEntryCount() == 1 }, "Acquire entered")
+			h.clock.Advance(tc.latency)
+			acquire.open()
+			eventually(t, func() bool { return h.lease.acquireCount() == 1 && h.writerCount() == 1 }, "Acquire returned")
+			w := h.writerAt(0)
+			eventually(t, func() bool { return h.clock.createdTimers() >= 2 }, "watch and hold timers armed")
+
+			if tc.latency >= 4*time.Second {
+				h.clock.Advance(0)
+				eventually(t, func() bool { return w.aborts.Load() == 1 }, "watcher fence stayed anchored at acquire send")
+				assert.Zero(t, h.lease.renewCount(), "no Renew is admitted at or after the fence")
+				assert.Contains(t, h.sup.Status().LastError, "lease deadline passed")
+
+				clock := newFakeClock()
+				lease := &fakeLease{token: 1}
+				s, _ := newRenewFixture(lease, clock)
+				const holdEntryRenew = time.Second
+				s.lastRenew = holdEntryRenew
+				clock.Advance(tc.latency)
+				deadline := clock.Elapsed()
+				if tc.latency > 4*time.Second {
+					deadline -= time.Nanosecond
+				}
+				tm := &term{token: 1, moved: make(chan struct{}, 1)}
+				tm.deadline.Store(int64(deadline))
+				lost, err := s.renewOnce(tm)
+				assert.False(t, lost)
+				require.Error(t, err, "renewOnce must refuse entry at or after its deadline")
+				assert.Zero(t, lease.renewCount())
+				assert.Equal(t, deadline, time.Duration(tm.deadline.Load()), "a skipped Renew leaves the deadline unchanged")
+				assert.Zero(t, len(tm.moved), "a skipped Renew does not notify the watcher")
+				assert.Equal(t, holdEntryRenew, s.lastRenew, "a skipped Renew leaves lastRenew unchanged")
+				return
+			}
+
+			firstAt := 2 * time.Second
+			if tc.latency > 2*time.Second {
+				firstAt = tc.latency
+			}
+			h.clock.Advance(firstAt - tc.latency)
+			require.Equal(t, 1, h.lease.renewCount(), "first Renew entry is anchored at acquire send")
+			select {
+			case got := <-entries:
+				assert.Equal(t, firstAt, got)
+			case <-time.After(3 * time.Second):
+				t.Fatal("Renew entry timestamp was not recorded")
+			}
+
+			if tc.late {
+				h.clock.Advance(4*time.Second - firstAt)
+				eventually(t, func() bool { return w.aborts.Load() == 1 }, "late completion did not move the watcher fence")
+				late.open()
+				eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "late Renew returned")
+				assert.Contains(t, h.sup.Status().LastError, "lease deadline passed")
+				assert.False(t, h.sup.Lease().Holder)
+
+				clock := newFakeClock()
+				lease := &fakeLease{token: 1}
+				s, _ := newRenewFixture(lease, clock)
+				const holdEntryRenew = time.Second
+				s.lastRenew = holdEntryRenew
+				tm := &term{token: 1, moved: make(chan struct{}, 1)}
+				const deadline = 4 * time.Second
+				tm.deadline.Store(int64(deadline))
+				clock.Advance(2 * time.Second)
+				blocked := lease.blockNextRenew()
+				result := make(chan renewCallResult, 1)
+				go func() {
+					lost, err := s.renewOnce(tm)
+					result <- renewCallResult{lost: lost, err: err}
+				}()
+				eventually(t, func() bool { return lease.renewCount() == 1 }, "direct late Renew entered")
+				clock.Advance(2 * time.Second)
+				blocked.open()
+				select {
+				case got := <-result:
+					require.NoError(t, got.err)
+					assert.False(t, got.lost)
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for direct late Renew")
+				}
+				assert.Equal(t, deadline, time.Duration(tm.deadline.Load()), "a late completion leaves the deadline unchanged")
+				assert.Zero(t, len(tm.moved), "a late completion does not notify the watcher")
+				assert.Equal(t, holdEntryRenew, s.lastRenew, "a late completion leaves lastRenew unchanged")
+				return
+			}
+
+			assert.Equal(t, h.clock.Now().UnixMilli(), h.sup.Lease().LastRenewUnixMs)
+			h.clock.Advance(2 * time.Second)
+			require.Equal(t, 2, h.lease.renewCount(), "valid completion advanced the deadline and renewal schedule")
+			select {
+			case got := <-entries:
+				assert.Equal(t, firstAt+2*time.Second, got)
+			case <-time.After(3 * time.Second):
+				t.Fatal("second Renew entry timestamp was not recorded")
+			}
+			assert.Zero(t, w.aborts.Load())
+			assert.NotNil(t, h.active())
+		})
+	}
+}
+
+func TestNoRenewAfterFenceOnRetryAndShutdown(t *testing.T) {
+	t.Run("retry", func(t *testing.T) {
+		clock := newFakeClock()
+		lease := &fakeLease{token: 1}
+		lease.failRenew(errors.New("transient"))
+		s, _ := newRenewFixture(lease, clock)
+		tm := &term{token: 1, moved: make(chan struct{}, 1)}
+		tm.deadline.Store(int64(6 * time.Second))
+		lease.afterRenew = func(call int, err error) {
+			if call == 1 {
+				tm.fencedNow.Store(true)
+			}
+		}
+		assert.Empty(t, s.renewTick(tm))
+		require.Equal(t, 1, lease.renewCount(), "the immediate retry must observe the published fence")
+	})
+
+	t.Run("shutdown", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		drain := w.blockStop()
+		abort := w.blockAbort()
+		hung := h.lease.blockNextRenew()
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "watcher Abort blocked")
+		timersBeforeReturn := h.clock.createdTimers()
+		hung.open()
+		eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "renew returned")
+		eventually(t, func() bool { return h.clock.createdTimers() > timersBeforeReturn }, "hold rearmed its timer")
+
+		stopped := make(chan struct{})
+		go func() {
+			h.sup.Stop()
+			close(stopped)
+		}()
+		eventually(t, func() bool { return w.stopCalls.Load() == 1 }, "shutdown drain blocked in Stop")
+		admitted := h.lease.renewCount()
+		timers := h.clock.createdTimers()
+		h.clock.Advance(time.Second)
+		assert.Equal(t, admitted, h.lease.renewCount(), "shutdown must not Renew after the fence")
+		assert.Equal(t, timers, h.clock.createdTimers(), "a skipped shutdown Renew must not be rearmed")
+
+		abort.open()
+		drain.open()
+		awaitSignal(t, stopped, "supervisor Stop")
+	})
+}
+
+type renewCallResult struct {
+	lost bool
+	err  error
+}
+
+type watchFixture struct {
+	sup    *redisStateSupervisor
+	lease  *statefulLease
+	clock  *fakeClock
+	logs   *syncBuffer
+	writer *fakeWriter
+	term   *term
+	t      *testing.T
+}
+
+func newWatchFixture(t *testing.T) *watchFixture {
+	t.Helper()
+	clock := newFakeClock()
+	lease := &statefulLease{clock: clock}
+	s, logs := newRenewFixture(lease, clock)
+	w := &fakeWriter{script: &writerScript{}}
+	tm := &term{
+		token:     1,
+		w:         w,
+		moved:     make(chan struct{}, 1),
+		fenced:    make(chan struct{}),
+		done:      make(chan struct{}),
+		watchDone: make(chan struct{}),
+	}
+	tm.deadline.Store(int64(4 * time.Second))
+	_, err := lease.Acquire(context.Background(), redisstate.Keys{}, s.owner, "fingerprint", s.leaseTTL, true, false)
+	require.NoError(t, err)
+	s.setLease(tm.token, clock.Now())
+	f := &watchFixture{sup: s, lease: lease, clock: clock, logs: logs, writer: w, term: tm, t: t}
+	t.Cleanup(func() {
+		lease.openGates()
+		if g := w.abortGate.Load(); g != nil {
+			g.open()
+		}
+		close(tm.done)
+		<-tm.watchDone
+	})
+	go s.watch(tm)
+	eventually(t, func() bool { return clock.pendingTimers() == 1 }, "watcher timer armed")
+	return f
+}
+
+func (f *watchFixture) startRenew() <-chan renewCallResult {
+	result := make(chan renewCallResult, 1)
+	go func() {
+		lost, err := f.sup.renewOnce(f.term)
+		result <- renewCallResult{lost: lost, err: err}
+	}()
+	eventually(f.t, func() bool { return f.lease.renewCount() == 1 }, "Renew entered after admission")
+	return result
+}
+
+func (f *watchFixture) awaitRenew(result <-chan renewCallResult) renewCallResult {
+	f.t.Helper()
+	select {
+	case got := <-result:
+		return got
+	case <-time.After(3 * time.Second):
+		f.t.Fatal("timed out waiting for Renew result")
+		return renewCallResult{}
+	}
+}
+
+func TestReleaseBeforeAbortPreventsLateRenewExtension(t *testing.T) {
+	t.Run("renew_before_release_delayed_success", func(t *testing.T) {
+		f := newWatchFixture(t)
+		response := f.lease.blockNextRenew(true)
+		result := f.startRenew()
+		eventually(t, func() bool { return f.lease.renewAppliedCount() == 1 }, "Renew applied before its delayed response")
+		f.clock.Advance(4 * time.Second)
+		awaitSignal(t, f.term.fenced, "watcher Release and Abort")
+		require.Len(t, f.lease.releaseCalls(), 1, "Release must precede Abort")
+		response.open()
+		got := f.awaitRenew(result)
+		require.NoError(t, got.err)
+		assert.False(t, got.lost)
+		owner, _ := f.lease.snapshot()
+		assert.Empty(t, owner, "Release removes the lease even though Renew returned success later")
+	})
+
+	t.Run("release_before_renew_lease_lost", func(t *testing.T) {
+		f := newWatchFixture(t)
+		apply := f.lease.blockNextRenew(false)
+		result := f.startRenew()
+		f.clock.Advance(4 * time.Second)
+		awaitSignal(t, f.term.fenced, "watcher Release and Abort")
+		require.Len(t, f.lease.releaseCalls(), 1, "Release must precede Abort")
+		apply.open()
+		got := f.awaitRenew(result)
+		assert.True(t, got.lost)
+		require.ErrorIs(t, got.err, redisstate.ErrLeaseLost)
+		owner, _ := f.lease.snapshot()
+		assert.Empty(t, owner, "a late Renew must not recreate a released lease")
+	})
+
+	t.Run("release_error_uses_ttl_fallback", func(t *testing.T) {
+		f := newWatchFixture(t)
+		f.lease.failRelease(errors.New("release failed"))
+		apply := f.lease.blockNextRenew(false)
+		result := f.startRenew()
+		f.clock.Advance(4 * time.Second)
+		awaitSignal(t, f.term.fenced, "Abort runs after the Release error")
+		assert.Equal(t, int32(1), f.writer.aborts.Load())
+		require.Len(t, f.lease.releaseCalls(), 1)
+		assert.Contains(t, f.logs.String(), "releasing the lease failed")
+		apply.open()
+		got := f.awaitRenew(result)
+		require.NoError(t, got.err)
+		owner, expiry := f.lease.snapshot()
+		assert.Equal(t, f.sup.owner, owner)
+		assert.Equal(t, 10*time.Second, expiry, "the one admitted late Renew extends the lease by one TTL")
+	})
+
+	t.Run("fenced_lease_lost_reset", func(t *testing.T) {
+		clock := newFakeClock()
+		lease := &statefulLease{clock: clock}
+		h := newRoleHarnessWithLease(t, true, false, lease, clock)
+		h.script.failReset(fmt.Errorf("reset lease moved: %w", redisstate.ErrFenced))
+		h.script.holdReset()
+		h.gate.open()
+		eventually(t, func() bool { return h.script.resetCount() == 1 }, "Reset in progress")
+		w := h.writerAt(0)
+		abort := w.blockAbort()
+		response := lease.blockNextRenew(true)
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return lease.renewAppliedCount() == 1 }, "Renew applied and response blocked")
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "watcher Abort blocked after Release")
+
+		h.script.releaseHold()
+		response.open()
+		eventually(t, func() bool { return lease.renewsReturned() == 1 }, "late Renew response returned")
+		startResult := "redis state: the fenced writer start returned:"
+		startFailure := "redis state: stepping down: starting the writer:"
+		eventually(t, func() bool {
+			logs := h.logs.String()
+			return strings.Contains(logs, startResult) || strings.Contains(logs, startFailure)
+		}, "hold consumed the fenced Reset result")
+		require.NotContains(t, h.logs.String(), startFailure, "a fenced Reset error must not start a second step-down")
+		assert.Equal(t, int32(1), w.aborts.Load(), "hold waits for the watcher Abort")
+		assert.Contains(t, h.sup.Status().LastError, "lease deadline passed")
+
+		abort.open()
+		originalCause := "redis state: stepping down: self-fence: no successful renew before the deadline"
+		eventually(t, func() bool { return h.logCount(originalCause) == 1 }, "one original-cause step-down")
+		assert.Equal(t, 1, h.logCount(originalCause))
+		h.clock.Advance(2 * time.Second)
+		h.awaitStarted(2)
+		assert.Equal(t, 2, h.script.resetCount(), "failed Reset stays pending for the next term")
+		assert.True(t, h.sup.Lease().Holder)
+		assert.Equal(t, int64(2), h.sup.Lease().Fence, "old watcher cleanup must not clear the next term")
+		assert.Len(t, lease.releaseCalls(), 2, "the later step-down Release is harmless")
+	})
+
+	t.Run("lease_lost_renew_waits_for_watcher_cleanup", func(t *testing.T) {
+		h := newRoleHarness(t, true, false)
+		h.script.holdReset()
+		h.gate.open()
+		eventually(t, func() bool { return h.script.resetCount() == 1 }, "Reset in progress")
+		w := h.writerAt(0)
+		h.lease.failRenew(redisstate.ErrLeaseLost)
+		renew := h.lease.blockNextRenew()
+		release := h.lease.blockNextRelease()
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "Renew in flight")
+		h.clock.Advance(2 * time.Second)
+		eventually(t, func() bool { return h.lease.releaseEntryCount() == 1 }, "watcher Release in flight")
+		require.Zero(t, w.aborts.Load(), "watcher is blocked before Abort")
+
+		renew.open()
+		warning := "redis state: stepping down: lease lost:"
+		eventually(t, func() bool { return strings.Contains(h.logs.String(), warning) }, "lease-lost step-down")
+		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step-down Release returned")
+		h.clock.Advance(2 * time.Second)
+		require.Equal(t, 1, h.lease.acquireCount(), "next Acquire must wait for old watcher cleanup")
+
+		release.open()
+		h.clock.Advance(2 * time.Second)
+		h.awaitStarted(2)
+		assert.True(t, h.sup.Lease().Holder)
+		assert.Equal(t, int64(2), h.sup.Lease().Fence, "old watcher cleanup must not clear the next term")
+	})
 }
 
 func TestWriterRoleNonWriterLogs(t *testing.T) {
@@ -1413,17 +2088,21 @@ func TestSelfFenceIsVisibleWhileRenewIsStuck(t *testing.T) {
 	eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
 
 	assert.False(t, h.sup.Lease().Holder, "lease info is already cleared while Abort is blocked")
-	assert.Empty(t, h.lease.releaseCalls(), "the role loop has not stepped down yet")
+	require.Len(t, h.lease.releaseCalls(), 1, "exactly one watcher Release precedes Abort")
+	assert.Equal(t, h.sup.owner, h.lease.releaseCalls()[0].owner)
+	assert.Equal(t, int64(1), h.lease.releaseCalls()[0].token)
 	healthy, msg := h.sup.DependencyHealth()
 	assert.False(t, healthy)
 	assert.Equal(t, healthReasonStopped, msg)
 
 	// The stuck renew returns while Abort is still blocked: it must not bring the lease info back.
+	timersBeforeReturn := h.clock.createdTimers()
 	hung.open()
 	eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "stuck renew returned")
-	settle()
+	eventually(t, func() bool { return h.clock.createdTimers() > timersBeforeReturn }, "post-Renew timer rearm")
 	assert.False(t, h.sup.Lease().Holder, "a late renew does not restore the lease while Abort is blocked")
-	close(abortGate.ch)
+	abortGate.open()
+	eventually(t, func() bool { return len(h.lease.releaseCalls()) == 2 }, "the later step-down Release is harmless")
 }
 
 // A forced Reset that finishes after the self-fence published the stopped state must not make the writer active again,
@@ -1441,6 +2120,7 @@ func TestResetFinishingAfterSelfFenceDoesNotRepublishTheWriter(t *testing.T) {
 	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "renew in flight")
 	h.clock.Advance(2 * time.Second)
 	eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
+	require.Len(t, h.lease.releaseCalls(), 1, "exactly one watcher Release precedes Abort")
 	healthy, msg := h.sup.DependencyHealth()
 	require.False(t, healthy)
 	require.Equal(t, healthReasonStopped, msg)
@@ -1453,13 +2133,14 @@ func TestResetFinishingAfterSelfFenceDoesNotRepublishTheWriter(t *testing.T) {
 	assert.Equal(t, healthReasonStopped, msg)
 	assert.False(t, h.sup.Lease().Holder)
 	// The renew returns while Abort is still blocked, so the role loop reads the Reset result before t.fenced closes.
+	timersBeforeReturn := h.clock.createdTimers()
 	hung.open()
 	eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "stuck renew returned")
-	settle()
+	eventually(t, func() bool { return h.clock.createdTimers() > timersBeforeReturn }, "post-Renew timer rearm")
 	assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the original cause stays")
-	assert.Empty(t, h.lease.releaseCalls(), "no step down before Abort returns")
-	close(abortGate.ch)
-	eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "step down after Abort returns")
+	assert.Len(t, h.lease.releaseCalls(), 1, "only the watcher Release has run before Abort returns")
+	abortGate.open()
+	eventually(t, func() bool { return len(h.lease.releaseCalls()) == 2 }, "step down after Abort returns")
 	assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the step down keeps the first stop cause")
 	assert.NotContains(t, h.sup.Status().LastError, "starting the writer")
 	assert.Equal(t, 0, h.logCount("redis state: stepping down: starting the writer: the term was fenced before the writer started"))
@@ -1486,7 +2167,7 @@ func TestFirstStopCauseSurvivesLaterStepDowns(t *testing.T) {
 		eventually(t, func() bool { return w.aborts.Load() == 2 }, "step down reached its own Abort")
 		assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the first stop cause stays")
 		assert.Equal(t, 1, h.logCount("redis state: not writer: lease deadline passed, writer aborted"), "logged once")
-		close(abortGate.ch)
+		abortGate.open()
 	})
 
 	t.Run("a late Reset error", func(t *testing.T) {
@@ -1510,7 +2191,7 @@ func TestFirstStopCauseSurvivesLaterStepDowns(t *testing.T) {
 		settle()
 		assert.Contains(t, h.sup.Status().LastError, "lease deadline passed", "the first stop cause stays")
 		assert.NotContains(t, h.sup.Status().LastError, "reset boom")
-		close(abortGate.ch)
+		abortGate.open()
 	})
 }
 

@@ -2671,6 +2671,75 @@ func TestStopReportsLeftoverCount(t *testing.T) {
 	assert.NotContains(t, strings.ToLower(info), "resync", "the log makes no promise of startup recovery")
 }
 
+func TestStopServicesQueuedChangeWhenStopAndWorkReadyTogether(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		if !t.Run(fmt.Sprintf("iteration-%03d", i), func(t *testing.T) {
+			opts := wtOptions()
+			opts.StopTimeoutMs = 1000
+			e := newWtEnv(t, opts)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			e.w.beforeSelect = func() {
+				once.Do(func() {
+					close(entered)
+					wtHold(t, release, "enqueue and Stop at the empty-queue seam")
+				})
+			}
+			e.client.fail = func(int, wtCall) error {
+				e.clock.Add(100 * time.Millisecond)
+				return nil
+			}
+			require.NoError(t, e.w.Start(nil))
+			wtHold(t, entered, "the empty-queue seam")
+			e.w.PutSegment("queued", []string{"member"}, nil, 1)
+
+			started := e.clock.Now()
+			stopped := make(chan struct{})
+			go func() {
+				e.w.Stop()
+				close(stopped)
+			}()
+			wtWaitUntil(t, "Stop requested", e.w.stopped)
+			close(release)
+			wtHold(t, stopped, "writer Stop")
+
+			calls := e.client.evals()
+			require.Len(t, calls, 1, "a change accepted before Stop must be written even when the stop case wins")
+			name, _, _, _ := wtSegArgs(calls[0].args)
+			assert.Equal(t, "queued", name)
+			status := e.w.Status()
+			assert.Zero(t, status.PendingChanges)
+			assert.Zero(t, status.DroppedChanges)
+			assert.LessOrEqual(t, e.clock.Now().Sub(started), time.Second, "the drain stays within StopTimeoutMs")
+			e.stop()
+		}) {
+			t.FailNow()
+		}
+	}
+}
+
+func TestStopOnEmptyQueueReturnsPromptly(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	require.NoError(t, e.w.Start(nil))
+	stopped := make(chan struct{})
+	go func() {
+		e.w.Stop()
+		close(stopped)
+	}()
+	wtHold(t, stopped, "Stop on an empty queue")
+
+	select {
+	case <-e.w.done:
+	default:
+		t.Fatal("Stop returned before the worker exited")
+	}
+	assert.Empty(t, e.client.evals())
+	assert.Zero(t, e.w.Status().PendingChanges)
+	assert.Zero(t, e.w.Status().DroppedChanges)
+	e.stop()
+}
+
 // wtBlockedWait replaces w.wait with the real sleep and signals waiting when the first backoff between attempts (1s) starts
 func wtBlockedWait(e *wtEnv, waiting chan<- struct{}) {
 	e.w.wait = func(d time.Duration) bool {
