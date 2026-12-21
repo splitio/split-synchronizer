@@ -157,10 +157,24 @@ var ErrCandidatePersistenceUnchanged = errors.New("candidate persistence is unch
 
 var errCandidatePersistenceDiscarded = errors.New("candidate persistence is discarded")
 
+type destinationPersistence interface {
+	persistent.DBWrapper
+	Sync() error
+	Discard() error
+}
+
 // CandidatePersistence owns a private candidate database and copies it to a durable path on Commit.
 type CandidatePersistence struct {
-	candidate *persistent.BoltDBWrapper
-	discarded bool
+	candidate       *persistent.BoltDBWrapper
+	openDestination func(string) (destinationPersistence, error)
+	discarded       bool
+}
+
+func (c *CandidatePersistence) open(path string) (destinationPersistence, error) {
+	if c.openDestination != nil {
+		return c.openDestination(path)
+	}
+	return persistent.NewBoltWrapper(path, &bolt.Options{OpenFile: openDestinationFile})
 }
 
 // NewCandidatePersistence takes exclusive ownership of a complete private BoltInMemoryMode candidate.
@@ -439,10 +453,15 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return err
 	}
 
-	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
+	resolvedPath, err := resolveDestinationPath(exactBoltPath)
+	if err != nil {
 		return err
 	}
-	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
+	exactBoltPath = resolvedPath
+	if err := checkDestinationFileEntry(exactBoltPath); err != nil {
+		return err
+	}
+	destination, err := c.open(exactBoltPath)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}
@@ -455,10 +474,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	}
 
 	previousManifest, manifestErr := ReadGenerationManifest(destination)
-	if manifestErr != nil && !errors.Is(manifestErr, ErrGenerationManifestMissing) {
-		return abandon(fmt.Errorf("reading destination generation manifest: %w", manifestErr))
-	}
-	if manifestErr == nil {
+	hasPreviousManifest := manifestErr == nil
+	switch {
+	case hasPreviousManifest:
 		if manifest.CellID != previousManifest.CellID || manifest.EnvironmentID != previousManifest.EnvironmentID {
 			return abandon(errors.New("destination holds a generation of a different cell or environment"))
 		}
@@ -468,6 +486,10 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		if manifest.Incarnation == previousManifest.Incarnation && manifest.Generation < previousManifest.Generation {
 			return abandon(fmt.Errorf("candidate generation %d is older than durable generation %d", manifest.Generation, previousManifest.Generation))
 		}
+	case errors.Is(manifestErr, ErrGenerationManifestMissing):
+		// A missing bucket denotes a fresh or legacy destination; every other read error is fatal.
+	default:
+		return abandon(fmt.Errorf("reading destination generation manifest: %w", manifestErr))
 	}
 	entitiesEqual := false
 	err = c.candidate.View(func(candidateTx *bolt.Tx) error {
@@ -480,8 +502,8 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if err != nil {
 		return abandon(err)
 	}
-	unchanged := manifestErr == nil && entitiesEqual && sameManifestState(previousManifest, manifest)
-	if manifestErr == nil && manifest.Incarnation == previousManifest.Incarnation && manifest.Generation == previousManifest.Generation && !unchanged {
+	unchanged := hasPreviousManifest && entitiesEqual && sameManifestState(previousManifest, manifest)
+	if hasPreviousManifest && manifest.Incarnation == previousManifest.Incarnation && manifest.Generation == previousManifest.Generation && !unchanged {
 		return abandon(fmt.Errorf("candidate diverges from durable generation %d", manifest.Generation))
 	}
 	if unchanged {
@@ -557,10 +579,15 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 		return err
 	}
 
-	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
+	resolvedPath, err := resolveDestinationPath(exactBoltPath)
+	if err != nil {
 		return err
 	}
-	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
+	exactBoltPath = resolvedPath
+	if err := checkDestinationFileEntry(exactBoltPath); err != nil {
+		return err
+	}
+	destination, err := c.open(exactBoltPath)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}
@@ -648,9 +675,18 @@ func (c *CandidatePersistence) validateCandidate() error {
 	})
 }
 
-// rejectSymlinkDestination refuses a final-component symlink: Bolt would create the file in the link target's
-// directory while the parent sync covered only the link's directory.
-func rejectSymlinkDestination(path string) error {
+// resolveDestinationPath keeps the Bolt open and parent-directory sync on the same resolved parent path.
+func resolveDestinationPath(path string) (string, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", fmt.Errorf("resolving destination parent directory: %w", err)
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
+}
+
+// checkDestinationFileEntry rejects symlinks and non-regular files before open.
+// A missing destination may still be created.
+func checkDestinationFileEntry(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -660,6 +696,63 @@ func rejectSymlinkDestination(path string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("destination database path must not be a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("destination database path must be a regular file before open, got %s", info.Mode().Type())
+	}
+	return nil
+}
+
+// openDestinationFileWithRecheck avoids following a dangling symlink during creation, then verifies the opened handle.
+func openDestinationFileWithRecheck(path string, flag int, perm os.FileMode) (*os.File, error) {
+	return openDestinationFileWithRecheckFunc(path, flag, perm, os.OpenFile)
+}
+
+func openDestinationFileWithRecheckFunc(path string, flag int, perm os.FileMode, openFile func(string, int, os.FileMode) (*os.File, error)) (*os.File, error) {
+	if flag&os.O_TRUNC != 0 {
+		return nil, errors.New("destination database open must not request truncation")
+	}
+	if err := checkDestinationFileEntry(path); err != nil {
+		return nil, err
+	}
+	openFlags := flag &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
+	file, err := openFile(path, openFlags, perm)
+	if errors.Is(err, os.ErrNotExist) && flag&os.O_CREATE != 0 {
+		file, err = openFile(path, openFlags|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			if err := checkDestinationFileEntry(path); err != nil {
+				return nil, err
+			}
+			file, err = openFile(path, openFlags, perm)
+			if err != nil {
+				return nil, fmt.Errorf("destination changed during open: %w", err)
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOpenedDestination(path, file); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
+}
+
+// verifyOpenedDestination compares the opened handle with the final directory entry without following symlinks.
+func verifyOpenedDestination(path string, file *os.File) error {
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stating opened destination database: %w", err)
+	}
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("rechecking destination path: %w", err)
+	}
+	if !openedInfo.Mode().IsRegular() || !pathInfo.Mode().IsRegular() {
+		return errors.New("destination database changed to a non-regular file during open")
+	}
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(openedInfo, pathInfo) {
+		return errors.New("destination database path is a symlink or changed identity during open")
 	}
 	return nil
 }

@@ -213,8 +213,9 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 
 func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*GenerationManifest)
+		name    string
+		mutate  func(*GenerationManifest)
+		wantErr string
 	}{
 		{name: "incomplete", mutate: func(m *GenerationManifest) { m.Complete = false }},
 		{name: "unsupported schema", mutate: func(m *GenerationManifest) { m.Schema = generationManifestSchema + 1 }},
@@ -223,8 +224,8 @@ func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
 		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
 		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
-			m.HistoryFloor = m.Cursors.Segments["seg"] + 1
-		}},
+			m.Cursors.Segments["seg"] = m.HistoryFloor - 1
+		}, wantErr: "exceeds cursor 10"},
 		{name: "large segment cursor", mutate: func(m *GenerationManifest) { m.Cursors.LargeSegments = map[string]int64{"large": 1} }},
 	}
 
@@ -236,6 +237,9 @@ func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
 			err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
 			if err == nil {
 				t.Fatal("invalid generation manifest was written")
+			}
+			if tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("WriteGenerationManifest() error = %v, want containing %q", err, tt.wantErr)
 			}
 			if _, err := ReadGenerationManifest(db); err == nil {
 				t.Fatal("rejected write left a readable manifest")
