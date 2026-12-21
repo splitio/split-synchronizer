@@ -1605,6 +1605,31 @@ func TestDestinationOpenRecheckRetriesExclusiveCreateConflict(t *testing.T) {
 	assert.Zero(t, flags[2]&(os.O_CREATE|os.O_EXCL))
 }
 
+func TestDestinationOpenRecheckReportsReopenError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cell.db")
+	opens := 0
+	openFile := func(path string, flag int, perm os.FileMode) (*os.File, error) {
+		opens++
+		switch opens {
+		case 2:
+			require.NoError(t, os.WriteFile(path, []byte("winning writer"), perm))
+			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrExist}
+		case 3:
+			require.NoError(t, os.Remove(path))
+		}
+		return os.OpenFile(path, flag, perm)
+	}
+
+	file, err := openDestinationFileWithRecheckFunc(path, os.O_RDWR|os.O_CREATE, 0o600, openFile)
+	if err == nil {
+		require.NoError(t, file.Close())
+	}
+	require.Error(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.ErrorContains(t, err, "destination changed during open")
+	assert.Equal(t, 3, opens)
+}
+
 func TestDestinationOpenRecheckRejectsTruncation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cell.db")
 	original := []byte("destination contents must survive")

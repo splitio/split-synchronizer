@@ -724,6 +724,9 @@ func openDestinationFileWithRecheckFunc(path string, flag int, perm os.FileMode,
 				return nil, err
 			}
 			file, err = openFile(path, openFlags, perm)
+			if err != nil {
+				return nil, fmt.Errorf("destination changed during open: %w", err)
+			}
 		}
 	}
 	if err != nil {
