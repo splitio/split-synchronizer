@@ -188,6 +188,41 @@ func TestValidateStoredCursorsSegments(t *testing.T) {
 	require.Error(t, validateCursors(t, db, 0, 0, map[string]int64{"seg": 12, "extra": 1}), "extra in manifest")
 }
 
+func TestValidateStoredCursorsUsesEffectiveSegmentCursor(t *testing.T) {
+	db := newCursorTestDB(t)
+	segments := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, segments.Restore(SegmentChangesItem{
+		Name:             "seg",
+		ChangeNumber:     3,
+		ServedTillCap:    nil,
+		HasServedTillCap: false,
+		Keys: map[string]SegmentKey{
+			"k": {Name: "k", ChangeNumber: 9, Removed: false},
+		},
+	}))
+
+	require.Error(t, validateCursors(t, db, 0, 0, map[string]int64{"seg": 3}), "raw cursor")
+	require.NoError(t, validateCursors(t, db, 0, 0, map[string]int64{"seg": 9}), "effective cursor")
+}
+
+func TestValidateStoredCursorsTrustsSegmentRestoreCap(t *testing.T) {
+	db := newCursorTestDB(t)
+	segments := NewSegmentChangesCollection(db, logging.NewLogger(nil))
+	restoreCap := int64(4)
+	require.NoError(t, segments.Restore(SegmentChangesItem{
+		Name:             "seg",
+		ChangeNumber:     4,
+		ServedTillCap:    &restoreCap,
+		HasServedTillCap: true,
+		Keys: map[string]SegmentKey{
+			"k": {Name: "k", ChangeNumber: 9, Removed: false},
+		},
+	}))
+
+	require.NoError(t, validateCursors(t, db, 0, 0, map[string]int64{"seg": 4}), "capped effective cursor")
+	require.Error(t, validateCursors(t, db, 0, 0, map[string]int64{"seg": 9}), "uncapped entity cursor")
+}
+
 func TestValidateStoredCursorsRejectsUnreadableSegmentRecords(t *testing.T) {
 	t.Run("undecodable", func(t *testing.T) {
 		db := newCursorTestDB(t)

@@ -2,7 +2,6 @@ package storage
 
 import (
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,12 +19,13 @@ import (
 
 type blockingUpdateDB struct {
 	persistent.DBWrapper
-	block       atomic.Bool
-	entered     chan struct{}
-	release     chan struct{}
-	err         error
-	releaseOnce sync.Once
-	enteredOnce sync.Once
+	block         atomic.Bool
+	entered       chan struct{}
+	updateEntered chan struct{}
+	release       chan struct{}
+	err           error
+	releaseOnce   sync.Once
+	enteredOnce   sync.Once
 }
 
 func (b *blockingUpdateDB) unblock() {
@@ -38,6 +38,12 @@ func (b *blockingUpdateDB) Update(fn func(*bolt.Tx) error) error {
 		<-b.release
 		if b.err != nil {
 			return b.err
+		}
+	}
+	if b.updateEntered != nil {
+		select {
+		case b.updateEntered <- struct{}{}:
+		default:
 		}
 	}
 	return b.DBWrapper.Update(fn)
@@ -95,8 +101,12 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		go func() {
 			updateDone <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "new-rb", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
 		}()
-		<-db.entered
 		defer db.unblock()
+		select {
+		case <-db.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not enter the database")
+		}
 
 		readDone := make(chan error, 1)
 		go func() {
@@ -128,8 +138,12 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		go func() {
 			updateDone <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "new-flag", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
 		}()
-		<-db.entered
 		defer db.unblock()
+		select {
+		case <-db.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not enter the database")
+		}
 
 		readDone := make(chan error, 1)
 		go func() {
@@ -178,9 +192,14 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		go func() {
 			writerA <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "a", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
 		}()
-		<-db.entered
 		defer db.unblock()
+		select {
+		case <-db.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not enter the database")
+		}
 		db.block.Store(false)
+		db.updateEntered = make(chan struct{}, 1)
 
 		writerB := make(chan error, 1)
 		writerBStarted := make(chan struct{})
@@ -188,16 +207,29 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 			close(writerBStarted)
 			writerB <- storage.UpdateCandidate([]dtos.SplitDTO{{Name: "b", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12)
 		}()
-		<-writerBStarted
-		runtime.Gosched()
 		select {
-		case err := <-writerB:
-			t.Fatalf("writer B completed while writer A held the write lock: %v", err)
-		default:
+		case <-writerBStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer B did not start")
+		}
+		select {
+		case <-db.updateEntered:
+			t.Fatal("writer B entered DB while writer A held the write lock")
+		case <-time.After(100 * time.Millisecond):
 		}
 		db.unblock()
-		require.NoError(t, <-writerA)
-		require.NoError(t, <-writerB)
+		select {
+		case err := <-writerA:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not finish")
+		}
+		select {
+		case err := <-writerB:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer B did not finish")
+		}
 
 		persisted := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
 		assert.Equal(t, int64(12), persisted.ChangeNumber())
@@ -239,8 +271,12 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		go func() {
 			replaceDone <- storage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "new-rb", ChangeNumber: 11, Status: "ACTIVE"}}, 11)
 		}()
-		<-db.entered
 		defer db.unblock()
+		select {
+		case <-db.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not enter the database")
+		}
 
 		readDone := make(chan error, 1)
 		go func() {
@@ -267,9 +303,14 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		go func() {
 			writerA <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 11, Status: "ACTIVE"}}, nil, 11)
 		}()
-		<-db.entered
 		defer db.unblock()
+		select {
+		case <-db.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not enter the database")
+		}
 		db.block.Store(false)
+		db.updateEntered = make(chan struct{}, 1)
 
 		writerB := make(chan error, 1)
 		writerBStarted := make(chan struct{})
@@ -277,16 +318,29 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 			close(writerBStarted)
 			writerB <- storage.Update([]dtos.RuleBasedSegmentDTO{{Name: "b", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12)
 		}()
-		<-writerBStarted
-		runtime.Gosched()
 		select {
-		case err := <-writerB:
-			t.Fatalf("writer B completed while writer A held the write lock: %v", err)
-		default:
+		case <-writerBStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer B did not start")
+		}
+		select {
+		case <-db.updateEntered:
+			t.Fatal("writer B entered DB while writer A held the write lock")
+		case <-time.After(100 * time.Millisecond):
 		}
 		db.unblock()
-		require.NoError(t, <-writerA)
-		require.NoError(t, <-writerB)
+		select {
+		case err := <-writerA:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not finish")
+		}
+		select {
+		case err := <-writerB:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer B did not finish")
+		}
 
 		persisted := persistent.NewRBChangesCollection(db, logging.NewLogger(nil))
 		assert.Equal(t, int64(12), persisted.ChangeNumber())
@@ -311,8 +365,12 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		go func() {
 			updateDone <- storage.Update("seg", set.NewSet("k2"), set.NewSet(), 11)
 		}()
-		<-db.entered
 		defer db.unblock()
+		select {
+		case <-db.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer A did not enter the database")
+		}
 
 		readDone := make(chan error, 1)
 		go func() {

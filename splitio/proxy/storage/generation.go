@@ -157,10 +157,17 @@ var ErrCandidatePersistenceUnchanged = errors.New("candidate persistence is unch
 
 var errCandidatePersistenceDiscarded = errors.New("candidate persistence is discarded")
 
+type destinationPersistence interface {
+	persistent.DBWrapper
+	Sync() error
+	Discard() error
+}
+
 // CandidatePersistence owns a private candidate database and copies it to a durable path on Commit.
 type CandidatePersistence struct {
-	candidate *persistent.BoltDBWrapper
-	discarded bool
+	candidate       *persistent.BoltDBWrapper
+	openDestination func(string) (destinationPersistence, error)
+	discarded       bool
 }
 
 // NewCandidatePersistence takes exclusive ownership of a complete private BoltInMemoryMode candidate.
@@ -439,10 +446,21 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return err
 	}
 
+	resolvedPath, err := resolveDestinationPath(exactBoltPath)
+	if err != nil {
+		return err
+	}
+	exactBoltPath = resolvedPath
 	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
 		return err
 	}
-	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
+	openDestination := func(path string) (destinationPersistence, error) {
+		return persistent.NewBoltWrapper(path, nil)
+	}
+	if c.openDestination != nil {
+		openDestination = c.openDestination
+	}
+	destination, err := openDestination(exactBoltPath)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}
@@ -557,6 +575,11 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 		return err
 	}
 
+	resolvedPath, err := resolveDestinationPath(exactBoltPath)
+	if err != nil {
+		return err
+	}
+	exactBoltPath = resolvedPath
 	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
 		return err
 	}
@@ -646,6 +669,15 @@ func (c *CandidatePersistence) validateCandidate() error {
 			})
 		})
 	})
+}
+
+// resolveDestinationPath keeps the Bolt open and parent-directory sync on the same resolved parent path.
+func resolveDestinationPath(path string) (string, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", fmt.Errorf("resolving destination parent directory: %w", err)
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
 }
 
 // rejectSymlinkDestination refuses a final-component symlink: Bolt would create the file in the link target's
