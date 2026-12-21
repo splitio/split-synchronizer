@@ -170,6 +170,13 @@ type CandidatePersistence struct {
 	discarded       bool
 }
 
+func (c *CandidatePersistence) open(path string) (destinationPersistence, error) {
+	if c.openDestination != nil {
+		return c.openDestination(path)
+	}
+	return persistent.NewBoltWrapper(path, &bolt.Options{OpenFile: openDestinationFile})
+}
+
 // NewCandidatePersistence takes exclusive ownership of a complete private BoltInMemoryMode candidate.
 func NewCandidatePersistence(candidate *persistent.BoltDBWrapper) (*CandidatePersistence, error) {
 	if candidate == nil {
@@ -454,13 +461,7 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
 		return err
 	}
-	openDestination := func(path string) (destinationPersistence, error) {
-		return persistent.NewBoltWrapper(path, nil)
-	}
-	if c.openDestination != nil {
-		openDestination = c.openDestination
-	}
-	destination, err := openDestination(exactBoltPath)
+	destination, err := c.open(exactBoltPath)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}
@@ -473,10 +474,9 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	}
 
 	previousManifest, manifestErr := ReadGenerationManifest(destination)
-	if manifestErr != nil && !errors.Is(manifestErr, ErrGenerationManifestMissing) {
-		return abandon(fmt.Errorf("reading destination generation manifest: %w", manifestErr))
-	}
-	if manifestErr == nil {
+	hasPreviousManifest := manifestErr == nil
+	switch {
+	case hasPreviousManifest:
 		if manifest.CellID != previousManifest.CellID || manifest.EnvironmentID != previousManifest.EnvironmentID {
 			return abandon(errors.New("destination holds a generation of a different cell or environment"))
 		}
@@ -486,6 +486,10 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		if manifest.Incarnation == previousManifest.Incarnation && manifest.Generation < previousManifest.Generation {
 			return abandon(fmt.Errorf("candidate generation %d is older than durable generation %d", manifest.Generation, previousManifest.Generation))
 		}
+	case errors.Is(manifestErr, ErrGenerationManifestMissing):
+		// A missing bucket denotes a fresh or legacy destination; every other read error is fatal.
+	default:
+		return abandon(fmt.Errorf("reading destination generation manifest: %w", manifestErr))
 	}
 	entitiesEqual := false
 	err = c.candidate.View(func(candidateTx *bolt.Tx) error {
@@ -498,8 +502,8 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if err != nil {
 		return abandon(err)
 	}
-	unchanged := manifestErr == nil && entitiesEqual && sameManifestState(previousManifest, manifest)
-	if manifestErr == nil && manifest.Incarnation == previousManifest.Incarnation && manifest.Generation == previousManifest.Generation && !unchanged {
+	unchanged := hasPreviousManifest && entitiesEqual && sameManifestState(previousManifest, manifest)
+	if hasPreviousManifest && manifest.Incarnation == previousManifest.Incarnation && manifest.Generation == previousManifest.Generation && !unchanged {
 		return abandon(fmt.Errorf("candidate diverges from durable generation %d", manifest.Generation))
 	}
 	if unchanged {
@@ -583,7 +587,7 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 	if err := rejectSymlinkDestination(exactBoltPath); err != nil {
 		return err
 	}
-	destination, err := persistent.NewBoltWrapper(exactBoltPath, nil)
+	destination, err := c.open(exactBoltPath)
 	if err != nil {
 		return fmt.Errorf("opening destination database: %w", err)
 	}

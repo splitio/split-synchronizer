@@ -1402,6 +1402,8 @@ func (c *cancelAfterContext) Err() error {
 }
 
 func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t *testing.T) {
+	var rolledBack, committedThenCancelled, succeeded int
+	var lastErr error
 	oldPath := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
 	oldContents := readBoltContents(t, oldPath)
 	newPath := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
@@ -1416,11 +1418,13 @@ func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t 
 		ctx := &cancelAfterContext{Context: context.Background(), limit: limit}
 
 		err := persistence.CommitIncremental(ctx, path, incrementalCommitManifest(7, 43))
+		lastErr = err
 		contents := readBoltContents(t, path)
 		flags := contents["flags"]["split-a"]
 		manifest := readCommittedManifest(t, path)
 		switch {
 		case err == nil:
+			succeeded++
 			require.Equal(t, "new", flags, "limit %d", limit)
 			require.Equal(t, uint64(7), manifest.Generation, "limit %d", limit)
 			require.Equal(t, newContents, contents, "limit %d: a completed commit must hold wholly new state", limit)
@@ -1428,9 +1432,11 @@ func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t 
 			require.ErrorIs(t, err, context.Canceled, "limit %d", limit)
 			switch flags {
 			case "current":
+				rolledBack++
 				require.Equal(t, uint64(6), manifest.Generation, "limit %d", limit)
 				require.Equal(t, oldContents, contents, "limit %d: a rolled back commit must hold wholly old state", limit)
 			case "new":
+				committedThenCancelled++
 				require.Equal(t, uint64(7), manifest.Generation, "limit %d", limit)
 				require.Equal(t, newContents, contents, "limit %d: a committed cancellation must hold wholly new state", limit)
 			default:
@@ -1441,6 +1447,10 @@ func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t 
 			require.Equal(t, oldContents, contents, "limit %d: cancellation before mutation must hold wholly old state", limit)
 		}
 	}
+	require.NotZero(t, rolledBack, "no limit rolled back a cancelled mutation")
+	require.NotZero(t, committedThenCancelled, "no limit committed before observing cancellation")
+	require.NotZero(t, succeeded, "limit range never let the commit finish")
+	require.NoError(t, lastErr, "the largest cancellation limit must complete successfully")
 }
 
 func TestCommitCancellationAtEveryCheckNeverCorruptsDestination(t *testing.T) {
@@ -1536,6 +1546,24 @@ func TestIncrementalCommitRejectsManifestBucketWithoutRecord(t *testing.T) {
 	assert.Equal(t, before, readBoltContents(t, path))
 }
 
+func TestDefaultDestinationOpenRejectsFinalSymlink(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("atomic no-follow open is implemented on Linux and macOS")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.db")
+	link := filepath.Join(dir, "cell.db")
+	require.NoError(t, os.Symlink(target, link))
+
+	destination, err := (&CandidatePersistence{}).open(link)
+	if err == nil {
+		require.NoError(t, destination.Discard())
+	}
+	require.Error(t, err, "the default Bolt open must not follow a final-component symlink")
+	_, statErr := os.Stat(target)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "the link target must not be created")
+}
+
 func TestCommitsRejectSymlinkDestination(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "data", "cell.db")
@@ -1550,7 +1578,7 @@ func TestCommitsRejectSymlinkDestination(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist, "the link target must not be created")
 }
 
-func TestIncrementalCommitResolvesDestinationParentBeforeOpen(t *testing.T) {
+func TestCommitsResolveDestinationParentBeforeOpen(t *testing.T) {
 	dir := t.TempDir()
 	realParent := filepath.Join(dir, "real")
 	require.NoError(t, os.Mkdir(realParent, 0o755))
@@ -1567,4 +1595,6 @@ func TestIncrementalCommitResolvesDestinationParentBeforeOpen(t *testing.T) {
 	}
 	require.NoError(t, persistence.CommitIncremental(context.Background(), filepath.Join(aliasParent, "cell.db"), incrementalCommitManifest(1, 43)))
 	assert.Equal(t, filepath.Join(resolvedRealParent, "cell.db"), openedPath)
+	require.NoError(t, persistence.Commit(context.Background(), filepath.Join(aliasParent, "full.db")))
+	assert.Equal(t, filepath.Join(resolvedRealParent, "full.db"), openedPath)
 }
