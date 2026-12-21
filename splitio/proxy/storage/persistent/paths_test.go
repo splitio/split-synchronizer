@@ -9,15 +9,7 @@ import (
 )
 
 func TestValidateUniqueCellPaths(t *testing.T) {
-	dir, err := os.MkdirTemp(mustWorkingDirectory(t), ".cell-paths-")
-	if err != nil {
-		t.Fatalf("create temporary path directory: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Errorf("remove temporary path directory: %v", err)
-		}
-	})
+	dir := t.TempDir()
 	existing := filepath.Join(dir, "existing.db")
 	initialDB, err := NewBoltWrapper(existing, nil)
 	if err != nil {
@@ -26,10 +18,8 @@ func TestValidateUniqueCellPaths(t *testing.T) {
 	if err = initialDB.Discard(); err != nil {
 		t.Fatalf("close existing db: %v", err)
 	}
-	relative, err := filepath.Rel(mustWorkingDirectory(t), existing)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(dir)
+	relative := "existing.db"
 	symlink := filepath.Join(dir, "symlink.db")
 	checkLinkSetup(t, os.Symlink(existing, symlink), "symlink")
 	hardlink := filepath.Join(dir, "hardlink.db")
@@ -101,15 +91,6 @@ func checkLinkSetup(t *testing.T, err error, kind string) {
 		t.Skipf("%s setup is not permitted or supported on this filesystem: %v", kind, err)
 	}
 	t.Fatalf("create %s: %v", kind, err)
-}
-
-func mustWorkingDirectory(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return dir
 }
 
 func TestValidateUniqueCellPathsRejectsInvalidPathsAndOpenAliases(t *testing.T) {

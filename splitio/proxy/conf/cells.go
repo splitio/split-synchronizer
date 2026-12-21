@@ -202,6 +202,9 @@ func validateMultiEnvironment(config *Main) error {
 		}
 		environmentIDs[cell.EnvironmentID] = struct{}{}
 		if cell.FlagSpecVersion == "" {
+			if specs.Match(config.FlagSpecVersion) == nil {
+				return fmt.Errorf("multi-environment ROOT flagSpecVersion is invalid: %q", config.FlagSpecVersion)
+			}
 			cell.FlagSpecVersion = config.FlagSpecVersion
 		}
 		if specs.Match(cell.FlagSpecVersion) == nil {

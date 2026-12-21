@@ -116,6 +116,10 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 		return common.NewInitError(err, common.ExitInvalidConfiguration)
 	}
 
+	if err := cfg.Server.Validate(); err != nil {
+		return common.NewInitError(err, common.ExitInvalidConfiguration)
+	}
+
 	if cfg.Offline {
 		return startOffline(logger, cfg)
 	}
@@ -425,7 +429,7 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 	// health monitors are only started after successful init (otherwise they'll fail if the app doesn't sync correctly within the
 	/// specified refresh period)
 	before := time.Now()
-	err = startBGSyncWithAdmission(ctx, syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), admission, func() {
+	err = startBGSyncWithAdmission(ctx, logger, syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), admission, func() {
 		bootReport.MarkInitialSyncComplete()
 		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
 		logger.Info("Synchronizer tasks started")
@@ -452,14 +456,17 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 			nil,
 		)
 	})
-	switch err {
-	case context.Canceled, context.DeadlineExceeded:
+	switch {
+	case err == nil:
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return common.NewInitError(fmt.Errorf("error starting synchronizer: %w", err), common.ExitTaskInitialization)
-	case errRetrying:
+	case errors.Is(err, errRetrying):
 		logger.Warning("Failed to perform initial sync with Split servers but continuing from snapshot. Will keep retrying in BG")
-	case errUnrecoverable:
+	case errors.Is(err, errUnrecoverable):
 		logger.Error("Initial synchronization failed. Either Split is unreachable or the SDK key is incorrect. Aborting execution.")
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
+	default:
+		return common.NewInitError(fmt.Errorf("error starting synchronizer: %w", err), common.ExitTaskInitialization)
 	}
 
 	rtm := common.NewRuntime(false, syncManager, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
@@ -771,11 +778,11 @@ func coldStartBackoff(attempt int) time.Duration {
 	return d
 }
 
-func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) error {
-	return startBGSyncWithAdmission(context.Background(), m, mstatus, haveLocalState, nil, onReady)
+func startBGSync(logger logging.LoggerInterface, m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) error {
+	return startBGSyncWithAdmission(context.Background(), logger, m, mstatus, haveLocalState, nil, onReady)
 }
 
-func startBGSyncWithAdmission(ctx context.Context, m synchronizer.Manager, mstatus chan int, haveLocalState bool, admission fetchAdmissionStarter, onReady func()) error {
+func startBGSyncWithAdmission(ctx context.Context, logger logging.LoggerInterface, m synchronizer.Manager, mstatus chan int, haveLocalState bool, admission fetchAdmissionStarter, onReady func()) error {
 	attemptInit := func() (bool, error) {
 		if admission == nil {
 			go m.Start()
@@ -824,6 +831,9 @@ func startBGSyncWithAdmission(ctx context.Context, m synchronizer.Manager, mstat
 		boff := backoff.New(2, 10*time.Minute)
 		for {
 			ready, attemptErr := attemptInit()
+			if attemptErr != nil {
+				logger.Error("Background synchronization retry stopped: ", attemptErr)
+			}
 			if attemptErr != nil || ready {
 				return
 			}

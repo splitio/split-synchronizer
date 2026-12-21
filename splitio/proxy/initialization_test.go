@@ -75,7 +75,7 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// No snapshot and error: the cold start makes coldStartMaxAttempts attempts before it is unrecoverable
 	complete := make(chan struct{}, 1)
 	sm.failAll = true
-	err := startBGSync(sm, sm.c, false, func() { complete <- struct{}{} })
+	err := startBGSync(logging.NewLogger(nil), sm, sm.c, false, func() { complete <- struct{}{} })
 	if err != errUnrecoverable {
 		t.Error("should be an unrecoverable error. Got: ", err)
 	}
@@ -93,7 +93,7 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// Snapshot and error
 	sm.failAll = false
 	atomic.StoreInt64(&sm.execCount, 0)
-	err = startBGSync(sm, sm.c, true, func() { complete <- struct{}{} })
+	err = startBGSync(logging.NewLogger(nil), sm, sm.c, true, func() { complete <- struct{}{} })
 	if err != errRetrying {
 		t.Error("should be a retrying error. Got: ", err)
 	}
@@ -1063,7 +1063,7 @@ func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
 	afterRestoreHook = func(*storage.ProxySplitStorageImpl) { afterRestoreCalls.Add(1) }
 	t.Cleanup(func() { afterRestoreHook = previousAfterRestoreHook })
 
-	// TestStartEnabledMultiEnvironment is not a substitute for these fail-closed side-effect assertions.
+	// The enabled multi-environment rejection test does not replace these fail-closed side-effect assertions.
 	// Zero calls through every early construction seam also proves that startup
 	// could not have spawned legacy runtime goroutines before rejecting.
 	err := start(&startTestLogger{}, cfg)

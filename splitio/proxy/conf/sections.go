@@ -3,6 +3,7 @@ package conf
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/conf"
@@ -57,40 +58,23 @@ type Initialization struct {
 
 // Server configuration options
 type Server struct {
-	ClientApikeys    []string `json:"apikeys" s-cli:"client-apikeys" s-def:"SDK_API_KEY" s-desc:"Apikeys that clients connecting to this proxy will use."`
-	Host             string   `json:"host" s-cli:"server-host" s-def:"0.0.0.0" s-desc:"Host/IP to start the proxy server on"`
-	Port             int64    `json:"port" s-cli:"server-port" s-def:"3000" s-desc:"Port to listten for incoming requests from SDKs"`
-	CacheSize        int64    `json:"httpCacheSize" s-cli:"http-cache-size" s-def:"1000000" s-desc:"How many responses to cache"`
-	MaxBodyBytes     int64    `json:"maxBodyBytes" s-cli:"server-max-body-bytes" s-def:"0" s-desc:"Maximum compressed request body bytes; zero is unlimited in legacy mode and defaults to 4194304 in multi-environment mode"`
-	MaxExpandedBytes int64    `json:"maxExpandedBytes" s-cli:"server-max-expanded-bytes" s-def:"0" s-desc:"Maximum expanded request body bytes; zero is unlimited in legacy mode and defaults to 16777216 in multi-environment mode"`
-	MaxBeaconItems   int64    `json:"maxBeaconItems" s-cli:"server-max-beacon-items" s-def:"0" s-desc:"Maximum beacon entries; zero is unlimited in legacy mode and defaults to 10000 in multi-environment mode"`
-	TLS              conf.TLS `json:"tls" s-nested:"true" s-cli-prefix:"server"`
+	ClientApikeys []string `json:"apikeys" s-cli:"client-apikeys" s-def:"SDK_API_KEY" s-desc:"Apikeys that clients connecting to this proxy will use."`
+	Host          string   `json:"host" s-cli:"server-host" s-def:"0.0.0.0" s-desc:"Host/IP to start the proxy server on"`
+	Port          int64    `json:"port" s-cli:"server-port" s-def:"3000" s-desc:"Port to listten for incoming requests from SDKs"`
+	CacheSize     int64    `json:"httpCacheSize" s-cli:"http-cache-size" s-def:"1000000" s-desc:"How many responses to cache"`
+	TLS           conf.TLS `json:"tls" s-nested:"true" s-cli-prefix:"server"`
 }
 
-// Validate rejects invalid HTTP cache and request-body boundaries. Zero values preserve legacy behavior.
+// maxHTTPCacheSize caps the number of cached responses, which bounds startup allocation.
+const maxHTTPCacheSize = 1 << 22
+
+// Validate rejects an HTTP cache size outside [0, maxHTTPCacheSize]. Zero means use the default.
 func (s *Server) Validate() error {
 	if s.CacheSize < 0 {
-		return errors.New("server.httpCacheSize must not be negative")
+		return fmt.Errorf("server.httpCacheSize must not be negative, got %d", s.CacheSize)
 	}
-	for _, limit := range []struct {
-		name  string
-		value int64
-	}{
-		{name: "maxBodyBytes", value: s.MaxBodyBytes},
-		{name: "maxExpandedBytes", value: s.MaxExpandedBytes},
-	} {
-		if limit.value < 0 {
-			return errors.New("server." + limit.name + " must not be negative")
-		}
-		if limit.value > 1<<40 {
-			return errors.New("server." + limit.name + " must not exceed 1 TiB")
-		}
-	}
-	if s.MaxBeaconItems < 0 {
-		return errors.New("server.maxBeaconItems must not be negative")
-	}
-	if s.MaxBeaconItems > int64(^uint(0)>>1) {
-		return errors.New("server.maxBeaconItems exceeds the platform int range")
+	if s.CacheSize > maxHTTPCacheSize {
+		return fmt.Errorf("server.httpCacheSize must not exceed %d, got %d", maxHTTPCacheSize, s.CacheSize)
 	}
 	return nil
 }

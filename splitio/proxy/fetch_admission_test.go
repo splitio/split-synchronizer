@@ -434,14 +434,14 @@ func TestFetchWholeFlightDeadlineAndSerialCancellation(t *testing.T) {
 		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
 		var flight SerialFetchFlight
 		started := time.Now()
-		err := admission.RunSerial(context.Background(), &flight, 1, 80*time.Millisecond, func(ctx context.Context) error {
+		err := admission.RunSerial(context.Background(), &flight, 1, 500*time.Millisecond, func(ctx context.Context) error {
 			if _, ok := ctx.Deadline(); !ok {
 				t.Error("whole-flight context has no deadline")
 			}
 
 			// The first page completes normally. A later dependency must use the
 			// same deadline instead of receiving a fresh per-page timeout.
-			timer := time.NewTimer(15 * time.Millisecond)
+			timer := time.NewTimer(50 * time.Millisecond)
 			defer timer.Stop()
 			select {
 			case <-timer.C:

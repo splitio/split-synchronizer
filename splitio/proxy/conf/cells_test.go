@@ -287,6 +287,14 @@ func TestMultiEnvironmentConfigCellIdentityAndSelectionValidation(t *testing.T) 
 		{name: "reference too long", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = strings.Repeat("a", 65) }, want: "reference"},
 		{name: "process snapshot", mutate: func(m *Main) { m.Initialization.Snapshot = "shared.snapshot" }, want: "snapshotPath"},
 		{name: "unsupported cell spec", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSpecVersion = "9.9" }, want: "flagSpecVersion"},
+		{name: "empty root spec inherited by cell", mutate: func(m *Main) {
+			m.FlagSpecVersion = ""
+			m.MultiEnvironment.Cells[0].FlagSpecVersion = ""
+		}, want: "ROOT flagSpecVersion is invalid"},
+		{name: "unsupported root spec inherited by cell", mutate: func(m *Main) {
+			m.FlagSpecVersion = "9.9"
+			m.MultiEnvironment.Cells[0].FlagSpecVersion = ""
+		}, want: "ROOT flagSpecVersion is invalid"},
 		{name: "invalid cell flag set", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"not a flag set"} }, want: "flagSetsFilter"},
 		{name: "process bytes above absolute bound", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 1<<40 + 1 }, want: "multi-environment resources.maxProcessBytes must not exceed 1 TiB"},
 		{name: "cell bytes above absolute bound", mutate: func(m *Main) {
