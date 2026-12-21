@@ -308,8 +308,8 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 	})
 
 	// Owner decision 2026-12-21: startOffline has no context or admission seam, so offline
-	// asserts cache size and zero admissions only. Offline cancellation and exactly-once
-	// cleanup are deferred to FME-22954.
+	// asserts cache size and zero admissions only.
+	// Offline cancellation and exactly-once cleanup are outside FME-22953 scope.
 	t.Run("offline", func(t *testing.T) {
 		cfg := startTestConfig(t, closedCloudURL(t), "legacy-offline-admission")
 		cfg.Apikey = ""
@@ -645,8 +645,44 @@ func TestMaskAdminConfigSecrets(t *testing.T) {
 	live.Integrations.Slack.Webhook = "https://hooks.slack.com/services/T000/B000/placeholder-token"
 	live.Integrations.Slack.Channel = "#alerts"
 
+	live.MultiEnvironment = pconf.MultiEnvironment{
+		Enabled: false,
+		Cells: []pconf.CellConfig{{
+			Reference: "cell-a", UpstreamAPIKey: "upstream-secret",
+			Redis: json.RawMessage(`{"connection":{"password":"cell-redis-secret"}}`),
+		}},
+		Credentials: []pconf.CredentialBinding{{
+			Credential: "downstream-secret", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK},
+		}},
+	}
+
 	cfgForAdmin := *live
 	maskAdminConfigSecrets(&cfgForAdmin)
+
+	reported, err := json.Marshal(cfgForAdmin)
+	if err != nil {
+		t.Fatalf("marshal admin config: %v", err)
+	}
+	for _, secret := range []string{"upstream-secret", "downstream-secret", "cell-redis-secret"} {
+		if strings.Contains(string(reported), secret) {
+			t.Errorf("admin config JSON contains secret %q: %s", secret, reported)
+		}
+	}
+	var decoded struct {
+		MultiEnvironment pconf.MultiEnvironment `json:"multiEnvironment"`
+	}
+	if err := json.Unmarshal(reported, &decoded); err != nil {
+		t.Fatalf("decode admin config: %v", err)
+	}
+	cell := decoded.MultiEnvironment.Cells[0]
+	if cell.UpstreamAPIKey != maskedSecret || cell.Redis != nil || decoded.MultiEnvironment.Credentials[0].Credential != maskedSecret {
+		t.Fatalf("multi-environment admin JSON was not masked: %+v", decoded.MultiEnvironment)
+	}
+	if live.MultiEnvironment.Cells[0].UpstreamAPIKey != "upstream-secret" ||
+		live.MultiEnvironment.Credentials[0].Credential != "downstream-secret" ||
+		string(live.MultiEnvironment.Cells[0].Redis) != `{"connection":{"password":"cell-redis-secret"}}` {
+		t.Fatal("live multi-environment config was mutated")
+	}
 
 	conn := cfgForAdmin.Storage.Redis.Connection
 	if conn.Username != maskedSecret || conn.Pass != maskedSecret || conn.TLSClientKey != maskedSecret {
@@ -1378,14 +1414,14 @@ func TestStartRejectsInvalidMultiEnvironmentWithoutSideEffects(t *testing.T) {
 	}
 }
 
-// Redis empty and cloud down with no snapshot file: Start returns an InitError with ExitTaskInitialization.
 func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
 	cfg, cellsDir := startMultiEnvironmentRejectionConfig(t, "t69")
-	// Revision 14 continues to defer listener, runtime and worker entry-point
-	// observation. This test uses only existing construction seams and residual state.
+	// Listener, runtime and worker entry-point observation is outside FME-22953 scope.
+	// This test uses only existing construction seams and residual state.
 	runStartupRejection(t, cfg, cellsDir, "multi-environment startup is not wired in this version")
 }
 
+// Redis empty and cloud down with no snapshot file: Start returns an InitError with ExitTaskInitialization.
 func TestStartEmptyRedisCloudDownNoSnapshotFails(t *testing.T) {
 	startRequireRedis(t)
 	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))

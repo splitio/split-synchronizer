@@ -11,6 +11,7 @@
 - Documented: flags deleted after a newer snapshot loads can still be served by SDKs that keep an older local cache. Restart SDKs or clear their cache after loading a new snapshot.
 - Documented: the -flag-sets-filter option and CLI values that equal a default are ignored in some cases. Use the JSON config file to set them.
 - Documented: offline mode and treatment overrides run without a persisted cache. Overrides never enter snapshots or snapshot exports.
+- Proxy now honors the httpCacheSize configuration key and -http-cache-size CLI flag. Startup rejects values outside [0,4194304]. The default remains 1000000 cached responses; 0 selects the default.
 - Fixed vulnerabilities:
    - Updated golang builder image to 1.26.9-trixie, resolving CVE-2026-78667, CVE-2026-78669, CVE-2026-97031 (stdlib)
    - Updated golang.org/x/net to v0.60.0, resolving CVE-2026-78669

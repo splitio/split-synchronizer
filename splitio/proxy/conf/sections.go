@@ -166,11 +166,11 @@ func ValidRouteScopes() []string {
 
 // MultiEnvironment configuration options
 type MultiEnvironment struct {
-	Enabled         bool                `json:"enabled" s-cli:"multi-environment-enabled" s-def:"false" s-desc:"Serve multiple environments (cells) from this proxy, each with its own upstream API key and storage, selected by downstream credential"`
+	Enabled         bool                `json:"enabled" s-cli:"multi-environment-enabled" s-def:"false" s-desc:"Serve multiple environments (cells) from this proxy, each with its own upstream API key and storage, selected by downstream credential (not yet supported; startup rejects enabled)"`
 	Cells           []CellConfig        `json:"cells"`
-	CellsJSON       string              `json:"-" s-cli:"multi-environment-cells-json" s-def:"" s-desc:"JSON array of multi-environment cells, including upstream API keys; visible in process listings, so prefer the config file"`
+	CellsJSON       string              `json:"-" s-cli:"multi-environment-cells-json" s-def:"" s-desc:"JSON array of multi-environment cells, including upstream API keys; visible in process listings, so prefer the config file (not yet supported; startup rejects enabled)"`
 	Credentials     []CredentialBinding `json:"credentials"`
-	CredentialsJSON string              `json:"-" s-cli:"multi-environment-credentials-json" s-def:"" s-desc:"JSON array of credential bindings, including credentials; visible in process listings, so prefer the config file"`
+	CredentialsJSON string              `json:"-" s-cli:"multi-environment-credentials-json" s-def:"" s-desc:"JSON array of credential bindings, including credentials; visible in process listings, so prefer the config file (not yet supported; startup rejects enabled)"`
 	Resources       ResourceConfig      `json:"resources" s-nested:"true"`
 }
 
@@ -187,11 +187,32 @@ type CellConfig struct {
 	Redis           json.RawMessage `json:"redis,omitempty"`
 }
 
+// MarshalJSON masks upstream credentials and omits reserved per-cell Redis configuration.
+func (c CellConfig) MarshalJSON() ([]byte, error) {
+	type cellConfigJSON CellConfig
+	masked := cellConfigJSON(c)
+	if masked.UpstreamAPIKey != "" {
+		masked.UpstreamAPIKey = "********"
+	}
+	masked.Redis = nil
+	return json.Marshal(masked)
+}
+
 // CredentialBinding maps a downstream credential to an opaque cell reference and route scopes
 type CredentialBinding struct {
 	Credential    string   `json:"credential"`
 	CellReference string   `json:"cellReference"`
 	Scopes        []string `json:"scopes"`
+}
+
+// MarshalJSON masks downstream credentials.
+func (c CredentialBinding) MarshalJSON() ([]byte, error) {
+	type credentialBindingJSON CredentialBinding
+	masked := credentialBindingJSON(c)
+	if masked.Credential != "" {
+		masked.Credential = "********"
+	}
+	return json.Marshal(masked)
 }
 
 // ResourceConfig configures shared multi-environment resource limits

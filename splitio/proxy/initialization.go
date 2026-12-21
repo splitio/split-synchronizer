@@ -454,8 +454,6 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 	})
 	switch {
 	case err == nil:
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return common.NewInitError(fmt.Errorf("error starting synchronizer: %w", err), common.ExitTaskInitialization)
 	case errors.Is(err, errRetrying):
 		logger.Warning("Failed to perform initial sync with Split servers but continuing from snapshot. Will keep retrying in BG")
 	case errors.Is(err, errUnrecoverable):
