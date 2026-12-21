@@ -58,7 +58,8 @@ type DBWrapper interface {
 
 // BoltDBWrapper is a boltdb-based implmentation of a persistent storage wrapper
 type BoltDBWrapper struct {
-	wrapped   *bolt.DB
+	wrapped *bolt.DB
+	// close injects failures for cursor rollback and ambiguous-close tests; nil falls back to wrapped.Close.
 	close     func() error
 	path      string
 	canonical string
@@ -764,7 +765,6 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 	if err != nil {
 		return nil, fmt.Errorf("error opening db: %w", err)
 	}
-	wrapper.close = wrapper.wrapped.Close
 	info, err = os.Stat(dbpath)
 	if err != nil {
 		_ = wrapper.wrapped.Close()

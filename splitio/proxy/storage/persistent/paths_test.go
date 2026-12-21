@@ -21,28 +21,35 @@ func TestValidateUniqueCellPaths(t *testing.T) {
 	t.Chdir(dir)
 	relative := "existing.db"
 	symlink := filepath.Join(dir, "symlink.db")
-	checkLinkSetup(t, os.Symlink(existing, symlink), "symlink")
 	hardlink := filepath.Join(dir, "hardlink.db")
-	checkLinkSetup(t, os.Link(existing, hardlink), "hardlink")
 	missing := filepath.Join(dir, "missing.db")
 	dangling := filepath.Join(dir, "dangling.db")
-	checkLinkSetup(t, os.Symlink(missing, dangling), "dangling symlink")
 
 	tests := []struct {
 		name    string
 		paths   map[string]string
 		wantErr string
+		setup   func(*testing.T)
 	}{
 		{name: "duplicate", paths: map[string]string{"a": existing, "b": existing}, wantErr: "alias the same database"},
 		{name: "relative absolute", paths: map[string]string{"a": existing, "b": relative}, wantErr: "alias the same database"},
 		{name: "cleaned", paths: map[string]string{"a": existing, "b": dir + string(filepath.Separator) + "." + string(filepath.Separator) + "existing.db"}, wantErr: "alias the same database"},
-		{name: "symlink", paths: map[string]string{"a": existing, "b": symlink}, wantErr: "alias the same database"},
-		{name: "hardlink", paths: map[string]string{"a": existing, "b": hardlink}, wantErr: "alias the same database"},
+		{name: "symlink", paths: map[string]string{"a": existing, "b": symlink}, wantErr: "alias the same database", setup: func(t *testing.T) {
+			checkLinkSetup(t, os.Symlink(existing, symlink), "symlink")
+		}},
+		{name: "hardlink", paths: map[string]string{"a": existing, "b": hardlink}, wantErr: "alias the same database", setup: func(t *testing.T) {
+			checkLinkSetup(t, os.Link(existing, hardlink), "hardlink")
+		}},
 		{name: "nonexistent target alias", paths: map[string]string{"a": missing, "b": dir + string(filepath.Separator) + string(filepath.Separator) + "missing.db"}, wantErr: "alias the same database"},
-		{name: "dangling symlink", paths: map[string]string{"a": dangling}, wantErr: "unresolved database symlink"},
+		{name: "dangling symlink", paths: map[string]string{"a": dangling}, wantErr: "unresolved database symlink", setup: func(t *testing.T) {
+			checkLinkSetup(t, os.Symlink(missing, dangling), "dangling symlink")
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.setup != nil {
+				test.setup(t)
+			}
 			if err := ValidateUniqueCellPaths(test.paths); err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("path validation error = %v, want substring %q", err, test.wantErr)
 			}

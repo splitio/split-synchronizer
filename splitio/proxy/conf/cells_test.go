@@ -310,11 +310,11 @@ func TestMultiEnvironmentConfigCellIdentityAndSelectionValidation(t *testing.T) 
 		want   string
 	}{
 		{name: "missing environment", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].EnvironmentID = "" }, want: "environment ID"},
-		{name: "duplicate environment", mutate: func(m *Main) { m.MultiEnvironment.Cells[1].EnvironmentID = "environment-a" }, want: "duplicates"},
-		{name: "reference starts with punctuation", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = ".cell-a" }, want: "reference"},
-		{name: "reference has slash", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = "cell/a" }, want: "reference"},
-		{name: "reference has colon", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = "cell:a" }, want: "reference"},
-		{name: "reference too long", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = strings.Repeat("a", 65) }, want: "reference"},
+		{name: "duplicate environment", mutate: func(m *Main) { m.MultiEnvironment.Cells[1].EnvironmentID = "environment-a" }, want: "duplicates another cell's environment ID"},
+		{name: "reference starts with punctuation", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = ".cell-a" }, want: "reference must match"},
+		{name: "reference has slash", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = "cell/a" }, want: "reference must match"},
+		{name: "reference has colon", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = "cell:a" }, want: "reference must match"},
+		{name: "reference too long", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Reference = strings.Repeat("a", 65) }, want: "reference must match"},
 		{name: "process snapshot", mutate: func(m *Main) { m.Initialization.Snapshot = "shared.snapshot" }, want: "snapshotPath"},
 		{name: "unsupported cell spec", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSpecVersion = "9.9" }, want: "flagSpecVersion"},
 		{name: "empty root spec inherited by cell", mutate: func(m *Main) {
@@ -325,7 +325,7 @@ func TestMultiEnvironmentConfigCellIdentityAndSelectionValidation(t *testing.T) 
 			m.FlagSpecVersion = "9.9"
 			m.MultiEnvironment.Cells[0].FlagSpecVersion = ""
 		}, want: "ROOT flagSpecVersion is invalid"},
-		{name: "invalid cell flag set", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"not a flag set"} }, want: "flagSetsFilter"},
+		{name: "invalid cell flag set", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"not a flag set"} }, want: "has invalid flagSetsFilter"},
 		{name: "process bytes above absolute bound", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 1<<40 + 1 }, want: "multi-environment resources.maxProcessBytes must not exceed 1 TiB"},
 		{name: "cell bytes above absolute bound", mutate: func(m *Main) {
 			m.MultiEnvironment.Resources.MaxProcessBytes = 1 << 40

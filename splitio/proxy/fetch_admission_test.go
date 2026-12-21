@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +24,55 @@ func newTestAdmission(t *testing.T, resources conf.ResourceConfig) *FetchAdmissi
 		t.Fatalf("NewFetchAdmission returned an error: %v", err)
 	}
 	return admission
+}
+
+func queuedSerialFlightWaiters() int {
+	buffer := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buffer, true)
+		if n == len(buffer) {
+			buffer = make([]byte, 2*len(buffer))
+			continue
+		}
+		waiters := 0
+		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
+			header, _, _ := strings.Cut(stack, "\n")
+			if strings.Contains(header, "[select]") && strings.Contains(stack, "(*SerialFetchFlight).acquire") {
+				waiters++
+			}
+		}
+		return waiters
+	}
+}
+
+func requireAdditionalQueuedWaiter(t *testing.T, baseline int, observe func() int, wait string) {
+	t.Helper()
+	const maxQueueProbes = 100
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for attempt := 0; attempt < maxQueueProbes; attempt++ {
+		if got := observe(); got > baseline {
+			return
+		}
+		runtime.Gosched()
+		select {
+		case <-deadline.C:
+			t.Fatalf("%s was not queued before cancellation", wait)
+		default:
+		}
+	}
+	t.Fatalf("%s was not queued after %d scheduler yields; queued waiters = %d, baseline = %d", wait, maxQueueProbes, observe(), baseline)
+}
+
+func waitForAdmissionError(t *testing.T, result <-chan error, operation string) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not return within 5 seconds", operation)
+		return nil
+	}
 }
 
 func TestWeightedAdmission(t *testing.T) {
@@ -95,13 +146,16 @@ func TestWeightedAdmission(t *testing.T) {
 		defer release()
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		result := make(chan error, 1)
+		queuedBefore := queuedFetchAdmissionWaiters()
 		go func() {
 			_, err := admission.Acquire(ctx, 1)
 			result <- err
 		}()
+		requireAdditionalQueuedWaiter(t, queuedBefore, queuedFetchAdmissionWaiters, "weighted Acquire")
 		cancel()
-		if err := <-result; !errors.Is(err, context.Canceled) {
+		if err := waitForAdmissionError(t, result, "waiting acquire"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("waiting acquire error = %v, want context canceled", err)
 		}
 	})
@@ -323,11 +377,13 @@ func TestFetchAdmissionAndJitter(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		result := make(chan error, 1)
+		queuedBefore := queuedFetchAdmissionWaiters()
 		go func() {
 			result <- admission.Go(ctx, 1, func(context.Context) { calls.Add(1) })
 		}()
+		requireAdditionalQueuedWaiter(t, queuedBefore, queuedFetchAdmissionWaiters, "weighted Go acquisition")
 		cancel()
-		if err := <-result; !errors.Is(err, context.Canceled) {
+		if err := waitForAdmissionError(t, result, "canceled acquisition"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled acquisition error = %v, want context canceled", err)
 		}
 		if got := calls.Load(); got != 0 {
@@ -477,29 +533,47 @@ func TestFetchWholeFlightDeadlineAndSerialCancellation(t *testing.T) {
 		finishFirst := make(chan struct{})
 		firstDone := make(chan error, 1)
 		go func() {
-			firstDone <- admission.RunSerial(context.Background(), &flight, 1, time.Second, func(context.Context) error {
+			firstDone <- admission.RunSerial(context.Background(), &flight, 1, time.Second, func(flightCtx context.Context) error {
 				close(firstStarted)
-				<-finishFirst
-				return nil
+				select {
+				case <-finishFirst:
+					return nil
+				case <-flightCtx.Done():
+					return flightCtx.Err()
+				}
 			})
 		}()
-		<-firstStarted
+		select {
+		case <-firstStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first serial flight did not start within 5 seconds")
+		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		firstReleased := false
+		defer func() {
+			cancel()
+			if !firstReleased {
+				close(finishFirst)
+			}
+		}()
 		var laterCalls atomic.Int32
 		laterDone := make(chan error, 1)
+		queuedBefore := queuedSerialFlightWaiters()
 		go func() {
 			laterDone <- admission.RunSerial(ctx, &flight, 1, time.Second, func(context.Context) error {
 				laterCalls.Add(1)
 				return nil
 			})
 		}()
+		requireAdditionalQueuedWaiter(t, queuedBefore, queuedSerialFlightWaiters, "serial flight acquisition")
 		cancel()
-		if err := <-laterDone; !errors.Is(err, context.Canceled) {
+		if err := waitForAdmissionError(t, laterDone, "cancelled serial wait"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled serial wait error = %v, want context canceled", err)
 		}
 		close(finishFirst)
-		if err := <-firstDone; err != nil {
+		firstReleased = true
+		if err := waitForAdmissionError(t, firstDone, "first serial flight"); err != nil {
 			t.Fatalf("first flight failed: %v", err)
 		}
 		if got := laterCalls.Load(); got != 0 {

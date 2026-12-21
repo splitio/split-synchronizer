@@ -1301,6 +1301,41 @@ func assertStartupCredentialsMasked(t *testing.T, cfg *pconf.Main, err error, lo
 	}
 }
 
+const startupRejectionGoroutineChildEnv = "SPLIT_PROXY_START_REJECTION_GOROUTINE_CHILD"
+
+func runStartupRejectionGoroutineIsolation(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), startupRejectionGoroutineChildEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("goroutine-isolated rejection timed out: %v\n%s", ctx.Err(), out)
+	}
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("goroutine-isolated rejection failed: %v\n%s", err, out)
+	}
+}
+
+func runStartupRejectionGoroutineChild(t *testing.T, cfg *pconf.Main, expectError func() string) {
+	t.Helper()
+	logger := &startTestLogger{}
+	goroutinesBefore := runtime.NumGoroutine()
+	err := start(logger, cfg)
+	goroutinesAfter := runtime.NumGoroutine()
+	if err == nil {
+		t.Fatal("multi-environment startup must reject the supplied configuration")
+	}
+	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
+	if wantErr := expectError(); !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("start error = %q, want validation diagnostic %q", err, wantErr)
+	}
+	if goroutinesAfter > goroutinesBefore {
+		t.Errorf("goroutines after rejection = %d, before = %d; want no startup goroutine growth", goroutinesAfter, goroutinesBefore)
+	}
+}
+
 func runStartupRejection(t *testing.T, cfg *pconf.Main, cellsDir string, wantErr string) {
 	t.Helper()
 	runStartupRejectionWithExpectation(t, cfg, cellsDir, func() string { return wantErr })
@@ -1308,9 +1343,13 @@ func runStartupRejection(t *testing.T, cfg *pconf.Main, cellsDir string, wantErr
 
 func runStartupRejectionWithExpectation(t *testing.T, cfg *pconf.Main, cellsDir string, expectError func() string) {
 	t.Helper()
+	if os.Getenv(startupRejectionGoroutineChildEnv) == t.Name() {
+		runStartupRejectionGoroutineChild(t, cfg, expectError)
+		return
+	}
+	runStartupRejectionGoroutineIsolation(t)
 	observed := observeStartupRejection(t)
 	logger := &startTestLogger{}
-	goroutinesBefore := runtime.NumGoroutine()
 	err := start(logger, cfg)
 
 	if err == nil {
@@ -1319,7 +1358,6 @@ func runStartupRejectionWithExpectation(t *testing.T, cfg *pconf.Main, cellsDir 
 	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
 	assertStartupCredentialsMasked(t, cfg, err, logger)
 	wantErr := expectError()
-	goroutinesAfter := runtime.NumGoroutine()
 	if !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("start error = %q, want validation diagnostic %q", err, wantErr)
 	}
@@ -1335,10 +1373,6 @@ func runStartupRejectionWithExpectation(t *testing.T, cfg *pconf.Main, cellsDir 
 			t.Errorf("%s calls on the rejection path = %d, want zero", name, calls)
 		}
 	}
-	if goroutinesAfter > goroutinesBefore {
-		t.Errorf("goroutines after rejection = %d, before = %d; want no startup goroutine growth", goroutinesAfter, goroutinesBefore)
-	}
-
 	rootEntries, readErr := os.ReadDir(filepath.Dir(cellsDir))
 	if readErr != nil {
 		t.Fatalf("read rejected startup root: %v", readErr)
