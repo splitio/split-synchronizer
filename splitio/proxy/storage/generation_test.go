@@ -1546,14 +1546,63 @@ func TestIncrementalCommitRejectsManifestBucketWithoutRecord(t *testing.T) {
 	assert.Equal(t, before, readBoltContents(t, path))
 }
 
-func TestDefaultDestinationOpenRejectsFinalSymlink(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("atomic no-follow open is implemented on Linux and macOS")
+func requireGenerationTestSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink capability is unavailable: %v", err)
+		}
+		require.NoError(t, err)
 	}
+}
+
+func TestVerifyOpenedDestinationChecksPathIdentity(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.db")
+	other := filepath.Join(dir, "other.db")
+	require.NoError(t, os.WriteFile(target, []byte("target"), 0o600))
+	require.NoError(t, os.WriteFile(other, []byte("other"), 0o600))
+	file, err := os.Open(target)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+
+	require.NoError(t, verifyOpenedDestination(target, file))
+	require.Error(t, verifyOpenedDestination(other, file), "a different regular file must fail the identity check")
+	link := filepath.Join(dir, "cell.db")
+	requireGenerationTestSymlink(t, target, link)
+	require.Error(t, verifyOpenedDestination(link, file), "the recheck must use Lstat and reject a final symlink")
+}
+
+func TestDestinationOpenRecheckCreatesRegularFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cell.db")
+	file, err := openDestinationFileWithRecheck(path, os.O_RDWR|os.O_CREATE, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	file, err = openDestinationFileWithRecheck(path, os.O_RDWR|os.O_CREATE, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+}
+
+func TestDestinationOpenRecheckRejectsFinalSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.db")
 	link := filepath.Join(dir, "cell.db")
-	require.NoError(t, os.Symlink(target, link))
+	requireGenerationTestSymlink(t, target, link)
+
+	file, err := openDestinationFileWithRecheck(link, os.O_RDWR|os.O_CREATE, 0o600)
+	if err == nil {
+		require.NoError(t, file.Close())
+	}
+	require.Error(t, err)
+	_, statErr := os.Stat(target)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "the link target must not be created")
+}
+
+func TestDefaultDestinationOpenRejectsFinalSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.db")
+	link := filepath.Join(dir, "cell.db")
+	requireGenerationTestSymlink(t, target, link)
 
 	destination, err := (&CandidatePersistence{}).open(link)
 	if err == nil {
@@ -1569,7 +1618,7 @@ func TestCommitsRejectSymlinkDestination(t *testing.T) {
 	target := filepath.Join(dir, "data", "cell.db")
 	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
 	link := filepath.Join(dir, "cell.db")
-	require.NoError(t, os.Symlink(target, link))
+	requireGenerationTestSymlink(t, target, link)
 
 	persistence, _ := newIncrementalCommitCandidate(t, "next", "43")
 	require.Error(t, persistence.CommitIncremental(context.Background(), link, incrementalCommitManifest(1, 43)))
@@ -1583,7 +1632,7 @@ func TestCommitsResolveDestinationParentBeforeOpen(t *testing.T) {
 	realParent := filepath.Join(dir, "real")
 	require.NoError(t, os.Mkdir(realParent, 0o755))
 	aliasParent := filepath.Join(dir, "alias")
-	require.NoError(t, os.Symlink(realParent, aliasParent))
+	requireGenerationTestSymlink(t, realParent, aliasParent)
 	resolvedRealParent, err := filepath.EvalSymlinks(realParent)
 	require.NoError(t, err)
 

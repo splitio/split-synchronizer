@@ -700,6 +700,37 @@ func rejectSymlinkDestination(path string) error {
 	return nil
 }
 
+// openDestinationFileWithRecheck avoids following a dangling symlink during creation, then verifies the opened handle.
+func openDestinationFileWithRecheck(path string, flag int, perm os.FileMode) (*os.File, error) {
+	file, err := os.OpenFile(path, flag&^os.O_CREATE, perm)
+	if errors.Is(err, os.ErrNotExist) && flag&os.O_CREATE != 0 {
+		file, err = os.OpenFile(path, flag|os.O_EXCL, perm)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOpenedDestination(path, file); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
+}
+
+// verifyOpenedDestination compares the opened handle with the final directory entry without following symlinks.
+func verifyOpenedDestination(path string, file *os.File) error {
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stating opened destination database: %w", err)
+	}
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("rechecking destination path: %w", err)
+	}
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(openedInfo, pathInfo) {
+		return errors.New("destination database path is a symlink or changed identity during open")
+	}
+	return nil
+}
+
 func syncParentDirectory(path string) error {
 	directory, err := os.Open(filepath.Dir(path))
 	if err != nil {

@@ -4,7 +4,7 @@ package storage
 
 import "os"
 
-// openDestinationFile retains the resolved-parent and Lstat checks outside the Linux and macOS implementations.
+// openDestinationFile verifies that the opened handle still matches the destination directory entry.
 func openDestinationFile(path string, flag int, perm os.FileMode) (*os.File, error) {
-	return os.OpenFile(path, flag, perm)
+	return openDestinationFileWithRecheck(path, flag, perm)
 }
