@@ -161,6 +161,28 @@ func TestInitializationDefaultTimeout(t *testing.T) {
 	}
 }
 
+func TestServerValidateHTTPCacheSize(t *testing.T) {
+	tests := []struct {
+		name    string
+		size    int64
+		wantErr bool
+	}{
+		{name: "negative", size: -1, wantErr: true},
+		{name: "zero uses default", size: 0, wantErr: false},
+		{name: "max", size: maxHTTPCacheSize, wantErr: false},
+		{name: "max plus one", size: maxHTTPCacheSize + 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{CacheSize: tt.size}
+			err := s.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Validate() with CacheSize=%d: err = %v, wantErr %v", tt.size, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestMultiEnvironmentPlatformBounds(t *testing.T) {
 	maxInt := int64(^uint(0) >> 1)
 	maxTimeoutSeconds := int64(math.MaxInt64) / int64(time.Second)

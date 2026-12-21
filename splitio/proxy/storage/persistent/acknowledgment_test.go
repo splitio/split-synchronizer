@@ -2,6 +2,7 @@ package persistent
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,12 +17,26 @@ import (
 // failingBoltWrapper injects Update failures while delegating reads and successful writes to the real Bolt wrapper
 type failingBoltWrapper struct {
 	*BoltDBWrapper
-	failUpdates bool
+	failUpdates     bool
+	updateErr       error
+	failAfterUpdate bool
 }
 
 func (w *failingBoltWrapper) Update(f func(tx *bolt.Tx) error) error {
 	if w.failUpdates {
-		return errors.New("injected bolt update failure")
+		failure := w.updateErr
+		if failure == nil {
+			failure = errors.New("injected bolt update failure")
+		}
+		if !w.failAfterUpdate {
+			return failure
+		}
+		return w.BoltDBWrapper.Update(func(tx *bolt.Tx) error {
+			if err := f(tx); err != nil {
+				return err
+			}
+			return failure
+		})
 	}
 	return w.BoltDBWrapper.Update(f)
 }
@@ -287,6 +302,52 @@ func TestPersistenceAcknowledgmentAndCursorAtomicity(t *testing.T) {
 		assert.NotContains(t, afterFailure.Keys, "k3")
 		assert.False(t, afterFailure.Keys["k1"].Removed)
 		assert.Equal(t, int64(7), NewSegmentChangesCollection(wrapper, logging.NewLogger(nil)).ChangeNumber("s1"))
+	})
+
+	t.Run("regular segment pre-write and late combined-record failures preserve durable state", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			failAfterUpdate bool
+		}{
+			{name: "pre-write fault"},
+			{name: "late durable-write fault", failAfterUpdate: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "segments.db")
+				db, err := NewBoltWrapper(path, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = db.Discard() })
+				wrapper := &failingBoltWrapper{BoltDBWrapper: db}
+				segments := NewSegmentChangesCollection(wrapper, logging.NewLogger(nil))
+				require.NoError(t, segments.Update("s1", set.NewSet("k1", "k2"), set.NewSet(), 7))
+
+				injected := errors.New("injected regular segment durable write failure")
+				wrapper.failUpdates = true
+				wrapper.updateErr = injected
+				wrapper.failAfterUpdate = tc.failAfterUpdate
+				err = segments.Update("s1", set.NewSet("k3"), set.NewSet("k1"), 9)
+				require.ErrorIs(t, err, injected, "the candidate must return the durable write cause even when its fetch logging would look successful")
+				assert.Equal(t, int64(7), segments.ChangeNumber("s1"))
+
+				require.NoError(t, db.Discard())
+				reopened, err := NewBoltWrapper(path, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = reopened.Discard() })
+				reloaded := NewSegmentChangesCollection(reopened, logging.NewLogger(nil))
+				assert.Equal(t, int64(7), reloaded.ChangeNumber("s1"), "the reopened durable cursor must remain entirely old")
+				item, err := reloaded.Fetch("s1")
+				require.NoError(t, err)
+				require.NotNil(t, item)
+				assert.Equal(t, int64(7), item.ChangeNumber)
+				require.Len(t, item.Keys, 2, "the reopened record must contain the complete old key set")
+				assert.ElementsMatch(t, []string{"k1", "k2"}, segmentKeyNames(item.Keys))
+				for _, key := range []string{"k1", "k2"} {
+					assert.Equal(t, int64(7), item.Keys[key].ChangeNumber)
+					assert.False(t, item.Keys[key].Removed)
+				}
+			})
+		}
 	})
 
 	t.Run("regular segment empty pages advance cursors, survive reload, and keep prior cursor on failure", func(t *testing.T) {

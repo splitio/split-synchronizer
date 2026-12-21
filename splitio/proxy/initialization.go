@@ -58,6 +58,9 @@ type fetchAdmissionStarter interface {
 	Go(context.Context, int64, func(context.Context)) error
 }
 
+// legacyFetchPermits keeps legacy startup independent of disabled multi-environment resource tuning.
+const legacyFetchPermits = 1
+
 var (
 	newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
 		return NewFetchAdmission(resources)
@@ -124,14 +127,7 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 		return startOffline(logger, cfg)
 	}
 
-	// Legacy startup retains permit and cancellation wiring without adding cell-startup jitter.
-	// Programmatic configurations may leave the multi-environment resources at their zero value.
-	resources := cfg.MultiEnvironment.Resources
-	resources.MaxJitterMs = 0
-	if resources.FetchPermits <= 0 {
-		resources.FetchPermits = 1
-	}
-	admission, err := newFetchAdmission(resources)
+	admission, err := newFetchAdmission(pconf.ResourceConfig{FetchPermits: legacyFetchPermits})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("invalid fetch admission configuration: %w", err), common.ExitInvalidConfiguration)
 	}

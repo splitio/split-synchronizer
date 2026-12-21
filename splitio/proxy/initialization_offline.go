@@ -114,7 +114,7 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 	}
 	logger.Debug("Database created from snapshot at", dbpath)
 
-	dbInstance, err := persistent.NewBoltWrapper(dbpath, nil)
+	dbInstance, err := newBoltWrapper(dbpath, nil)
 	if err != nil {
 		return nil, common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 	}

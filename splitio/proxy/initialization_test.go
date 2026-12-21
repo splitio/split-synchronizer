@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,6 +137,27 @@ func (a *observedStartupAdmission) Go(ctx context.Context, weight int64, fn func
 	}
 }
 
+type observedRealStartupAdmission struct {
+	admission     *FetchAdmission
+	queueWeight   int64
+	entered       chan struct{}
+	delegateCalls atomic.Int32
+	once          sync.Once
+}
+
+func (a *observedRealStartupAdmission) Go(ctx context.Context, weight int64, fn func(context.Context)) error {
+	if weight != 1 {
+		return fmt.Errorf("unexpected production startup admission weight %d", weight)
+	}
+	a.once.Do(func() { close(a.entered) })
+	// A real weight-two wait remains queued when one of two permits is freed,
+	// allowing a later weight-one probe to prove FIFO head-of-line blocking.
+	return a.admission.Go(ctx, a.queueWeight, func(ctx context.Context) {
+		a.delegateCalls.Add(1)
+		fn(ctx)
+	})
+}
+
 func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 	t.Run("online", func(t *testing.T) {
 		var upstreamCalls atomic.Int32
@@ -148,9 +170,26 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		cfg := startTestConfig(t, cloud.URL, "legacy-admission")
 		cfg.Storage.Redis.Enabled = false
 		cfg.Server.CacheSize = 1
-		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 60000}
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 60000}
 
-		observed := &observedStartupAdmission{entered: make(chan struct{})}
+		admission, err := NewFetchAdmission(pconf.ResourceConfig{FetchPermits: 2})
+		if err != nil {
+			t.Fatalf("construct real startup admission: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		releaseFirst, err := admission.Acquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("hold the first real startup permit: %v", err)
+		}
+		defer releaseFirst()
+		releaseSecond, err := admission.Acquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("hold the second real startup permit: %v", err)
+		}
+		defer releaseSecond()
+
+		observed := &observedRealStartupAdmission{admission: admission, queueWeight: 2, entered: make(chan struct{})}
 		originalAdmission := newFetchAdmission
 		var gotResources pconf.ResourceConfig
 		newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
@@ -175,8 +214,6 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		}
 		t.Cleanup(func() { newSplitAPI = originalSplitAPI })
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		done := make(chan error, 1)
 		logger := &startTestLogger{}
 		go func() { done <- startWithContext(ctx, logger, cfg) }()
@@ -191,8 +228,32 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		select {
 		case <-observed.entered:
 		case <-time.After(10 * time.Second):
-			t.Fatalf("background sync did not reach admission\nlogs:\n%s", logger.dump())
+			t.Fatalf("background sync did not reach real admission\nlogs:\n%s", logger.dump())
 		}
+
+		// Free one permit without allowing the weighted startup wait to fit. Until
+		// that waiter is queued, a later weight-one probe can acquire the free permit.
+		releaseFirst()
+		queued := false
+		for attempt := 1; attempt <= 100 && !queued; attempt++ {
+			probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Millisecond)
+			releaseProbe, probeErr := admission.Acquire(probeCtx, 1)
+			cancelProbe()
+			if probeErr == nil {
+				releaseProbe()
+				runtime.Gosched()
+				continue
+			}
+			if errors.Is(probeErr, context.DeadlineExceeded) {
+				queued = true
+				continue
+			}
+			t.Fatalf("real admission queue probe failed: %v", probeErr)
+		}
+		if !queued {
+			t.Fatal("startup waiter did not queue on the real weighted admission")
+		}
+
 		cancel()
 		select {
 		case err := <-done:
@@ -201,23 +262,48 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 				t.Fatalf("startup cancellation error = %v", err)
 			}
 		case <-time.After(10 * time.Second):
-			t.Fatal("startup did not cancel while admission was saturated")
+			t.Fatal("startup did not cancel while real admission was saturated")
 		}
 		if got := observed.delegateCalls.Load(); got != 0 {
-			t.Fatalf("pre-admission delegate calls = %d, want zero", got)
+			t.Fatalf("real pre-admission delegate calls = %d, want zero", got)
 		}
-		if got := observed.cleanupCalls.Load(); got != 1 {
-			t.Fatalf("blocked admission cleanup calls = %d, want exactly one", got)
+		if upstreamCalls.Load() != 0 {
+			t.Fatalf("upstream received %d requests before real admission", upstreamCalls.Load())
 		}
+
+		releaseSecond()
+		restoredCtx, cancelRestored := context.WithTimeout(context.Background(), time.Second)
+		releaseRestored, err := admission.Acquire(restoredCtx, 1)
+		cancelRestored()
+		if err != nil {
+			t.Fatalf("real permit was not restored after cancellation: %v", err)
+		}
+		releaseRestored()
+		fullCtx, cancelFull := context.WithTimeout(context.Background(), time.Second)
+		releaseFull, err := admission.Acquire(fullCtx, 2)
+		cancelFull()
+		if err != nil {
+			t.Fatalf("full real capacity was not restored after cancellation: %v", err)
+		}
+		defer releaseFull()
+		extraCtx, cancelExtra := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		extraRelease, err := admission.Acquire(extraCtx, 1)
+		cancelExtra()
+		if err == nil {
+			extraRelease()
+			t.Fatal("real admission restored more than its total capacity")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("full-capacity probe error = %v, want deadline exceeded", err)
+		}
+		releaseFull()
+
 		wantResources := pconf.ResourceConfig{FetchPermits: 1}
 		if gotResources != wantResources {
-			t.Fatalf("legacy admission resources = %+v, want unjittered %+v", gotResources, wantResources)
+			t.Fatalf("legacy admission resources = %+v, want fixed unjittered %+v", gotResources, wantResources)
 		}
 		if splitAPICalls.Load() != 1 {
 			t.Fatalf("injected SplitAPI factory calls = %d, want 1", splitAPICalls.Load())
-		}
-		if upstreamCalls.Load() != 0 {
-			t.Fatalf("upstream received %d requests before admission", upstreamCalls.Load())
 		}
 	})
 
@@ -231,6 +317,8 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		cfg.Storage.Redis.Enabled = false
 		cfg.Server.CacheSize = 7
 		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 3}
+		offlineTempDir := t.TempDir()
+		t.Setenv("TMPDIR", offlineTempDir)
 		cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
 		snap, err := snapshot.DecodeFromFile(cfg.Initialization.Snapshot)
 		if err != nil {
@@ -255,6 +343,37 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 			return observed, nil
 		}
 		t.Cleanup(func() { newFetchAdmission = originalAdmission })
+
+		originalBoltWrapper := newBoltWrapper
+		var offlineDB *persistent.BoltDBWrapper
+		var offlineDBPath string
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			db, openErr := originalBoltWrapper(path, options)
+			if openErr == nil {
+				offlineDB = db
+				offlineDBPath = path
+			}
+			return db, openErr
+		}
+		t.Cleanup(func() { newBoltWrapper = originalBoltWrapper })
+		cleanupOfflineDB := func() {
+			if offlineDB != nil {
+				if discardErr := offlineDB.Discard(); discardErr != nil {
+					t.Errorf("discard offline snapshot DB: %v", discardErr)
+				}
+				offlineDB = nil
+			}
+			if offlineDBPath != "" {
+				removeErr := os.Remove(offlineDBPath)
+				if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					t.Errorf("remove offline snapshot DB %s: %v", offlineDBPath, removeErr)
+					return
+				}
+				offlineDBPath = ""
+			}
+		}
+		t.Cleanup(cleanupOfflineDB)
+
 		originalCache := makeProxyCache
 		var gotCacheSize int
 		makeProxyCache = func(size int) *gincache.Middleware {
@@ -279,6 +398,16 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		}
 		if got := observed.cleanupCalls.Load(); got != 0 {
 			t.Fatalf("offline admission cleanup calls without an admission wait = %d, want zero", got)
+		}
+		if offlineDB == nil {
+			t.Fatal("offline snapshot DB was not opened through the existing Bolt seam")
+		}
+		if filepath.Dir(offlineDBPath) != offlineTempDir {
+			t.Fatalf("offline snapshot DB directory = %s, want test-owned %s", filepath.Dir(offlineDBPath), offlineTempDir)
+		}
+		cleanupOfflineDB()
+		if remaining := splitProxyTmpFiles(t, offlineTempDir); len(remaining) != 0 {
+			t.Fatalf("offline snapshot DB files remain after fixture cleanup: %v", remaining)
 		}
 		// startOffline accepts no context and never calls background sync or the
 		// admission factory. Offline cancellation and cleanup of an admitted wait
