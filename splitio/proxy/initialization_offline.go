@@ -11,7 +11,6 @@ import (
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -214,7 +213,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		cfg.Observability.TimeSliceWidthSecs,
 		int(cfg.Observability.MaxTimeSliceCount),
 	)
-	httpCache := caching.MakeProxyCache()
+	httpCache := makeProxyCache(int(cfg.Server.CacheSize))
 
 	// Load and validate before anything starts, so a bad overrides file exits with nothing running.
 	flagOverrides, overridesStamp, err := setupOverrides(logger, cfg.Initialization.OverridesFile, splitStorage, time.Now)

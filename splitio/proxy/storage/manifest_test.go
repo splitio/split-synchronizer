@@ -284,14 +284,21 @@ func oversizedManifestJSON(size int) []byte {
 
 func TestWriteGenerationManifestRejectsOversizedManifest(t *testing.T) {
 	db := newManifestTestDB(t)
+	previous := testGenerationManifest()
+	writeManifestForTest(t, db, previous)
 	manifest := testGenerationManifest()
+	manifest.Generation++
 	manifest.Cursors.Segments = map[string]int64{string(bytes.Repeat([]byte("s"), maxGenerationManifestBytes)): 1}
 	err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
 	if err == nil {
 		t.Fatal("oversized manifest was written; it would fail every later restore")
 	}
-	if _, err = ReadGenerationManifest(db); err == nil {
-		t.Fatal("rejected write left a readable manifest")
+	durable, readErr := ReadGenerationManifest(db)
+	if readErr != nil {
+		t.Fatalf("rejected write destroyed the previous durable identity: %v", readErr)
+	}
+	if !reflect.DeepEqual(previous, durable) {
+		t.Fatalf("rejected write replaced durable identity:\n got %+v\nwant %+v", durable, previous)
 	}
 }
 

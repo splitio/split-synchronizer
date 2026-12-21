@@ -47,6 +47,9 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 
 	generation, err := NewGenerationStores(flags, ruleBased, segments, largeSegments, cursors, 4, flagSets)
 	require.NoError(t, err)
+	assert.Same(t, flags, generation.Flags())
+	assert.Same(t, ruleBased, generation.RuleBasedSegments())
+	assert.Same(t, segments, generation.Segments())
 	assert.Same(t, largeSegments, generation.LargeSegments())
 	assert.Equal(t, int64(4), generation.HistoryFloor())
 	flagSets[0] = "mutated"
@@ -56,7 +59,9 @@ func TestGenerationStoresAreCompleteAndImmutable(t *testing.T) {
 	assert.Equal(t, []string{"set-b", "set-a"}, generation.FlagSets())
 
 	cursors.Segments["regular"] = 99
+	cursors.LargeSegments["large"] = 99
 	returnedCursors := generation.Cursors()
+	assert.Equal(t, int64(13), returnedCursors.LargeSegments["large"])
 	assert.Equal(t, int64(12), returnedCursors.Segments["regular"])
 	returnedCursors.Segments["regular"] = 100
 	returnedCursors.LargeSegments["large"] = 100
@@ -686,6 +691,29 @@ func TestCursorOnlyAdvanceCommitsManifestWithoutEntityWrites(t *testing.T) {
 	require.NoError(t, persistence.commitIncremental(context.Background(), path, manifest, observe))
 	assert.Equal(t, []string{"SPLIT_CHANGES_COLLECTION_CURSOR:changeNumber", "generation_manifest:manifest"}, writes)
 	assert.Equal(t, manifest, readCommittedManifest(t, path))
+
+	t.Run("directory sync is required before acknowledgment", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("permission-denied directory sync requires a non-root POSIX user")
+		}
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+		path := filepath.Join(dir, "cursor-only.db")
+		previous := incrementalCommitManifest(6, 42)
+		destination, err := persistent.NewBoltWrapper(path, nil)
+		require.NoError(t, err)
+		writeIncrementalCommitFixture(t, destination, "unchanged", "42", &previous)
+		require.NoError(t, destination.Discard())
+		candidate, _ := newIncrementalCommitCandidate(t, "unchanged", "43")
+		manifest := incrementalCommitManifest(7, 43)
+
+		require.NoError(t, os.Chmod(dir, 0300))
+		err = candidate.CommitIncremental(context.Background(), path, manifest)
+		require.ErrorIs(t, err, ErrCandidatePersistenceStale)
+		require.NoError(t, os.Chmod(dir, 0755))
+		require.ErrorIs(t, candidate.CommitIncremental(context.Background(), path, manifest), ErrCandidatePersistenceUnchanged)
+		assert.Equal(t, manifest, readCommittedManifest(t, path))
+	})
 }
 
 func TestIncrementalCommitSkipsUnchangedCandidate(t *testing.T) {
@@ -700,6 +728,29 @@ func TestIncrementalCommitSkipsUnchangedCandidate(t *testing.T) {
 	require.ErrorIs(t, err, ErrCandidatePersistenceUnchanged)
 	assert.Empty(t, writes, "an unchanged candidate must not start durable entity writes")
 	assert.Equal(t, previousManifest, readCommittedManifest(t, path), "the previous completion marker must survive")
+
+	t.Run("unchanged candidates still require file and directory sync", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("permission-denied directory sync requires a non-root POSIX user")
+		}
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+		path := filepath.Join(dir, "unchanged.db")
+		previous := incrementalCommitManifest(6, 42)
+		destination, err := persistent.NewBoltWrapper(path, nil)
+		require.NoError(t, err)
+		writeIncrementalCommitFixture(t, destination, "unchanged", "42", &previous)
+		require.NoError(t, destination.Discard())
+		candidate, _ := newIncrementalCommitCandidate(t, "unchanged", "42")
+		manifest := incrementalCommitManifest(7, 42)
+
+		require.NoError(t, os.Chmod(dir, 0300))
+		err = candidate.CommitIncremental(context.Background(), path, manifest)
+		require.ErrorIs(t, err, ErrCandidatePersistenceStale)
+		require.NoError(t, os.Chmod(dir, 0755))
+		require.ErrorIs(t, candidate.CommitIncremental(context.Background(), path, manifest), ErrCandidatePersistenceUnchanged)
+		assert.Equal(t, previous, readCommittedManifest(t, path))
+	})
 }
 
 func TestIncrementalCommitFailurePreservesDurableManifest(t *testing.T) {
@@ -1277,6 +1328,7 @@ func (c *cancelAfterContext) Err() error {
 }
 
 func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t *testing.T) {
+	var cancelledBeforeMutation, unknownOutcome, succeeded int
 	for limit := 0; limit < 40; limit++ {
 		path := newIncrementalCommitDestination(t, "current", "42", incrementalCommitManifest(6, 42))
 		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
@@ -1286,17 +1338,31 @@ func TestIncrementalCommitCancellationAtEveryCheckLeavesConsistentDestination(t 
 		flags := readBoltContents(t, path)["flags"]["split-a"]
 		manifest := readCommittedManifest(t, path)
 		if err == nil {
+			succeeded++
 			require.Equal(t, "new", flags, "limit %d", limit)
 			require.Equal(t, uint64(7), manifest.Generation, "limit %d", limit)
 			continue
 		}
 		require.ErrorIs(t, err, context.Canceled, "limit %d", limit)
 		if errors.Is(err, ErrCandidatePersistenceStale) {
+			unknownOutcome++
+			switch manifest.Generation {
+			case 6:
+				require.Equal(t, "current", flags, "limit %d: a rolled-back unknown outcome must retain the old generation", limit)
+			case 7:
+				require.Equal(t, "new", flags, "limit %d: a committed unknown outcome must hold the complete new generation", limit)
+			default:
+				require.Failf(t, "unreconciled durable generation", "limit %d: generation %d", limit, manifest.Generation)
+			}
 			continue
 		}
+		cancelledBeforeMutation++
 		require.Equal(t, "current", flags, "limit %d: a cancelled commit before mutation must not change the destination", limit)
 		require.Equal(t, uint64(6), manifest.Generation, "limit %d", limit)
 	}
+	require.NotZero(t, cancelledBeforeMutation, "no check cancelled before mutation")
+	require.NotZero(t, unknownOutcome, "no check exercised post-mutation unknown-outcome reconciliation")
+	require.NotZero(t, succeeded, "the check range never allowed a complete commit")
 }
 
 func TestCommitCancellationAtEveryCheckNeverCorruptsDestination(t *testing.T) {

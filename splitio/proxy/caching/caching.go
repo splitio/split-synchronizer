@@ -50,11 +50,24 @@ func MakeMySegmentsEntries(key string) []string {
 	}
 }
 
-// MakeProxyCache creates and configures a split-proxy-ready cache
+// MakeProxyCache creates and configures a split-proxy-ready cache with the legacy default limit.
 func MakeProxyCache() *gincache.Middleware {
+	return MakeProxyCacheWithSize(cacheSize)
+}
+
+func cacheSizeOrDefault(size int) int {
+	if size == 0 {
+		return cacheSize
+	}
+	return size
+}
+
+// MakeProxyCacheWithSize creates and configures a split-proxy-ready cache with the supplied entry limit.
+// Zero retains the legacy default for programmatic configurations that bypass default population.
+func MakeProxyCacheWithSize(size int) *gincache.Middleware {
 	return gincache.New(&gincache.Options{
 		SuccessfulOnly: true, // we're not interested in caching non-200 responses
-		Size:           cacheSize,
+		Size:           cacheSizeOrDefault(size),
 		KeyFactory:     keyFactoryFN,
 		// we make each request handler responsible for generating the surrogates.
 		// this way we can use segment names as surrogates for mysegments & segment changes

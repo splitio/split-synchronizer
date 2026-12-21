@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -52,6 +53,20 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 // the Redis state writer is set up.
 var afterRestoreHook func(*storage.ProxySplitStorageImpl)
 
+// fetchAdmissionStarter is the startup-facing portion of FetchAdmission.
+type fetchAdmissionStarter interface {
+	Go(context.Context, int64, func(context.Context)) error
+}
+
+var (
+	newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+		return NewFetchAdmission(resources)
+	}
+	makeProxyCache = caching.MakeProxyCacheWithSize
+	newSplitAPI    = api.NewSplitAPI
+	newBoltWrapper = persistent.NewBoltWrapper
+)
+
 // ManagerImpl.Start logs the first SyncAll error. Its pushStatusWatcher discards later reconciliation errors.
 type reconciliationLoggingSynchronizer struct {
 	synchronizer.Synchronizer
@@ -78,6 +93,17 @@ func redisClusterRequested(cfg *pconf.Main) bool {
 }
 
 func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
+	return startWithContext(context.Background(), logger, cfg)
+}
+
+func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *pconf.Main) error {
+	if err := pconf.ValidateMultiEnvironment(cfg); err != nil {
+		return common.NewInitError(err, common.ExitInvalidConfiguration)
+	}
+	if cfg.MultiEnvironment.Enabled {
+		return common.NewInitError(errors.New("multi-environment startup is not wired in this version"), common.ExitInvalidConfiguration)
+	}
+
 	if cfg.Storage.Redis.Enabled && redisClusterRequested(cfg) {
 		return common.NewInitError(errors.New("redis state does not support Redis Cluster in this version; use a standalone or Sentinel Redis (clear the redis cluster nodes setting)"), common.ExitInvalidConfiguration)
 	}
@@ -92,6 +118,18 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	if cfg.Offline {
 		return startOffline(logger, cfg)
+	}
+
+	// Legacy startup retains permit and cancellation wiring without adding cell-startup jitter.
+	// Programmatic configurations may leave the multi-environment resources at their zero value.
+	resources := cfg.MultiEnvironment.Resources
+	resources.MaxJitterMs = 0
+	if resources.FetchPermits <= 0 {
+		resources.FetchPermits = 1
+	}
+	admission, err := newFetchAdmission(resources)
+	if err != nil {
+		return common.NewInitError(fmt.Errorf("invalid fetch admission configuration: %w", err), common.ExitInvalidConfiguration)
 	}
 
 	clientKey, err := util.GetClientKey(cfg.Apikey)
@@ -129,7 +167,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	var segmentStorage *storage.ProxySegmentStorageImpl
 	var sink redisstate.RestoreSink
 	if bootAdminServer != nil {
-		dbInstance, err = persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		dbInstance, err = newBoltWrapper(persistent.BoltInMemoryMode, nil)
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 		}
@@ -232,7 +270,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 
 	if dbInstance == nil {
-		dbInstance, err = persistent.NewBoltWrapper(dbpath, nil)
+		dbInstance, err = newBoltWrapper(dbpath, nil)
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 		}
@@ -243,7 +281,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	// Set up the http proxy caching.
 	// We need it fairly early since it's passed to the synchronizers, so that they can evict entries when a change is processed
-	httpCache := caching.MakeProxyCache()
+	httpCache := makeProxyCache(int(cfg.Server.CacheSize))
 
 	// Getting initial config data
 	advanced := cfg.BuildAdvancedConfig()
@@ -257,7 +295,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	flagSetsFilter := flagsets.NewFlagSetFilter(cfg.FlagSetsFilter)
 
 	// Setup fetchers & recorders
-	splitAPI := api.NewSplitAPI(cfg.Apikey, *advanced, logger, metadata)
+	splitAPI := newSplitAPI(cfg.Apikey, *advanced, logger, metadata)
 
 	// Proxy storages already implement the observable interface, so no need to wrap them
 	// Redis boots set splitStorage earlier (sink setup) and restore into it, so this branch runs only for non-Redis boots.
@@ -387,7 +425,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// health monitors are only started after successful init (otherwise they'll fail if the app doesn't sync correctly within the
 	/// specified refresh period)
 	before := time.Now()
-	err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+	err = startBGSyncWithAdmission(ctx, syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), admission, func() {
 		bootReport.MarkInitialSyncComplete()
 		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
 		logger.Info("Synchronizer tasks started")
@@ -415,6 +453,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		)
 	})
 	switch err {
+	case context.Canceled, context.DeadlineExceeded:
+		return common.NewInitError(fmt.Errorf("error starting synchronizer: %w", err), common.ExitTaskInitialization)
 	case errRetrying:
 		logger.Warning("Failed to perform initial sync with Split servers but continuing from snapshot. Will keep retrying in BG")
 	case errUnrecoverable:
@@ -651,7 +691,7 @@ func (l *errCountLogger) Error(msg ...interface{}) {
 // included, like the storage does at preload: 0 or more for a readable bucket, -1 when the flags cannot be read. An
 // error means the database cannot be opened. The database is closed before return, so the real open can reuse the path.
 func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, error) {
-	db, err := persistent.NewBoltWrapper(path, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	db, err := newBoltWrapper(path, &bolt.Options{ReadOnly: true, Timeout: time.Second})
 	if err != nil {
 		return -1, err
 	}
@@ -732,20 +772,36 @@ func coldStartBackoff(attempt int) time.Duration {
 }
 
 func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) error {
-	attemptInit := func() bool {
-		go m.Start()
-		status := <-mstatus
-		switch status {
-		case synchronizer.Ready:
-			onReady()
-			return true
-		case synchronizer.Error:
-			return false
+	return startBGSyncWithAdmission(context.Background(), m, mstatus, haveLocalState, nil, onReady)
+}
+
+func startBGSyncWithAdmission(ctx context.Context, m synchronizer.Manager, mstatus chan int, haveLocalState bool, admission fetchAdmissionStarter, onReady func()) error {
+	attemptInit := func() (bool, error) {
+		if admission == nil {
+			go m.Start()
+		} else if err := admission.Go(ctx, 1, func(context.Context) { m.Start() }); err != nil {
+			return false, err
 		}
-		return false // should not reach here TODO:LOG!
+		select {
+		case status := <-mstatus:
+			switch status {
+			case synchronizer.Ready:
+				onReady()
+				return true, nil
+			case synchronizer.Error:
+				return false, nil
+			}
+			return false, nil // should not reach here TODO:LOG!
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
 	}
 
-	if attemptInit() { // succeeeded at first try
+	ready, err := attemptInit()
+	if err != nil {
+		return err
+	}
+	if ready { // succeeded at first try
 		return nil
 	}
 
@@ -753,7 +809,11 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 		// A failed sync manager resets its lifecycle, so the same manager can start again.
 		for attempt := 1; attempt < coldStartMaxAttempts; attempt++ {
 			coldStartSleep(coldStartBackoff(attempt))
-			if attemptInit() {
+			ready, err = attemptInit()
+			if err != nil {
+				return err
+			}
+			if ready {
 				return nil
 			}
 		}
@@ -762,7 +822,11 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 
 	go func() {
 		boff := backoff.New(2, 10*time.Minute)
-		for !attemptInit() {
+		for {
+			ready, attemptErr := attemptInit()
+			if attemptErr != nil || ready {
+				return
+			}
 			time.Sleep(boff.Next())
 		}
 	}()

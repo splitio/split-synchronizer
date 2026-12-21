@@ -154,9 +154,12 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, expectedLocal, cachedBody, "configured legacy response cache must replay the first body")
 
-	status, upstreamBody, _ := goldenRequest(t, client, http.MethodGet, proxyServer.URL+"/api/splitChanges?since=3&rbSince=4&s=1.3", nil, auth)
+	status, upstreamBody, headers := goldenRequest(t, client, http.MethodGet, proxyServer.URL+"/api/splitChanges?since=3&rbSince=4&s=1.3", nil, auth)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, legacySDKBody(t, "legacy_sdk_upstream.golden"), upstreamBody)
+	assert.Equal(t, "application/json; charset=utf-8", headers.Get("Content-Type"))
+	assert.Equal(t, "1.3", headers.Get("Harness-FME-FlagSpec"))
+	assert.Equal(t, splitio.Version, headers.Get("Harness-FME-Proxy-Version"))
 
 	impressions := []byte(`[{"f":"flag","i":[{"k":"user","t":"on","m":1,"c":7,"r":"label","b":"bucket","pt":2,"properties":"{\"p\":1}"}]}]`)
 	status, impressionBody, _ := goldenRequest(t, client, http.MethodPost, proxyServer.URL+"/api/testImpressions/bulk", impressions, map[string]string{
@@ -202,9 +205,12 @@ func TestLegacySingleEnvironmentGoldenReplay(t *testing.T) {
 		offlineServer := httptest.NewServer(New(offlineOpts).server.Handler)
 		defer offlineServer.Close()
 
-		status, body, _ := goldenRequest(t, offlineServer.Client(), http.MethodGet, offlineServer.URL+"/api/splitChanges?since=3&rbSince=4&s=1.3", nil, auth)
+		status, body, headers := goldenRequest(t, offlineServer.Client(), http.MethodGet, offlineServer.URL+"/api/splitChanges?since=3&rbSince=4&s=1.3", nil, auth)
 		assert.Equal(t, http.StatusOK, status)
 		assert.Equal(t, legacySDKBody(t, "legacy_sdk_offline.golden"), body)
+		assert.Equal(t, "application/json; charset=utf-8", headers.Get("Content-Type"))
+		assert.Equal(t, "1.3", headers.Get("Harness-FME-FlagSpec"))
+		assert.Equal(t, splitio.Version, headers.Get("Harness-FME-Proxy-Version"))
 		offlineSplits.AssertExpectations(t)
 		offlineRB.AssertExpectations(t)
 	})

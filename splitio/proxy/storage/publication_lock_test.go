@@ -10,8 +10,10 @@ import (
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/flagsets"
+	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/optimized"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,6 +51,18 @@ func newBlockingUpdateDB(t *testing.T) *blockingUpdateDB {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Discard() })
 	return &blockingUpdateDB{DBWrapper: db, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+type panicReplaceHistory struct{ optimized.HistoricChanges }
+
+func (panicReplaceHistory) Update([]dtos.SplitDTO, []dtos.SplitDTO, int64) {
+	panic("injected history replacement panic")
+}
+
+type panicReplaceRBHistory struct{ optimized.HistoricChangesRB }
+
+func (panicReplaceRBHistory) Update([]dtos.RuleBasedSegmentDTO, []dtos.RuleBasedSegmentDTO, int64) {
+	panic("injected rule based history replacement panic")
 }
 
 func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
@@ -299,6 +313,87 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 		assert.True(t, names["a"])
 		assert.True(t, names["b"])
 	})
+
+	t.Run("feature flag replace-all disk failure retains serving and durable state", func(t *testing.T) {
+		db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Discard() })
+		wrapper := &toggledBoltWrapper{BoltDBWrapper: db}
+		storage := NewProxySplitStorage(wrapper, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+		require.NoError(t, storage.ReplaceAll([]dtos.SplitDTO{{Name: "old", ChangeNumber: 10, Status: "ACTIVE"}}, 10))
+		wrapper.down = true
+		err = storage.ReplaceAll([]dtos.SplitDTO{{Name: "new", ChangeNumber: 20, Status: "ACTIVE"}}, 20)
+		require.Error(t, err)
+		wrapper.down = false
+
+		snapshot, readErr := storage.ChangesSince(-1, nil)
+		require.NoError(t, readErr)
+		assert.Equal(t, int64(10), snapshot.Till)
+		assert.Equal(t, []string{"old"}, splitNames(snapshot.Splits))
+		persisted := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+		assert.Equal(t, int64(10), persisted.ChangeNumber())
+		stored, fetchErr := persisted.FetchAll()
+		require.NoError(t, fetchErr)
+		assert.Equal(t, []string{"old"}, splitNames(stored))
+	})
+
+	for _, target := range []string{"history", "snapshot and cursor"} {
+		t.Run("feature flag replace-all "+target+" panic retains prior private state", func(t *testing.T) {
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			storage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+			require.NoError(t, storage.ReplaceAll([]dtos.SplitDTO{{Name: "old", ChangeNumber: 10, Status: "ACTIVE"}}, 10))
+			if target == "history" {
+				storage.newHistory = func() optimized.HistoricChanges { return panicReplaceHistory{} }
+			} else {
+				storage.buildSnapshot = func([]dtos.SplitDTO, []dtos.SplitDTO, int64) *inmemory.MMSplitStorage {
+					panic("injected snapshot and cursor replacement panic")
+				}
+			}
+
+			err = storage.ReplaceAll([]dtos.SplitDTO{{Name: "new", ChangeNumber: 20, Status: "ACTIVE"}}, 20)
+			require.ErrorContains(t, err, "panic")
+			snapshot, readErr := storage.ChangesSince(-1, nil)
+			require.NoError(t, readErr)
+			assert.Equal(t, int64(10), snapshot.Till)
+			assert.Equal(t, []string{"old"}, splitNames(snapshot.Splits))
+			persisted := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+			assert.Equal(t, int64(10), persisted.ChangeNumber())
+			stored, fetchErr := persisted.FetchAll()
+			require.NoError(t, fetchErr)
+			assert.Equal(t, []string{"old"}, splitNames(stored))
+		})
+	}
+
+	for _, target := range []string{"history", "snapshot and cursor"} {
+		t.Run("rule based replace-all "+target+" panic retains prior private state", func(t *testing.T) {
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			storage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+			require.NoError(t, storage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "old", ChangeNumber: 10, Status: "ACTIVE"}}, 10))
+			if target == "history" {
+				storage.newHistory = func() optimized.HistoricChangesRB { return panicReplaceRBHistory{} }
+			} else {
+				storage.buildSnapshot = func([]dtos.RuleBasedSegmentDTO, []dtos.RuleBasedSegmentDTO, int64) (*inmemory.RuleBasedSegmentsStorageImpl, error) {
+					panic("injected rule based snapshot and cursor replacement panic")
+				}
+			}
+
+			err = storage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "new", ChangeNumber: 20, Status: "ACTIVE"}}, 20)
+			require.ErrorContains(t, err, "panic")
+			snapshot, readErr := storage.ChangesSince(-1)
+			require.NoError(t, readErr)
+			assert.Equal(t, int64(10), snapshot.Till)
+			assert.Equal(t, []string{"old"}, rbsNames(snapshot.RuleBasedSegments))
+			persisted := persistent.NewRBChangesCollection(db, logging.NewLogger(nil))
+			assert.Equal(t, int64(10), persisted.ChangeNumber())
+			stored, fetchErr := persisted.FetchAll()
+			require.NoError(t, fetchErr)
+			assert.Equal(t, []string{"old"}, rbsNames(stored))
+		})
+	}
 
 	t.Run("regular segment readers proceed and disk failures return", func(t *testing.T) {
 		db := newBlockingUpdateDB(t)

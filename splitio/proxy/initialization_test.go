@@ -19,10 +19,12 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	"github.com/splitio/gincache"
 	config "github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/splitio/go-split-commons/v10/flagsets"
+	commonsapi "github.com/splitio/go-split-commons/v10/service/api"
 	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -36,6 +38,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
+	bolt "go.etcd.io/bbolt"
 )
 
 type syncManagerMock struct {
@@ -105,6 +108,197 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	if atomic.LoadInt64(&sm.execCount) != 2 {
 		t.Error("there should be 2 executions")
 	}
+}
+
+type observedStartupAdmission struct {
+	entered       chan struct{}
+	grant         chan struct{}
+	delegateCalls atomic.Int32
+	cleanupCalls  atomic.Int32
+	once          sync.Once
+}
+
+func (a *observedStartupAdmission) Go(ctx context.Context, weight int64, fn func(context.Context)) error {
+	// The signal is inside the blocking admission itself. Cancellation cannot
+	// run ahead of a delegate call to a separately wrapped admission.
+	a.once.Do(func() { close(a.entered) })
+	select {
+	case <-ctx.Done():
+		a.cleanupCalls.Add(1)
+		return ctx.Err()
+	case <-a.grant:
+		a.delegateCalls.Add(1)
+		go func() {
+			defer a.cleanupCalls.Add(1)
+			fn(ctx)
+		}()
+		return nil
+	}
+}
+
+func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
+	t.Run("online", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer cloud.Close()
+		cfg := startTestConfig(t, cloud.URL, "legacy-admission")
+		cfg.Storage.Redis.Enabled = false
+		cfg.Server.CacheSize = 1
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 60000}
+
+		observed := &observedStartupAdmission{entered: make(chan struct{})}
+		originalAdmission := newFetchAdmission
+		var gotResources pconf.ResourceConfig
+		newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+			gotResources = resources
+			return observed, nil
+		}
+		t.Cleanup(func() { newFetchAdmission = originalAdmission })
+
+		cacheSizes := make(chan int, 1)
+		originalCache := makeProxyCache
+		makeProxyCache = func(size int) *gincache.Middleware {
+			cacheSizes <- size
+			return originalCache(size)
+		}
+		t.Cleanup(func() { makeProxyCache = originalCache })
+
+		originalSplitAPI := newSplitAPI
+		var splitAPICalls atomic.Int32
+		newSplitAPI = func(apikey string, advanced config.AdvancedConfig, logger logging.LoggerInterface, metadata dtos.Metadata) *commonsapi.SplitAPI {
+			splitAPICalls.Add(1)
+			return originalSplitAPI(apikey, advanced, logger, metadata)
+		}
+		t.Cleanup(func() { newSplitAPI = originalSplitAPI })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		logger := &startTestLogger{}
+		go func() { done <- startWithContext(ctx, logger, cfg) }()
+		select {
+		case size := <-cacheSizes:
+			if size != 1 {
+				t.Fatalf("online cache size = %d, want 1", size)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("online cache was not constructed")
+		}
+		select {
+		case <-observed.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("background sync did not reach admission\nlogs:\n%s", logger.dump())
+		}
+		cancel()
+		select {
+		case err := <-done:
+			assertStartExit(t, err, common.ExitTaskInitialization, logger)
+			if !strings.Contains(err.Error(), context.Canceled.Error()) {
+				t.Fatalf("startup cancellation error = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("startup did not cancel while admission was saturated")
+		}
+		if got := observed.delegateCalls.Load(); got != 0 {
+			t.Fatalf("pre-admission delegate calls = %d, want zero", got)
+		}
+		if got := observed.cleanupCalls.Load(); got != 1 {
+			t.Fatalf("blocked admission cleanup calls = %d, want exactly one", got)
+		}
+		wantResources := pconf.ResourceConfig{FetchPermits: 1}
+		if gotResources != wantResources {
+			t.Fatalf("legacy admission resources = %+v, want unjittered %+v", gotResources, wantResources)
+		}
+		if splitAPICalls.Load() != 1 {
+			t.Fatalf("injected SplitAPI factory calls = %d, want 1", splitAPICalls.Load())
+		}
+		if upstreamCalls.Load() != 0 {
+			t.Fatalf("upstream received %d requests before admission", upstreamCalls.Load())
+		}
+	})
+
+	// Owner decision 2026-12-21: startOffline has no context or admission seam, so offline
+	// asserts cache size and zero admissions only. Offline cancellation and exactly-once
+	// cleanup are deferred to FME-22954.
+	t.Run("offline", func(t *testing.T) {
+		cfg := startTestConfig(t, closedCloudURL(t), "legacy-offline-admission")
+		cfg.Apikey = ""
+		cfg.Offline = true
+		cfg.Storage.Redis.Enabled = false
+		cfg.Server.CacheSize = 7
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 3}
+		cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
+		snap, err := snapshot.DecodeFromFile(cfg.Initialization.Snapshot)
+		if err != nil {
+			t.Fatalf("decode offline fixture: %v", err)
+		}
+		payload, err := snap.Data()
+		if err != nil {
+			t.Fatalf("read offline fixture payload: %v", err)
+		}
+		meta := snap.Meta()
+		meta.Checksum = snapshot.PayloadChecksum(payload)
+		cfg.Initialization.Snapshot = writeTestSnapshot(t, meta, payload)
+		cfg.Initialization.OverridesFile = filepath.Join(t.TempDir(), "missing-overrides.yml")
+
+		originalAdmission := newFetchAdmission
+		admissionFactoryCalls := 0
+		observed := &observedStartupAdmission{entered: make(chan struct{})}
+		var gotResources pconf.ResourceConfig
+		newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+			admissionFactoryCalls++
+			gotResources = resources
+			return observed, nil
+		}
+		t.Cleanup(func() { newFetchAdmission = originalAdmission })
+		originalCache := makeProxyCache
+		var gotCacheSize int
+		makeProxyCache = func(size int) *gincache.Middleware {
+			gotCacheSize = size
+			return originalCache(size)
+		}
+		t.Cleanup(func() { makeProxyCache = originalCache })
+
+		logger := &startTestLogger{}
+		err = startWithContext(context.Background(), logger, cfg)
+		if err == nil {
+			t.Fatal("offline startup with a missing overrides file must fail")
+		}
+		if gotCacheSize != 7 {
+			t.Fatalf("offline cache size = %d, want 7; startup error: %v\nlogs:\n%s", gotCacheSize, err, logger.dump())
+		}
+		if admissionFactoryCalls != 0 || gotResources != (pconf.ResourceConfig{}) {
+			t.Fatalf("offline startup constructed admission %d times with resources %+v", admissionFactoryCalls, gotResources)
+		}
+		if got := observed.delegateCalls.Load(); got != 0 {
+			t.Fatalf("offline pre-admission delegate calls = %d, want zero", got)
+		}
+		if got := observed.cleanupCalls.Load(); got != 0 {
+			t.Fatalf("offline admission cleanup calls without an admission wait = %d, want zero", got)
+		}
+		// startOffline accepts no context and never calls background sync or the
+		// admission factory. Offline cancellation and cleanup of an admitted wait
+		// therefore have no real production seam at this base.
+
+	})
+
+	t.Run("zero resources preserve legacy startup", func(t *testing.T) {
+		cfg := startTestConfig(t, closedCloudURL(t), "legacy-zero-resources")
+		cfg.Storage.Redis.Enabled = false
+		cfg.Server.CacheSize = 1
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{}
+		logger := &startTestLogger{}
+
+		err := startWithContext(context.Background(), logger, cfg)
+		assertStartExit(t, err, common.ExitTaskInitialization, logger)
+		if strings.Contains(err.Error(), "fetch admission") {
+			t.Fatalf("zero multi-environment resources rejected legacy startup: %v", err)
+		}
+	})
 }
 
 // mockLogger captures warning messages for testing
@@ -803,6 +997,121 @@ func writeBadSnapshotFile(t *testing.T) string {
 }
 
 // Redis empty and cloud down with no snapshot file: Start returns an InitError with ExitTaskInitialization.
+func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Storage.Redis.Enabled = false
+	cfg.FlagSpecVersion = "1.3"
+	cfg.Admin.Username = "admin"
+	cfg.Admin.Password = "secret"
+
+	root := t.TempDir()
+	cellsDir := filepath.Join(root, "cells")
+	if mkdirErr := os.Mkdir(cellsDir, 0755); mkdirErr != nil {
+		t.Fatalf("create cell database parent: %v", mkdirErr)
+	}
+	cfg.MultiEnvironment = pconf.MultiEnvironment{
+		Enabled: true,
+		Cells: []pconf.CellConfig{
+			{Reference: "cell-a", EnvironmentID: "environment-a", UpstreamAPIKey: "t69-upstream-a", BoltPath: filepath.Join(cellsDir, "cell-a.db")},
+			{Reference: "cell-b", EnvironmentID: "environment-b", UpstreamAPIKey: "t69-upstream-b", BoltPath: filepath.Join(cellsDir, "cell-b.db")},
+		},
+		Credentials: []pconf.CredentialBinding{
+			{Credential: "t69-sdk-credential", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK}},
+			{Credential: "t69-events-credential", CellReference: "cell-b", Scopes: []string{pconf.ScopeEvents, pconf.ScopeTelemetry}},
+		},
+		Resources: pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1, MaxProcessBytes: 4096, MaxCellBytes: 1024},
+	}
+
+	if validateErr := pconf.ValidateMultiEnvironment(cfg); validateErr != nil {
+		t.Fatalf("invalid multi-environment test fixture: %v", validateErr)
+	}
+
+	var admissionCalls atomic.Int32
+	previousAdmission := newFetchAdmission
+	newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+		admissionCalls.Add(1)
+		return previousAdmission(resources)
+	}
+	t.Cleanup(func() { newFetchAdmission = previousAdmission })
+
+	var cacheCalls atomic.Int32
+	previousCache := makeProxyCache
+	makeProxyCache = func(size int) *gincache.Middleware {
+		cacheCalls.Add(1)
+		return previousCache(size)
+	}
+	t.Cleanup(func() { makeProxyCache = previousCache })
+
+	var splitAPICalls atomic.Int32
+	previousSplitAPI := newSplitAPI
+	newSplitAPI = func(apikey string, advanced config.AdvancedConfig, logger logging.LoggerInterface, metadata dtos.Metadata) *commonsapi.SplitAPI {
+		splitAPICalls.Add(1)
+		return previousSplitAPI(apikey, advanced, logger, metadata)
+	}
+	t.Cleanup(func() { newSplitAPI = previousSplitAPI })
+
+	var dbOpenCalls atomic.Int32
+	previousBoltWrapper := newBoltWrapper
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		dbOpenCalls.Add(1)
+		return previousBoltWrapper(path, options)
+	}
+	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
+
+	var afterRestoreCalls atomic.Int32
+	previousAfterRestoreHook := afterRestoreHook
+	afterRestoreHook = func(*storage.ProxySplitStorageImpl) { afterRestoreCalls.Add(1) }
+	t.Cleanup(func() { afterRestoreHook = previousAfterRestoreHook })
+
+	// TestStartEnabledMultiEnvironment is not a substitute for these fail-closed side-effect assertions.
+	// Zero calls through every early construction seam also proves that startup
+	// could not have spawned legacy runtime goroutines before rejecting.
+	err := start(&startTestLogger{}, cfg)
+
+	if err == nil {
+		t.Fatal("enabled multi-environment startup must fail until runtime wiring exists")
+	}
+	if code, ok := exitCodeOf(err); !ok || code != common.ExitInvalidConfiguration {
+		t.Fatalf("start error = %v, code = %d, valid = %t; want invalid-configuration InitError", err, code, ok)
+	}
+	if !strings.Contains(err.Error(), "multi-environment startup is not wired in this version") {
+		t.Fatalf("start error = %q, want the explicit multi-environment wiring rejection", err)
+	}
+	for _, credential := range []string{"t69-upstream-a", "t69-upstream-b", "t69-sdk-credential", "t69-events-credential"} {
+		if strings.Contains(err.Error(), credential) {
+			t.Error("startup rejection leaked a cell API key or credential")
+		}
+	}
+	for name, calls := range map[string]int32{
+		"admission factory":  admissionCalls.Load(),
+		"cache construction": cacheCalls.Load(),
+		"SplitAPI factory":   splitAPICalls.Load(),
+		"DB open":            dbOpenCalls.Load(),
+		"after-restore hook": afterRestoreCalls.Load(),
+	} {
+		if calls != 0 {
+			t.Errorf("%s calls on the rejection path = %d, want zero", name, calls)
+		}
+	}
+	entries, readErr := os.ReadDir(cellsDir)
+	if readErr != nil {
+		t.Fatalf("read configured temporary directory: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("startup created files under the rejected cell database directory: %v", entries)
+	}
+	for name, port := range map[string]int64{"proxy": cfg.Server.Port, "admin": cfg.Admin.Port} {
+		listener, listenErr := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.FormatInt(port, 10)))
+		if listenErr != nil {
+			t.Errorf("%s listener remains bound after rejection: %v", name, listenErr)
+			continue
+		}
+		if closeErr := listener.Close(); closeErr != nil {
+			t.Errorf("close %s probe listener: %v", name, closeErr)
+		}
+	}
+}
+
 func TestStartEmptyRedisCloudDownNoSnapshotFails(t *testing.T) {
 	startRequireRedis(t)
 	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))

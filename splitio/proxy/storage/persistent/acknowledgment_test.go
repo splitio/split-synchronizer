@@ -163,6 +163,46 @@ func TestPersistenceAcknowledgmentAndCursorAtomicity(t *testing.T) {
 		assert.Equal(t, "first", rbAll[0].Name)
 	})
 
+	t.Run("cursor write failures roll back feature flag and rule based entities", func(t *testing.T) {
+		t.Run("feature flags", func(t *testing.T) {
+			db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			collection := NewSplitChangesCollection(db, logging.NewLogger(nil))
+			require.NoError(t, collection.UpdateWithError([]dtos.SplitDTO{{Name: "first", ChangeNumber: 7, Status: "ACTIVE"}}, nil, 7))
+			injected := errors.New("injected feature flag cursor write failure")
+			collection.collection.(*BoltDBCollectionWrapper).beforeCursorWrite = func(string) error { return injected }
+
+			err = collection.UpdateWithError([]dtos.SplitDTO{{Name: "rolled-back", ChangeNumber: 9, Status: "ACTIVE"}}, nil, 9)
+			require.ErrorIs(t, err, injected, "the cursor write failure must reach the candidate caller")
+			assert.Equal(t, int64(7), collection.ChangeNumber())
+			reloaded := NewSplitChangesCollection(db, logging.NewLogger(nil))
+			assert.Equal(t, int64(7), reloaded.ChangeNumber())
+			all, fetchErr := reloaded.FetchAll()
+			require.NoError(t, fetchErr)
+			assert.Equal(t, []string{"first"}, splitNames(all))
+		})
+
+		t.Run("rule based segments", func(t *testing.T) {
+			db, err := NewBoltWrapper(BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			collection := NewRBChangesCollection(db, logging.NewLogger(nil))
+			require.NoError(t, collection.UpdateWithError([]dtos.RuleBasedSegmentDTO{{Name: "first", ChangeNumber: 7, Status: "ACTIVE"}}, nil, 7))
+			injected := errors.New("injected rule based cursor write failure")
+			collection.collection.(*BoltDBCollectionWrapper).beforeCursorWrite = func(string) error { return injected }
+
+			err = collection.UpdateWithError([]dtos.RuleBasedSegmentDTO{{Name: "rolled-back", ChangeNumber: 9, Status: "ACTIVE"}}, nil, 9)
+			require.ErrorIs(t, err, injected, "the cursor write failure must reach the candidate caller")
+			assert.Equal(t, int64(7), collection.ChangeNumber())
+			reloaded := NewRBChangesCollection(db, logging.NewLogger(nil))
+			assert.Equal(t, int64(7), reloaded.ChangeNumber())
+			all, fetchErr := reloaded.FetchAll()
+			require.NoError(t, fetchErr)
+			assert.Equal(t, []string{"first"}, rbNames(all))
+		})
+	})
+
 	t.Run("injected feature flag and rule based segment replace failures keep prior snapshot and cursor", func(t *testing.T) {
 		db, err := NewBoltWrapper(BoltInMemoryMode, nil)
 		require.NoError(t, err)

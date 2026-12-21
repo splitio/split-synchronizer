@@ -1,0 +1,524 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"math"
+	"math/bits"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+)
+
+type admissionCtxKey struct{}
+
+func newTestAdmission(t *testing.T, resources conf.ResourceConfig) *FetchAdmission {
+	t.Helper()
+	admission, err := NewFetchAdmission(resources)
+	if err != nil {
+		t.Fatalf("NewFetchAdmission returned an error: %v", err)
+	}
+	return admission
+}
+
+func TestWeightedAdmission(t *testing.T) {
+	t.Run("invalid weights", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 3})
+		for _, weight := range []int64{-1, 0, 4, math.MaxInt64} {
+			if _, err := admission.Acquire(context.Background(), weight); !errors.Is(err, ErrInvalidFetchWeight) {
+				t.Fatalf("weight %d error = %v, want ErrInvalidFetchWeight", weight, err)
+			}
+		}
+	})
+
+	t.Run("saturation and idempotent release", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 3})
+		ctx := context.Background()
+		firstRelease, err := admission.Acquire(ctx, 2)
+		if err != nil {
+			t.Fatalf("first acquire failed: %v", err)
+		}
+		secondRelease, err := admission.Acquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("second acquire failed: %v", err)
+		}
+
+		blockedCtx, cancelBlocked := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancelBlocked()
+		if _, err := admission.Acquire(blockedCtx, 1); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("acquire at capacity error = %v, want deadline exceeded", err)
+		}
+
+		secondRelease()
+		secondRelease()
+		secondRelease()
+		firstRelease()
+
+		// Repeated releases must return the permits only once: if they leaked
+		// extra capacity, the second weight-3 acquire below would succeed.
+		fullRelease, err := admission.Acquire(ctx, 3)
+		if err != nil {
+			t.Fatalf("all releases must restore full capacity: %v", err)
+		}
+		extraCtx, cancelExtra := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancelExtra()
+		if _, err := admission.Acquire(extraCtx, 1); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("repeated release must not create extra capacity, error = %v", err)
+		}
+		fullRelease()
+	})
+
+	t.Run("cancellation takes no permits", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 3})
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		// Capacity is free, so only an explicit context check can reject this.
+		if _, err := admission.Acquire(cancelledCtx, 1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled acquire error = %v, want context canceled", err)
+		}
+		release, err := admission.Acquire(context.Background(), 3)
+		if err != nil {
+			t.Fatalf("cancelled acquire must not hold permits: %v", err)
+		}
+		release()
+	})
+
+	t.Run("waiting acquire is released by cancellation", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
+		release, err := admission.Acquire(context.Background(), 1)
+		if err != nil {
+			t.Fatalf("acquire failed: %v", err)
+		}
+		defer release()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		result := make(chan error, 1)
+		go func() {
+			_, err := admission.Acquire(ctx, 1)
+			result <- err
+		}()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting acquire error = %v, want context canceled", err)
+		}
+	})
+
+	t.Run("shared admission never exceeds permits", func(t *testing.T) {
+		const permits = 3
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: permits})
+
+		var inFlight, peak int64
+		var wg sync.WaitGroup
+		for i := 0; i < 50; i++ {
+			wg.Add(1)
+			weight := int64(1 + i%permits)
+			go func() {
+				defer wg.Done()
+				release, err := admission.Acquire(context.Background(), weight)
+				if err != nil {
+					t.Errorf("shared acquire failed: %v", err)
+					return
+				}
+				defer release()
+
+				now := atomic.AddInt64(&inFlight, weight)
+				for {
+					old := atomic.LoadInt64(&peak)
+					if now <= old || atomic.CompareAndSwapInt64(&peak, old, now) {
+						break
+					}
+				}
+				time.Sleep(time.Millisecond)
+				atomic.AddInt64(&inFlight, -weight)
+			}()
+		}
+		wg.Wait()
+
+		if got := atomic.LoadInt64(&peak); got > permits {
+			t.Fatalf("in-flight weight peaked at %d, want at most %d", got, permits)
+		}
+		if got := atomic.LoadInt64(&peak); got == 0 {
+			t.Fatal("no acquisition was ever granted")
+		}
+	})
+}
+
+func TestFetchAdmissionAndJitter(t *testing.T) {
+	t.Run("construction validation", func(t *testing.T) {
+		if _, err := NewFetchAdmission(conf.ResourceConfig{}); err == nil {
+			t.Fatal("zero fetch permits must fail")
+		}
+		if _, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: -1}); err == nil {
+			t.Fatal("negative fetch permits must fail")
+		}
+		if _, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: maxPlatformInt()}); err != nil {
+			t.Fatalf("largest platform int fetch permits must be accepted: %v", err)
+		}
+		if bits.UintSize == 32 {
+			// Parity with conf/cells.go: permits above the platform int range fail.
+			if _, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: int64(math.MaxInt32) + 1}); err == nil {
+				t.Fatal("fetch permits above the platform int range must fail")
+			}
+		}
+		if _, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: -1}); err == nil {
+			t.Fatal("negative jitter must fail")
+		}
+		maxJitterMs := int64(math.MaxInt64) / int64(time.Millisecond)
+		if _, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: maxJitterMs}); err != nil {
+			t.Fatalf("largest safe jitter must be accepted: %v", err)
+		}
+		if _, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: maxJitterMs + 1}); err == nil {
+			t.Fatal("overflowing jitter must fail")
+		}
+	})
+
+	t.Run("default jitter is bounded and inclusive", func(t *testing.T) {
+		if got, err := randomJitter(0); err != nil || got != 0 {
+			t.Fatalf("zero bound = %v, %v, want 0, nil", got, err)
+		}
+		sawZero, sawOne := false, false
+		for i := 0; i < 256; i++ {
+			got, err := randomJitter(1)
+			if err != nil {
+				t.Fatalf("randomJitter returned an error: %v", err)
+			}
+			switch got {
+			case 0:
+				sawZero = true
+			case 1:
+				sawOne = true
+			default:
+				t.Fatalf("jitter %v outside [0, 1ns]", got)
+			}
+		}
+		if !sawZero || !sawOne {
+			t.Fatalf("both inclusive bounds must be reachable, sawZero=%v sawOne=%v", sawZero, sawOne)
+		}
+		for _, bound := range []time.Duration{time.Millisecond, time.Hour, time.Duration(math.MaxInt64)} {
+			for i := 0; i < 64; i++ {
+				got, err := randomJitter(bound)
+				if err != nil {
+					t.Fatalf("randomJitter(%v) returned an error: %v", bound, err)
+				}
+				if got < 0 || got > bound {
+					t.Fatalf("jitter %v outside [0, %v]", got, bound)
+				}
+			}
+		}
+	})
+
+	t.Run("injected jitter is bounded by configuration", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 40})
+		var bound atomic.Int64
+		admission.jitter = func(max time.Duration) (time.Duration, error) {
+			bound.Store(int64(max))
+			return 0, nil
+		}
+		if err := admission.WaitForJitter(context.Background()); err != nil {
+			t.Fatalf("jitter failed: %v", err)
+		}
+		if got := time.Duration(bound.Load()); got != 40*time.Millisecond {
+			t.Fatalf("jitter bound = %v, want 40ms", got)
+		}
+	})
+
+	t.Run("jitter source failure is reported", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1})
+		sentinel := errors.New("entropy unavailable")
+		admission.jitter = func(time.Duration) (time.Duration, error) { return 0, sentinel }
+		if err := admission.WaitForJitter(context.Background()); !errors.Is(err, sentinel) {
+			t.Fatalf("jitter error = %v, want sentinel", err)
+		}
+	})
+
+	t.Run("cancelled context skips jitter", func(t *testing.T) {
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, resources := range []conf.ResourceConfig{
+			{FetchPermits: 1, MaxJitterMs: 40},
+			{FetchPermits: 1},
+		} {
+			admission := newTestAdmission(t, resources)
+			if err := admission.WaitForJitter(cancelledCtx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled jitter error = %v, want context canceled", err)
+			}
+		}
+		zeroJitter := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
+		if err := zeroJitter.WaitForJitter(context.Background()); err != nil {
+			t.Fatalf("zero jitter must not fail: %v", err)
+		}
+	})
+
+	t.Run("mid-wait cancellation", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1})
+		started := make(chan struct{})
+		admission.jitter = func(time.Duration) (time.Duration, error) {
+			close(started)
+			return time.Hour, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- admission.WaitForJitter(ctx) }()
+		<-started
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("mid-wait cancellation error = %v, want context canceled", err)
+		}
+	})
+
+	t.Run("concurrent jitter", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 2})
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := admission.WaitForJitter(context.Background()); err != nil {
+					t.Errorf("concurrent jitter failed: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("canceled jitter never starts delegate", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1})
+		jitterStarted := make(chan struct{})
+		admission.jitter = func(time.Duration) (time.Duration, error) {
+			close(jitterStarted)
+			return time.Hour, nil
+		}
+		var calls atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- admission.Go(ctx, 1, func(context.Context) { calls.Add(1) })
+		}()
+		<-jitterStarted
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled jitter error = %v, want context canceled", err)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("delegate ran %d times after canceled jitter", got)
+		}
+		assertFullCapacity(t, admission, 1)
+	})
+
+	t.Run("canceled acquisition never starts delegate", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1})
+		admission.jitter = func(time.Duration) (time.Duration, error) { return 0, nil }
+		held, err := admission.Acquire(context.Background(), 1)
+		if err != nil {
+			t.Fatalf("acquire failed: %v", err)
+		}
+		defer held()
+
+		var calls atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- admission.Go(ctx, 1, func(context.Context) { calls.Add(1) })
+		}()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled acquisition error = %v, want context canceled", err)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("delegate ran %d times after canceled acquisition", got)
+		}
+
+		// A context canceled before the call must not start work even with
+		// free capacity.
+		held()
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		if err := admission.Go(canceledCtx, 1, func(context.Context) { calls.Add(1) }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled error = %v, want context canceled", err)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("delegate ran %d times for a pre-canceled context", got)
+		}
+		assertFullCapacity(t, admission, 1)
+	})
+
+	t.Run("saturation until deadline never starts delegate", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 1})
+		admission.jitter = func(time.Duration) (time.Duration, error) { return 0, nil }
+		held, err := admission.Acquire(context.Background(), 2)
+		if err != nil {
+			t.Fatalf("acquire failed: %v", err)
+		}
+		defer held()
+
+		var calls atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := admission.Go(ctx, 1, func(context.Context) { calls.Add(1) }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("saturated admission error = %v, want deadline exceeded", err)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("delegate ran %d times while saturated", got)
+		}
+	})
+
+	t.Run("invalid weight and jitter failure never start delegate", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 1})
+		var jitterCalls, calls atomic.Int32
+		sentinel := errors.New("entropy unavailable")
+		admission.jitter = func(time.Duration) (time.Duration, error) {
+			jitterCalls.Add(1)
+			return 0, sentinel
+		}
+		delegate := func(context.Context) { calls.Add(1) }
+		if err := admission.Go(context.Background(), 3, delegate); !errors.Is(err, ErrInvalidFetchWeight) {
+			t.Fatalf("invalid weight error = %v, want ErrInvalidFetchWeight", err)
+		}
+		if got := jitterCalls.Load(); got != 0 {
+			t.Fatalf("invalid weight must be rejected before jitter, jitter ran %d times", got)
+		}
+		if err := admission.Go(context.Background(), 1, delegate); !errors.Is(err, sentinel) {
+			t.Fatalf("jitter failure error = %v, want sentinel", err)
+		}
+		if err := admission.Go(context.Background(), 1, nil); err == nil {
+			t.Fatal("nil delegate must be rejected")
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("delegate ran %d times on error paths", got)
+		}
+		assertFullCapacity(t, admission, 2)
+	})
+
+	t.Run("successful admission runs delegate and releases capacity", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 1})
+		admission.jitter = func(time.Duration) (time.Duration, error) { return 0, nil }
+
+		started := make(chan context.Context, 1)
+		proceed := make(chan struct{})
+		done := make(chan struct{})
+		ctx := context.WithValue(context.Background(), admissionCtxKey{}, "marker")
+		err := admission.Go(ctx, 2, func(delegateCtx context.Context) {
+			defer close(done)
+			started <- delegateCtx
+			<-proceed
+		})
+		if err != nil {
+			t.Fatalf("admission failed: %v", err)
+		}
+		delegateCtx := <-started
+		if got := delegateCtx.Value(admissionCtxKey{}); got != "marker" {
+			t.Fatalf("delegate context value = %v, want the caller context", got)
+		}
+
+		// While the delegate runs it still holds both permits.
+		busyCtx, cancelBusy := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelBusy()
+		if _, err := admission.Acquire(busyCtx, 1); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("capacity must be held during delegate work, error = %v", err)
+		}
+
+		close(proceed)
+		<-done
+		assertFullCapacity(t, admission, 2)
+	})
+}
+
+func TestFetchWholeFlightDeadlineAndSerialCancellation(t *testing.T) {
+	t.Run("one deadline suppresses stale success and cleans up", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
+		var flight SerialFetchFlight
+		started := time.Now()
+		err := admission.RunSerial(context.Background(), &flight, 1, 80*time.Millisecond, func(ctx context.Context) error {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("whole-flight context has no deadline")
+			}
+
+			// The first page completes normally. A later dependency must use the
+			// same deadline instead of receiving a fresh per-page timeout.
+			timer := time.NewTimer(15 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			<-ctx.Done()
+			return nil // a late nil must not become stale success
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("whole-flight error = %v, want deadline exceeded", err)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("whole-flight deadline took %v, want one bounded deadline", elapsed)
+		}
+		assertFullCapacity(t, admission, 1)
+
+		var healthyCalls atomic.Int32
+		err = admission.RunSerial(context.Background(), &flight, 1, time.Second, func(context.Context) error {
+			healthyCalls.Add(1)
+			return nil
+		})
+		if err != nil || healthyCalls.Load() != 1 {
+			t.Fatalf("healthy attempt after cleanup = %v, calls %d", err, healthyCalls.Load())
+		}
+		assertFullCapacity(t, admission, 1)
+	})
+
+	t.Run("serial wait cancellation does not start later work", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
+		var flight SerialFetchFlight
+		firstStarted := make(chan struct{})
+		finishFirst := make(chan struct{})
+		firstDone := make(chan error, 1)
+		go func() {
+			firstDone <- admission.RunSerial(context.Background(), &flight, 1, time.Second, func(context.Context) error {
+				close(firstStarted)
+				<-finishFirst
+				return nil
+			})
+		}()
+		<-firstStarted
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var laterCalls atomic.Int32
+		laterDone := make(chan error, 1)
+		go func() {
+			laterDone <- admission.RunSerial(ctx, &flight, 1, time.Second, func(context.Context) error {
+				laterCalls.Add(1)
+				return nil
+			})
+		}()
+		cancel()
+		if err := <-laterDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled serial wait error = %v, want context canceled", err)
+		}
+		close(finishFirst)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first flight failed: %v", err)
+		}
+		if got := laterCalls.Load(); got != 0 {
+			t.Fatalf("cancelled serial waiter ran %d times", got)
+		}
+		assertFullCapacity(t, admission, 1)
+	})
+}
+
+// assertFullCapacity proves no permits are held by acquiring the whole
+// capacity. It blocks until released permits are returned, bounded by a
+// generous safety deadline that only a leak can reach.
+func assertFullCapacity(t *testing.T, admission *FetchAdmission, capacity int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	release, err := admission.Acquire(ctx, capacity)
+	if err != nil {
+		t.Fatalf("full capacity %d not restored: %v", capacity, err)
+	}
+	release()
+}
