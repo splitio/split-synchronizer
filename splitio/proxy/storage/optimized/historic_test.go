@@ -241,10 +241,16 @@ func TestHistoricReplaceHistorySortsAndDetachesViews(t *testing.T) {
 	exported := historic.Export()
 	assert.Equal(t, []string{"old", "new"}, []string{exported[0].Name, exported[1].Name})
 	assert.Equal(t, "new-set", exported[1].FlagSets[0].Name)
-	assert.Positive(t, historic.SizeBytes())
+	initialSize := historic.SizeBytes()
+	assert.Positive(t, initialSize)
 
 	exported[1].FlagSets[0].Name = "exported-mutation"
 	assert.Equal(t, "new-set", historic.GetUpdatedSince(-1, nil)[1].FlagSets[0].Name)
+
+	withLongerName := historic.Export()
+	withLongerName[0].Name += "-with-additional-name-data"
+	historic.ReplaceHistory(withLongerName)
+	assert.Greater(t, historic.SizeBytes(), initialSize)
 }
 
 // -- code below is for benchmarking random access using hashsets (map[string]struct{}) vs sorted slices + binary search

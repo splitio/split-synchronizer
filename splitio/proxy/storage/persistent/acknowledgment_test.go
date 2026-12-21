@@ -30,6 +30,7 @@ func (w *failingBoltWrapper) Update(f func(tx *bolt.Tx) error) error {
 type blockingBoltWrapper struct {
 	*BoltDBWrapper
 	holdNextUpdate bool
+	onBlocked      func()
 	entered        chan struct{}
 	release        chan struct{}
 }
@@ -37,6 +38,9 @@ type blockingBoltWrapper struct {
 func (w *blockingBoltWrapper) Update(f func(tx *bolt.Tx) error) error {
 	if w.holdNextUpdate {
 		w.holdNextUpdate = false
+		if w.onBlocked != nil {
+			w.onBlocked()
+		}
 		close(w.entered)
 		<-w.release
 	}
@@ -292,6 +296,16 @@ func TestPersistenceAcknowledgmentAndCursorAtomicity(t *testing.T) {
 		segments := NewSegmentChangesCollection(wrapper, logging.NewLogger(nil))
 		require.NoError(t, segments.Update("seg", set.NewSet("k1"), set.NewSet(), 5))
 
+		setStarted := make(chan struct{})
+		setDone := make(chan struct{})
+		wrapper.onBlocked = func() {
+			go func() {
+				close(setStarted)
+				segments.SetChangeNumber("seg", 9)
+				close(setDone)
+			}()
+			<-setStarted
+		}
 		wrapper.holdNextUpdate = true
 		updateDone := make(chan error, 1)
 		go func() {
@@ -299,11 +313,14 @@ func TestPersistenceAcknowledgmentAndCursorAtomicity(t *testing.T) {
 		}()
 		<-wrapper.entered
 
-		setDone := make(chan struct{})
-		go func() {
-			segments.SetChangeNumber("seg", 9)
-			close(setDone)
-		}()
+		select {
+		case <-setDone:
+			close(wrapper.release)
+			require.NoError(t, <-updateDone)
+			t.Fatal("SetChangeNumber completed while the in-flight update still held the writer lock")
+		case <-time.After(100 * time.Millisecond):
+			// The started setter must remain blocked until the in-flight update releases the writer lock.
+		}
 		close(wrapper.release)
 
 		require.NoError(t, <-updateDone)
@@ -328,21 +345,24 @@ func TestPersistenceAcknowledgmentAndCursorAtomicity(t *testing.T) {
 		}()
 		<-wrapper.entered
 
-		applyDone := make(chan struct{})
-		var applyErr error
+		applyStarted := make(chan struct{})
+		applyDone := make(chan error, 1)
 		go func() {
-			applyErr = ApplyRestoreCursors(splits, rbs, segments, -1, -1, map[string]int64{"seg": 20})
-			close(applyDone)
+			close(applyStarted)
+			applyDone <- ApplyRestoreCursors(splits, rbs, segments, -1, -1, map[string]int64{"seg": 20})
 		}()
+		<-applyStarted
 		select {
-		case <-applyDone:
+		case applyErr := <-applyDone:
+			close(wrapper.release)
+			require.NoError(t, <-updateDone)
+			t.Fatalf("ApplyRestoreCursors completed before the in-flight update was released: %v", applyErr)
 		case <-time.After(100 * time.Millisecond):
 		}
 		close(wrapper.release)
 
 		require.NoError(t, <-updateDone)
-		<-applyDone
-		require.NoError(t, applyErr)
+		require.NoError(t, <-applyDone)
 		assert.Equal(t, int64(20), segments.ChangeNumber("seg"), "the later restore must not be overwritten by an older in-flight update")
 		item, err := segments.Fetch("seg")
 		require.NoError(t, err)

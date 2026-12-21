@@ -16,6 +16,8 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 )
 
+const ruleBasedSegmentHistoryCapacity = 1000
+
 // ProxyRuleBasedSegmentsStorage defines the interface of a storage that can be used for serving payloads
 // for different requested `since` parameters
 type ProxyRuleBasedSegmentsStorage interface {
@@ -24,7 +26,7 @@ type ProxyRuleBasedSegmentsStorage interface {
 
 // ProxyRuleBasedSegmentsStorageImpl implements the ProxyRuleBasedSegmentsStorage interface and the RuleBasedSegmentProducer interface
 type ProxyRuleBasedSegmentsStorageImpl struct {
-	snapshot      mutexmap.RuleBasedSegmentsStorageImpl
+	snapshot      storage.RuleBasedSegmentsStorage
 	db            *persistent.RBChangesCollection
 	logger        logging.LoggerInterface
 	oldestKnownCN int64
@@ -61,14 +63,14 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) WithRedisWriter(w redisstate.RuleBas
 func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.LoggerInterface, restoreBackup bool) *ProxyRuleBasedSegmentsStorageImpl {
 	disk := persistent.NewRBChangesCollection(db, logger)
 	snapshot := mutexmap.NewRuleBasedSegmentsStorage()
-	historic := optimized.NewHistoricRBChanges(1000)
+	historic := optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
 
 	var initialCN int64 = -1
 	if restoreBackup {
 		initialCN = snapshotFromDiskRB(snapshot, historic, disk, logger)
 	}
 	result := &ProxyRuleBasedSegmentsStorageImpl{
-		snapshot:      *snapshot,
+		snapshot:      snapshot,
 		db:            disk,
 		historic:      historic,
 		logger:        logger,
@@ -99,18 +101,19 @@ func snapshotFromDiskRB(
 	}
 
 	var filtered []dtos.RuleBasedSegmentDTO
+	var cn = src.ChangeNumber()
 	_, hasRestoreCap := src.ServedTillCap()
-	maxEntity := int64(persistent.NoEntityCursor)
 	for idx := range all {
-		if all[idx].ChangeNumber > maxEntity {
-			maxEntity = all[idx].ChangeNumber
+
+		// Legacy snapshots have no committed restore cursor, so retain the max-entity fallback.
+		if thisCN := all[idx].ChangeNumber; !hasRestoreCap && thisCN > cn {
+			cn = thisCN
 		}
 		if all[idx].Status == constants.SplitStatusActive {
 			filtered = append(filtered, all[idx])
 		}
 	}
 
-	cn := persistent.EffectiveCursor(src.ChangeNumber(), hasRestoreCap, maxEntity)
 	dst.Update(filtered, nil, cn)
 	historic.Update(all, nil, cn)
 	if !hasRestoreCap {
@@ -229,7 +232,7 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 		incoming[rbs[idx].Name] = struct{}{}
 	}
 
-	historic := optimized.NewHistoricRBChanges(1000)
+	historic := optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
 	historic.Update(rbs, nil, cn)
 	active := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
 	archived := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
@@ -252,13 +255,13 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 			stale = append(stale, rb)
 		}
 	}
-	if err := p.snapshot.Update(active, append(stale, archived...), cn); err != nil {
-		p.mtx.Unlock()
-		return fmt.Errorf("error replacing rule-based segments snapshot: %w", err)
-	}
+	err := p.snapshot.Update(active, append(stale, archived...), cn)
 	p.historic = historic
 	p.oldestKnownCN = cn
 	p.mtx.Unlock()
+	if err != nil {
+		return fmt.Errorf("error replacing rule-based segments snapshot: %w", err)
+	}
 	return nil
 }
 
@@ -277,8 +280,17 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) SetChangeNumber(cn int64) error {
 	return p.snapshot.SetChangeNumber(cn)
 }
 
-// Update
+// Update applies a change and retains storage logging for callers that discard returned errors.
 func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
+	return p.update(toAdd, toRemove, changeNumber, true)
+}
+
+// UpdateWithoutLogging applies a change without logging failures, leaving error reporting to the caller.
+func (p *ProxyRuleBasedSegmentsStorageImpl) UpdateWithoutLogging(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
+	return p.update(toAdd, toRemove, changeNumber, false)
+}
+
+func (p *ProxyRuleBasedSegmentsStorageImpl) update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64, logFailure bool) error {
 	p.writeMtx.Lock()
 	defer p.writeMtx.Unlock()
 
@@ -292,14 +304,22 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 		// A valid empty page only advances the cursor. Persist it before publishing so a failed write leaves
 		// the in-memory cursor behind and lets the same page be retried.
 		if err := p.db.UpdateWithError(nil, nil, changeNumber); err != nil {
-			// The commons updater discards the returned error, so this path must log the failure too.
-			p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d: %v", changeNumber, err))
+			if logFailure {
+				p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d: %v", changeNumber, err))
+			}
 			return fmt.Errorf("error persisting rule-based segments: %w", err)
 		}
 		p.mtx.Lock()
-		p.setStartingPointLocked(changeNumber)
-		err := p.snapshot.SetChangeNumber(changeNumber)
+		var err error
+		published := p.db.PublishIfCurrent(changeNumber, func() {
+			p.setStartingPointLocked(changeNumber)
+			err = p.snapshot.SetChangeNumber(changeNumber)
+		})
 		p.mtx.Unlock()
+		if !published {
+			p.logger.Debug(fmt.Sprintf("skipping stale rule-based segment publication at change number %d", changeNumber))
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("error updating rule-based segments snapshot change number: %w", err)
 		}
@@ -311,14 +331,21 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	// Bolt I/O still runs outside p.mtx, so incremental readers continue while the transaction is stalled.
 	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 
+	var snapshotErr error
 	p.mtx.Lock()
 	if errDB == nil {
-		p.setStartingPointLocked(changeNumber)
-		if err := p.snapshot.Update(toAdd, toRemove, changeNumber); err != nil {
+		published := p.db.PublishIfCurrent(changeNumber, func() {
+			p.setStartingPointLocked(changeNumber)
+			snapshotErr = p.snapshot.Update(toAdd, toRemove, changeNumber)
+			// Bolt already committed this batch. Preserve history and Redis even if the snapshot fails,
+			// since dropping a committed change from those sinks would lose it for incremental consumers.
+			p.historic.Update(toAdd, toRemove, changeNumber)
+		})
+		if !published {
 			p.mtx.Unlock()
-			return fmt.Errorf("error updating rule-based segments snapshot: %w", err)
+			p.logger.Debug(fmt.Sprintf("skipping stale rule-based segment publication at change number %d", changeNumber))
+			return nil
 		}
-		p.historic.Update(toAdd, toRemove, changeNumber)
 	}
 	redis := p.redis
 	p.mtx.Unlock()
@@ -327,9 +354,11 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
 	// skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned follow-up:
 	// resync from the in-memory snapshot instead of Bolt.
-	if errDB != nil {
-		// the commons updater discards the returned error, so the failure is logged here
+	if errDB != nil && logFailure {
 		p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d%s: %v", changeNumber, queuedNote(redis != nil), errDB))
+	}
+	if snapshotErr != nil && logFailure {
+		p.logger.Error(fmt.Sprintf("error updating rule-based segments snapshot: %v", snapshotErr))
 	}
 	// enqueue to the Redis writer outside the lock so the sink never blocks storage readers.
 	if redis != nil {
@@ -337,6 +366,9 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	}
 	if errDB != nil {
 		return fmt.Errorf("error persisting rule-based segments: %w", errDB)
+	}
+	if snapshotErr != nil {
+		return fmt.Errorf("error updating rule-based segments snapshot: %w", snapshotErr)
 	}
 	return nil
 }

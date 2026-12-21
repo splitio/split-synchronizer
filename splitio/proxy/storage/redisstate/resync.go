@@ -494,6 +494,9 @@ func (w *Writer) startupPurge() error {
 		if !errors.Is(err, errReadOnly) {
 			w.logger.Error(fmt.Sprintf("redis state: reading meta for the expiry purge failed, it reruns at the next purge or start: %v", err))
 		}
+		if !purgeRecoveryExcluded(err) {
+			w.requestResyncIfDegraded()
+		}
 		return nil
 	}
 	if fp, ok := fields[FingerprintField]; ok && fp != w.fingerprint {
@@ -505,10 +508,16 @@ func (w *Writer) startupPurge() error {
 	case errors.Is(err, errStopped):
 		w.logger.Info("redis state: expiry purge cut short by Stop, it reruns at the next purge or start")
 		return err
-	case err != nil && !errors.Is(err, ErrFenced) && !errors.Is(err, errReadOnly):
+	case err != nil && !purgeRecoveryExcluded(err):
 		w.logger.Error(fmt.Sprintf("redis state: the expiry purge stopped early, it reruns at the next purge or start: %v", err))
+		// Only a retry that left the writer degraded needs a clean resync; other failures retry at the next purge.
+		w.requestResyncIfDegraded()
 	}
 	return nil
+}
+
+func purgeRecoveryExcluded(err error) bool {
+	return errors.Is(err, errStopped) || errors.Is(err, ErrFenced) || errors.Is(err, errReadOnly)
 }
 
 // purgeLastCount returns the count of the last PurgeScript call. It uses GET, never HGETALL: the meta hash grows with segments.

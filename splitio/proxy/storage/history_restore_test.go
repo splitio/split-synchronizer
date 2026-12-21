@@ -62,6 +62,12 @@ func TestSplitRestoreCapAndLegacyCursorBehavior(t *testing.T) {
 		splits := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), true)
 		assert.Equal(t, int64(4), mustCN(t, splits))
 		splits.LiftServedTillCap()
+		assert.Equal(t, int64(4), mustCN(t, splits), "lifting the cap must retain the restored in-memory cursor")
+		assert.Equal(t, int64(10), splits.tillCap.apply("", 10, 0), "lifting must remove the in-memory cap")
+		reloaded := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+		assert.Equal(t, int64(4), reloaded.ChangeNumber(), "lifting the cap must retain the persisted committed cursor")
+		_, capped := reloaded.ServedTillCap()
+		assert.False(t, capped, "lifting the cap must clear the persisted cap")
 	})
 
 	t.Run("clear failure is logged and the in-memory cap still lifts", func(t *testing.T) {
@@ -123,6 +129,12 @@ func TestRBUpdatesRestoreCapsAndReplacement(t *testing.T) {
 		rules := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), true)
 		assert.Equal(t, int64(4), mustRBCN(t, rules))
 		rules.LiftServedTillCap()
+		assert.Equal(t, int64(4), mustRBCN(t, rules), "lifting the cap must retain the restored in-memory cursor")
+		assert.Equal(t, int64(10), rules.tillCap.apply("", 10, 0), "lifting must remove the in-memory cap")
+		reloaded := persistent.NewRBChangesCollection(db, logging.NewLogger(nil))
+		assert.Equal(t, int64(4), reloaded.ChangeNumber(), "lifting the cap must retain the persisted committed cursor")
+		_, capped := reloaded.ServedTillCap()
+		assert.False(t, capped, "lifting the cap must clear the persisted cap")
 	})
 
 	t.Run("legacy restore advances to the newest entity", func(t *testing.T) {
@@ -147,4 +159,29 @@ func TestRBUpdatesRestoreCapsAndReplacement(t *testing.T) {
 		require.Len(t, logger.errors, 1)
 		assert.Contains(t, logger.errors[0], "clearing persisted rule-based segment restore cap")
 	})
+}
+
+func TestMetadataOnlyRestorePreloadsFlagAndRBSCursors(t *testing.T) {
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	splits := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+	rules := persistent.NewRBChangesCollection(db, logging.NewLogger(nil))
+	require.NoError(t, persistent.ApplyRestoreCursors(splits, rules, nil, 10, 11, nil))
+
+	reloadedSplits := persistent.NewSplitChangesCollection(db, logging.NewLogger(nil))
+	reloadedRules := persistent.NewRBChangesCollection(db, logging.NewLogger(nil))
+	flags, err := reloadedSplits.FetchAll()
+	assert.NoError(t, err)
+	assert.Empty(t, flags)
+	ruleBasedSegments, err := reloadedRules.FetchAll()
+	assert.NoError(t, err)
+	assert.Empty(t, ruleBasedSegments)
+
+	flagStorage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), true)
+	ruleStorage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), true)
+	assert.Empty(t, flagStorage.All())
+	assert.Empty(t, ruleStorage.All())
+	assert.Equal(t, int64(10), mustCN(t, flagStorage))
+	assert.Equal(t, int64(11), mustRBCN(t, ruleStorage))
 }

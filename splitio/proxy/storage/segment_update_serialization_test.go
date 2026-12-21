@@ -79,23 +79,28 @@ func TestSegmentUpdateSerializesOlderOverlapAcrossAllState(t *testing.T) {
 	}
 
 	newerErr := make(chan error, 1)
+	newerStarted := make(chan struct{})
 	go func() {
+		close(newerStarted)
 		newerErr <- ss.Update("seg", set.NewSet("newer"), set.NewSet("initial", "older"), 20)
 	}()
-
-	newerCompleted := false
+	select {
+	case <-newerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("newer update did not start")
+	}
+	if ss.writeMtx.TryLock() {
+		ss.writeMtx.Unlock()
+		t.Fatal("older update released the write lock while blocked in the membership cache")
+	}
 	select {
 	case err := <-newerErr:
-		require.NoError(t, err)
-		newerCompleted = true
-	case <-time.After(250 * time.Millisecond):
-		// A serialized newer update cannot pass the paused older one. Release the older one so both can finish.
+		t.Fatalf("newer update finished before the older update was released: %v", err)
+	default:
 	}
 	close(cache.release)
 	require.NoError(t, <-olderErr)
-	if !newerCompleted {
-		require.NoError(t, <-newerErr)
-	}
+	require.NoError(t, <-newerErr)
 
 	cn, err := ss.ChangeNumber("seg")
 	require.NoError(t, err)

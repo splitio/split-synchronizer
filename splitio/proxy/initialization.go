@@ -647,6 +647,12 @@ func (l *errCountLogger) Error(msg ...interface{}) {
 	}
 }
 
+func (l *errCountLogger) resetForDecode() {
+	l.errors = 0
+	l.messages = nil
+	l.capture = false
+}
+
 // peekSnapshotFlagCN opens the snapshot database read-only and returns its highest flag change number, archived flags
 // included, like the storage does at preload: 0 or more for a readable bucket, -1 when the flags cannot be read. An
 // error means the database cannot be opened. The database is closed before return, so the real open can reuse the path.
@@ -666,8 +672,7 @@ func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, err
 		logger.Warning(fmt.Sprintf("snapshot feature flag metadata unreadable, comparing as -1: %s", strings.Join(counter.messages, "; ")))
 		return -1, nil
 	}
-	counter.capture = false
-	counter.messages = nil
+	counter.resetForDecode()
 	all, err := collection.FetchAll()
 	if err != nil {
 		if !errors.Is(err, persistent.ErrorBucketNotFound) {

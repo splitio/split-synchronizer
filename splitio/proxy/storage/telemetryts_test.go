@@ -18,7 +18,7 @@ func (c *mockClock) Now() time.Time {
 }
 
 func TestHistoricProxyTelemetry(t *testing.T) {
-	clk := mockClock{base: time.Now()}
+	clk := mockClock{base: time.Now().Truncate(time.Minute)}
 	toWrap := NewProxyTelemetryFacade()
 	timesliced := NewTimeslicedProxyEndpointTelemetry(toWrap, 60, 5)
 	timesliced.clock = &clk

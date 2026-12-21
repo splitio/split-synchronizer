@@ -18,6 +18,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // boltDownDBWrapper makes every local store write fail; reads go to the real in-memory wrapper
@@ -640,4 +641,49 @@ func TestFlagWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
 
 	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 201, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 201)
 	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
+}
+
+func TestSplitStalePublicationLogsAndSkipsRedis(t *testing.T) {
+	tests := []struct {
+		name   string
+		update func(*ProxySplitStorageImpl) error
+	}{
+		{
+			name: "update",
+			update: func(splits *ProxySplitStorageImpl) error {
+				return splits.UpdateWithError([]dtos.SplitDTO{{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
+			},
+		},
+		{
+			name: "empty update",
+			update: func(splits *ProxySplitStorageImpl) error {
+				return splits.UpdateWithError(nil, nil, 5)
+			},
+		},
+		{
+			name: "candidate",
+			update: func(splits *ProxySplitStorageImpl) error {
+				return splits.UpdateCandidate([]dtos.SplitDTO{{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := logging.NewLogger(&logging.LoggerOptions{DebugWriter: &buf, LogLevel: logging.LevelDebug})
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			splits := NewProxySplitStorage(db, logger, flagsets.NewFlagSetFilter(nil), false)
+			rbs := persistent.NewRBChangesCollection(db, logger)
+			require.NoError(t, persistent.ApplyRestoreCursors(splits.db, rbs, nil, 10, 11, nil))
+			writer := &recordingFlagWriter{}
+			splits.WithRedisWriter(writer)
+
+			require.NoError(t, test.update(splits))
+			assert.Contains(t, buf.String(), "skipping stale feature flag publication at change number 5")
+			assert.Equal(t, 0, writer.calls, "stale state must not be enqueued to Redis")
+		})
+	}
 }

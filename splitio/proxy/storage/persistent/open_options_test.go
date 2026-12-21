@@ -36,11 +36,47 @@ func TestBoltOpenOptionsAndDurability(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = held.Close() })
 
+		const timeout = 25 * time.Millisecond
 		started := time.Now()
-		db, err := NewBoltWrapper(path, &bolt.Options{Timeout: 30 * time.Millisecond})
+		db, err := NewBoltWrapper(path, &bolt.Options{Timeout: timeout})
 		assert.Nil(t, db)
 		require.Error(t, err)
+		assert.ErrorContains(t, err, "timeout")
 		assert.Less(t, time.Since(started), time.Second)
+	})
+
+	t.Run("the default write open timeout is applied", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "default-timeout.db")
+		held, err := bolt.Open(path, 0644, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = held.Close() })
+
+		type openResult struct {
+			db  *BoltDBWrapper
+			err error
+		}
+		result := make(chan openResult, 1)
+		go func() {
+			db, openErr := NewBoltWrapper(path, nil)
+			result <- openResult{db: db, err: openErr}
+		}()
+
+		select {
+		case opened := <-result:
+			if opened.db != nil {
+				require.NoError(t, opened.db.Discard())
+			}
+			assert.Nil(t, opened.db)
+			require.Error(t, opened.err)
+			assert.ErrorContains(t, opened.err, "timeout")
+		case <-time.After(3 * defaultBoltOpenTimeout):
+			require.NoError(t, held.Close())
+			opened := <-result
+			if opened.db != nil {
+				require.NoError(t, opened.db.Discard())
+			}
+			t.Fatal("NewBoltWrapper did not apply its default open timeout")
+		}
 	})
 
 	t.Run("canonical and aliased duplicate paths are rejected", func(t *testing.T) {

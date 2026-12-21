@@ -81,9 +81,76 @@ func TestSegmentSyncPersistsIncrementalEmptyPages(t *testing.T) {
 	cacheFlusher.AssertExpectations(t)
 }
 
-func TestCursorAdvancingSegmentFetcherOnlyPersistsIncrementalEmptyPages(t *testing.T) {
+func TestCacheAwareSegmentSyncCommitsNonEmptyPageOnce(t *testing.T) {
+	currentCN := int64(10)
+	updates := 0
+	segments := commonsmocks.MockSegmentStorage{
+		ChangeNumberCall: func(name string) (int64, error) {
+			assert.Equal(t, "segment-1", name)
+			return currentCN, nil
+		},
+		UpdateCall: func(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+			updates++
+			assert.Equal(t, "segment-1", name)
+			assert.True(t, toAdd.Has("key-2"))
+			assert.Equal(t, 1, toAdd.Size())
+			assert.True(t, toRemove.IsEmpty())
+			assert.Equal(t, int64(11), changeNumber)
+			currentCN = changeNumber
+			return nil
+		},
+	}
+
+	requests := 0
+	fetcher := fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+		requests++
+		if requests == 1 {
+			return &dtos.SegmentChangesDTO{Name: name, Since: 10, Till: 11, Added: []string{"key-2"}}, nil
+		}
+		return &dtos.SegmentChangesDTO{Name: name, Since: 11, Till: 11}, nil
+	}}
+	telemetry := commonsmocks.MockTelemetryStorage{
+		RecordSyncLatencyCall:    func(int, time.Duration) {},
+		RecordSuccessfulSyncCall: func(int, time.Time) {},
+	}
+	monitor := healthmocks.MockApplicationMonitor{NotifyEventCall: func(int) {}}
+	var cacheFlusher mocks.CacheFlusherMock
+	cacheFlusher.On("EvictBySurrogate", MakeSurrogateForSegmentChanges("segment-1")).Once()
+	cacheFlusher.On("EvictBySurrogate", MembershipsSurrogate).Once()
+	cacheFlusher.On("Evict", "/api/mySegments/key-2").Once()
+	cacheFlusher.On("Evict", "gzip::/api/mySegments/key-2").Once()
+	synchronizer := NewCacheAwareSegmentSyncForPolling(
+		commonsmocks.MockSplitStorage{},
+		&segments,
+		&commonsmocks.MockRuleBasedSegmentStorage{},
+		fetcher,
+		logging.NewLogger(nil),
+		telemetry,
+		&cacheFlusher,
+		monitor,
+	)
+
+	result, err := synchronizer.SynchronizeSegment("segment-1", nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(11), result.NewChangeNumber)
+	assert.Equal(t, []string{"key-2"}, result.UpdatedKeys)
+	assert.Equal(t, 2, requests)
+	assert.Equal(t, 1, updates, "the page must be committed exactly once")
+	cacheFlusher.AssertExpectations(t)
+}
+
+func TestCursorAdvancingSegmentFetcherPersistsPagesBeforeReturningThem(t *testing.T) {
 	var segmentStorage mocks.SegmentStorageMock
-	segmentStorage.On("Update", "segment-1", mock.MatchedBy(func(keys *set.ThreadUnsafeSet) bool { return keys.IsEmpty() }), mock.MatchedBy(func(keys *set.ThreadUnsafeSet) bool { return keys.IsEmpty() }), int64(11)).Return(nil).Once()
+	emptyKeys := func(keys *set.ThreadUnsafeSet) bool { return keys.IsEmpty() }
+	segmentStorage.On("Update", "segment-1", mock.MatchedBy(emptyKeys), mock.MatchedBy(emptyKeys), int64(10)).Return(nil).Once()
+	segmentStorage.On("Update", "segment-1", mock.MatchedBy(emptyKeys), mock.MatchedBy(emptyKeys), int64(11)).Return(nil).Once()
+	segmentStorage.On(
+		"Update",
+		"segment-1",
+		mock.MatchedBy(func(keys *set.ThreadUnsafeSet) bool { return keys.Has("key-1") && keys.Size() == 1 }),
+		mock.MatchedBy(emptyKeys),
+		int64(13),
+	).Return(nil).Once()
 	fetcher := cursorAdvancingSegmentFetcher{
 		storage: &segmentStorage,
 		wrapped: fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
@@ -123,7 +190,7 @@ func TestCacheAwareSegmentSyncCursorFailureLoggingOwnership(t *testing.T) {
 				_, err := synchronizer.SynchronizeSegments()
 				return err
 			},
-			wantStorageErrors: 0,
+			wantStorageErrors: 1,
 		},
 		{
 			name:       "periodic polling",
@@ -193,8 +260,98 @@ func TestCacheAwareSegmentSyncCursorFailureLoggingOwnership(t *testing.T) {
 				monitor,
 			)
 
-			require.Error(t, test.synchronize(synchronizer))
+			syncErr := test.synchronize(synchronizer)
+			require.Error(t, syncErr)
+			assert.ErrorContains(t, syncErr, "injected local store failure")
 			assert.Equal(t, test.wantStorageErrors, logger.errors)
+
+			wrapper.down = false
+			changeNumber, cnErr := segments.ChangeNumber("segment-1")
+			require.NoError(t, cnErr)
+			assert.Equal(t, int64(10), changeNumber, "a failed cursor write must leave the previous cursor intact")
+		})
+	}
+}
+
+func TestCacheAwareSegmentSyncPropagatesPersistenceFailuresForEveryPageType(t *testing.T) {
+	tests := []struct {
+		name       string
+		seed       bool
+		page       dtos.SegmentChangesDTO
+		expectedCN int64
+	}{
+		{
+			name:       "initial empty page",
+			page:       dtos.SegmentChangesDTO{Since: -1, Till: 10},
+			expectedCN: -1,
+		},
+		{
+			name:       "page with added keys",
+			seed:       true,
+			page:       dtos.SegmentChangesDTO{Since: 10, Till: 11, Added: []string{"key-2"}},
+			expectedCN: 10,
+		},
+		{
+			name:       "page with removed keys",
+			seed:       true,
+			page:       dtos.SegmentChangesDTO{Since: 10, Till: 11, Removed: []string{"key-1"}},
+			expectedCN: 10,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			wrapper := &cursorFailingBoltWrapper{BoltDBWrapper: db}
+			logger := &cursorReviewLogger{}
+			segments := proxystorage.NewProxySegmentStorage(wrapper, logger, false)
+			if test.seed {
+				require.NoError(t, segments.Update("segment-1", set.NewSet("key-1"), set.NewSet(), 10))
+			}
+			wrapper.down = true
+
+			requests := 0
+			fetcher := fetchermocks.MockSegmentFetcher{FetchCall: func(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+				requests++
+				if requests > 1 {
+					// Bound an updater that discards the write failure and repeats the same cursor.
+					since := options.ChangeNumber()
+					return &dtos.SegmentChangesDTO{Name: name, Since: since, Till: since}, nil
+				}
+				page := test.page
+				page.Name = name
+				return &page, nil
+			}}
+			telemetry := commonsmocks.MockTelemetryStorage{
+				RecordSyncLatencyCall:    func(int, time.Duration) {},
+				RecordSuccessfulSyncCall: func(int, time.Time) {},
+			}
+			monitor := healthmocks.MockApplicationMonitor{NotifyEventCall: func(int) {}}
+			var cacheFlusher mocks.CacheFlusherMock
+			cacheFlusher.On("Evict", mock.Anything).Maybe()
+			cacheFlusher.On("EvictBySurrogate", mock.Anything).Maybe()
+			synchronizer := NewCacheAwareSegmentSyncForPolling(
+				commonsmocks.MockSplitStorage{},
+				segments,
+				&commonsmocks.MockRuleBasedSegmentStorage{},
+				fetcher,
+				logging.NewLogger(nil),
+				telemetry,
+				&cacheFlusher,
+				monitor,
+			)
+
+			_, err = synchronizer.SynchronizeSegment("segment-1", nil)
+			require.Error(t, err)
+			assert.ErrorContains(t, err, "injected local store failure")
+			assert.Equal(t, 1, requests, "a persistence failure must stop the fetch loop immediately")
+			assert.Zero(t, logger.errors, "the polling caller remains the only error-logging owner")
+			changeNumber, cnErr := segments.ChangeNumber("segment-1")
+			require.NoError(t, cnErr)
+			assert.Equal(t, test.expectedCN, changeNumber)
+			assert.Empty(t, cacheFlusher.Calls, "a failed synchronization must not evict cached entries")
 		})
 	}
 }

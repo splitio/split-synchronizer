@@ -4154,6 +4154,69 @@ func TestStartupPurgeLogsFailureAndReturnsNil(t *testing.T) {
 	assert.GreaterOrEqual(t, e.log.errorCount(), 1)
 }
 
+func TestStartupPurgeTransientFailureRequestsRecoveryResync(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.purgeFail = func(int, wtCall) error { return errors.New("temporary purge failure") }
+	recoveryStarted := make(chan struct{})
+	var recoveryOnce sync.Once
+	source := &wtSource{flags: wtFlags("f1"), flagsCn: 7}
+	source.onFlags = func() {
+		if source.flagsCalls == 2 {
+			recoveryOnce.Do(func() { close(recoveryStarted) })
+		}
+	}
+	require.NoError(t, e.w.Start(source))
+
+	wtWaitUntil(t, "a recovery resync after the transient purge failure", func() bool {
+		select {
+		case <-recoveryStarted:
+			return true
+		default:
+			return false
+		}
+	})
+	wtWaitUntil(t, "the recovery resync to clear the degraded state", func() bool {
+		status := e.w.Status()
+		return status.Healthy && status.PendingChanges == 0
+	})
+	assert.NotEmpty(t, e.client.purgeEvals())
+}
+
+func TestStartupPurgeNonDegradedFailuresDoNotRequestRecoveryResync(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.purgeFail = func(int, wtCall) error {
+		e.client.mu.Lock()
+		defer e.client.mu.Unlock()
+		e.client.meta[purgeLastField] = "not-a-cursor"
+		return nil
+	}
+	e.w.canResync = true
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		require.NoError(t, e.w.startupPurge())
+		e.w.mtx.Lock()
+		degraded := e.w.degraded
+		requested := e.w.needResync
+		// Consume any request as the worker would before the next purge interval.
+		e.w.needResync = false
+		e.w.resyncSince = time.Time{}
+		e.w.mtx.Unlock()
+
+		assert.False(t, degraded, "purge attempt %d has no failed Redis operation", attempt)
+		assert.False(t, requested, "purge attempt %d must not request recovery without degradation", attempt)
+	}
+}
+
+func TestStartupPurgeMetaFailureRequestsRecoveryResync(t *testing.T) {
+	client := &wtClient{}
+	e, _ := wtResetFixture(t, client)
+	client.metaErr = errors.New("temporary metadata failure")
+	e.w.canResync = true
+
+	require.NoError(t, e.w.startupPurge())
+	assert.True(t, e.w.needResync, "a transient purge metadata failure must request recovery")
+}
+
 // a purge refused with READONLY is logged once by enterReadOnly, not again by the purge handler
 func TestStartupPurgeReadOnlyLogsOnce(t *testing.T) {
 	c := &wtClient{}
