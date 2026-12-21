@@ -2,6 +2,7 @@ package persistent
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -28,6 +29,21 @@ var ErrSegmentUnreadable = errors.New("segment record is unreadable")
 // ErrorKeyNotFound error type for key not found within a bucket
 var ErrorKeyNotFound = errors.New("key not found")
 
+// ErrBoltPathInUse reports an attempt to open a database already owned by this process.
+var ErrBoltPathInUse = errors.New("bolt database path is already open")
+
+const defaultBoltOpenTimeout = time.Second
+
+type boltPathRegistration struct {
+	owner *BoltDBWrapper
+	info  os.FileInfo
+}
+
+var openBoltPaths = struct {
+	sync.Mutex
+	byPath map[string]boltPathRegistration
+}{byPath: make(map[string]boltPathRegistration)}
+
 // DBWrapper defines the interface for a Persistant storage wrapper
 type DBWrapper interface {
 	Update(func(*bolt.Tx) error) error
@@ -39,16 +55,48 @@ type DBWrapper interface {
 
 // BoltDBWrapper is a boltdb-based implmentation of a persistent storage wrapper
 type BoltDBWrapper struct {
-	wrapped *bolt.DB
-	path    string
-	temp    bool // true only for the throwaway file created by BoltInMemoryMode
-	mutex   sync.Mutex
+	wrapped   *bolt.DB
+	path      string
+	canonical string
+	temp      bool // true only for the throwaway file created by BoltInMemoryMode
+	mutex     sync.Mutex
+	ownership sync.Mutex
+	claimed   bool // set once a private candidate has been handed to a new owner
+	closed    bool
+}
+
+// ClaimPrivateCandidate transfers exclusive ownership of a private BoltInMemoryMode database to the caller.
+// It fails for durable databases, for candidates already claimed, and for discarded candidates.
+func (b *BoltDBWrapper) ClaimPrivateCandidate() error {
+	b.ownership.Lock()
+	defer b.ownership.Unlock()
+	if !b.temp {
+		return errors.New("candidate database is not a private in-memory database")
+	}
+	if b.closed {
+		return errors.New("candidate database is already discarded")
+	}
+	if b.claimed {
+		return errors.New("candidate database is already owned")
+	}
+	b.claimed = true
+	return nil
 }
 
 // Discard closes the db and, when it is a BoltInMemoryMode throwaway, removes its file.
 // A db opened on a real path is only closed, so a snapshot or user file is never deleted.
 func (b *BoltDBWrapper) Discard() error {
+	b.ownership.Lock()
+	b.closed = true
+	b.ownership.Unlock()
 	closeErr := b.wrapped.Close()
+	if closeErr == nil {
+		openBoltPaths.Lock()
+		if registration, ok := openBoltPaths.byPath[b.canonical]; ok && registration.owner == b {
+			delete(openBoltPaths.byPath, b.canonical)
+		}
+		openBoltPaths.Unlock()
+	}
 	if !b.temp {
 		return closeErr
 	}
@@ -158,6 +206,117 @@ func (c *BoltDBCollectionWrapper) Delete(key []byte) error {
 		}
 
 		return nil
+	})
+}
+
+type encodedChange struct {
+	key   []byte
+	value []byte
+}
+
+const (
+	cursorMetadataSuffix = "_CURSOR"
+	changeNumberField    = "changeNumber"
+	servedTillCapField   = "servedTillCap"
+)
+
+func (c *BoltDBCollectionWrapper) saveMetadataInt64Tx(tx *bolt.Tx, field string, value int64) error {
+	metadata, err := tx.CreateBucketIfNotExists([]byte(c.name + cursorMetadataSuffix))
+	if err != nil {
+		return err
+	}
+	encoded, err := binary.Append(make([]byte, 0, 8), binary.BigEndian, value)
+	if err != nil {
+		return err
+	}
+	return metadata.Put([]byte(field), encoded)
+}
+
+func (c *BoltDBCollectionWrapper) saveChangeNumberTx(tx *bolt.Tx, changeNumber int64) error {
+	return c.saveMetadataInt64Tx(tx, changeNumberField, changeNumber)
+}
+
+func (c *BoltDBCollectionWrapper) saveRestoreCursorTx(tx *bolt.Tx, changeNumber int64) error {
+	if _, err := tx.CreateBucketIfNotExists([]byte(c.name)); err != nil {
+		return err
+	}
+	if err := c.saveChangeNumberTx(tx, changeNumber); err != nil {
+		return err
+	}
+	return c.saveMetadataInt64Tx(tx, servedTillCapField, changeNumber)
+}
+
+// saveChangesBatch stores all entity records and the collection cursor in one transaction.
+func (c *BoltDBCollectionWrapper) saveChangesBatch(items []encodedChange, changeNumber int64) error {
+	c.db.Lock()
+	defer c.db.Unlock()
+	return c.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(c.name))
+		if err != nil {
+			return err
+		}
+		for _, item := range items {
+			if err := bucket.Put(item.key, item.value); err != nil {
+				return fmt.Errorf("saving %q: %w", item.key, err)
+			}
+		}
+
+		return c.saveChangeNumberTx(tx, changeNumber)
+	})
+}
+
+func (c *BoltDBCollectionWrapper) loadChangeNumber() (int64, bool, error) {
+	return c.loadMetadataInt64(changeNumberField)
+}
+
+func (c *BoltDBCollectionWrapper) loadServedTillCap() (int64, bool, error) {
+	return c.loadMetadataInt64(servedTillCapField)
+}
+
+func (c *BoltDBCollectionWrapper) loadMetadataInt64(field string) (int64, bool, error) {
+	c.db.Lock()
+	defer c.db.Unlock()
+	var value int64
+	var found bool
+	err := c.db.View(func(tx *bolt.Tx) error {
+		metadata := tx.Bucket([]byte(c.name + cursorMetadataSuffix))
+		if metadata == nil {
+			return nil
+		}
+		raw := metadata.Get([]byte(field))
+		if raw == nil {
+			return nil
+		}
+		if len(raw) != 8 {
+			return fmt.Errorf("invalid %s length %d in %s", field, len(raw), c.name)
+		}
+		if _, err := binary.Decode(raw, binary.BigEndian, &value); err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	return value, found, err
+}
+
+// saveRestoreCursor stores the committed cursor and its restore cap together.
+func (c *BoltDBCollectionWrapper) saveRestoreCursor(changeNumber int64) error {
+	c.db.Lock()
+	defer c.db.Unlock()
+	return c.db.Update(func(tx *bolt.Tx) error {
+		return c.saveRestoreCursorTx(tx, changeNumber)
+	})
+}
+
+func (c *BoltDBCollectionWrapper) clearServedTillCap() error {
+	c.db.Lock()
+	defer c.db.Unlock()
+	return c.db.Update(func(tx *bolt.Tx) error {
+		metadata := tx.Bucket([]byte(c.name + cursorMetadataSuffix))
+		if metadata == nil {
+			return nil
+		}
+		return metadata.Delete([]byte(servedTillCapField))
 	})
 }
 
@@ -356,28 +515,110 @@ func (c *BoltDBCollectionWrapper) Logger() logging.LoggerInterface {
 	return c.logger
 }
 
-// NewBoltWrapper creates a new instance of BoltDB wrapper
-func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) {
-	dbpath := path
-	if path == BoltInMemoryMode {
-		dbpath = filepath.Join(os.TempDir(), fmt.Sprintf("%s_%d.db", inMemoryDBName, time.Now().UnixNano()))
-		if options == nil {
-			// The temp file is a throwaway, never reused after a restart, so fsync is skipped.
-			options = &bolt.Options{NoSync: true}
-		}
-	}
-
-	var err error
-	wrapper := &BoltDBWrapper{path: dbpath, temp: path == BoltInMemoryMode}
-	wrapper.wrapped, err = bolt.Open(dbpath, 0644, options)
+func canonicalBoltPath(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
 	if err != nil {
-		if wrapper.temp {
-			// bolt may have created the throwaway file before failing; a missing file is fine
-			if rmErr := os.Remove(dbpath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				err = fmt.Errorf("%w (also failed to remove %s: %v)", err, dbpath, rmErr)
+		return "", fmt.Errorf("resolving absolute database path: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("resolving database path: %w", err)
+	}
+	parent, parentErr := filepath.EvalSymlinks(filepath.Dir(absolute))
+	if parentErr != nil {
+		return "", fmt.Errorf("resolving database parent: %w", parentErr)
+	}
+	return filepath.Join(parent, filepath.Base(absolute)), nil
+}
+
+func boltPathAlreadyOpen(canonical string, info os.FileInfo, owner *BoltDBWrapper) error {
+	if registration, ok := openBoltPaths.byPath[canonical]; ok && registration.owner != owner {
+		return fmt.Errorf("%w: %s", ErrBoltPathInUse, canonical)
+	}
+	if info != nil {
+		for _, registration := range openBoltPaths.byPath {
+			if registration.owner != owner && registration.info != nil && os.SameFile(info, registration.info) {
+				return fmt.Errorf("%w: %s aliases an open database", ErrBoltPathInUse, canonical)
 			}
 		}
+	}
+	return nil
+}
+
+// NewBoltWrapper creates a new instance of BoltDB wrapper.
+// Write opens have a finite default timeout. NoSync is forced only for a genuinely temporary database.
+func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) {
+	dbpath := path
+	temporary := path == BoltInMemoryMode
+	if temporary {
+		// Keep the exclusively created file: closing and unlinking it would let another process in the shared temp
+		// directory claim the path before Bolt opens it. It is removed on every failure path until the wrapper owns it.
+		file, err := os.CreateTemp(os.TempDir(), inMemoryDBName+"-*.db")
+		if err != nil {
+			return nil, fmt.Errorf("creating temporary database: %w", err)
+		}
+		dbpath = file.Name()
+		if err := file.Close(); err != nil {
+			_ = os.Remove(dbpath)
+			return nil, fmt.Errorf("closing temporary database: %w", err)
+		}
+	}
+	cleanupTemp := temporary
+	defer func() {
+		if cleanupTemp {
+			_ = os.Remove(dbpath)
+		}
+	}()
+
+	var resolvedOptions bolt.Options
+	if options != nil {
+		resolvedOptions = *options
+	}
+	if resolvedOptions.Timeout < 0 {
+		return nil, fmt.Errorf("error opening db: negative open timeout %s", resolvedOptions.Timeout)
+	}
+	if resolvedOptions.Timeout == 0 {
+		resolvedOptions.Timeout = defaultBoltOpenTimeout
+	}
+	resolvedOptions.NoSync = resolvedOptions.NoSync || temporary
+
+	canonical, err := canonicalBoltPath(dbpath)
+	if err != nil {
 		return nil, fmt.Errorf("error opening db: %w", err)
 	}
+	wrapper := &BoltDBWrapper{path: dbpath, canonical: canonical, temp: temporary}
+
+	openBoltPaths.Lock()
+	defer openBoltPaths.Unlock()
+	info, statErr := os.Stat(dbpath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("error stating db: %w", statErr)
+	}
+	if statErr == nil {
+		if err := boltPathAlreadyOpen(canonical, info, wrapper); err != nil {
+			return nil, err
+		}
+	} else if err := boltPathAlreadyOpen(canonical, nil, wrapper); err != nil {
+		return nil, err
+	}
+
+	wrapper.wrapped, err = bolt.Open(dbpath, 0644, &resolvedOptions)
+	if err != nil {
+		return nil, fmt.Errorf("error opening db: %w", err)
+	}
+	info, err = os.Stat(dbpath)
+	if err != nil {
+		_ = wrapper.wrapped.Close()
+		return nil, fmt.Errorf("error identifying db: %w", err)
+	}
+	if err := boltPathAlreadyOpen(canonical, info, wrapper); err != nil {
+		_ = wrapper.wrapped.Close()
+		return nil, err
+	}
+	openBoltPaths.byPath[canonical] = boltPathRegistration{owner: wrapper, info: info}
+	cleanupTemp = false
 	return wrapper, nil
 }

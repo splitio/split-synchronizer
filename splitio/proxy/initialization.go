@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/admin"
@@ -50,6 +51,24 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 // afterRestoreHook is a test seam, nil in production. It is called after the Redis cursors are applied and before
 // the Redis state writer is set up.
 var afterRestoreHook func(*storage.ProxySplitStorageImpl)
+
+// ManagerImpl.Start logs the first SyncAll error. Its pushStatusWatcher discards later reconciliation errors.
+type reconciliationLoggingSynchronizer struct {
+	synchronizer.Synchronizer
+	logger  logging.LoggerInterface
+	started atomic.Bool
+}
+
+func (s *reconciliationLoggingSynchronizer) SyncAll() error {
+	err := s.Synchronizer.SyncAll()
+	// Until the first success, ManagerImpl.Start owns the log, including its retries from startBGSync.
+	if err == nil {
+		s.started.Store(true)
+	} else if s.started.Load() {
+		s.logger.Error("error performing syncAll reconciliation: ", err)
+	}
+	return err
+}
 
 // redisClusterRequested mirrors the choice made by common.ParseRedisOptions: Sentinel wins over cluster mode, and the
 // cluster nodes setting is ignored unless cluster mode is on.
@@ -323,8 +342,10 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// setup periodic tasks in case streaming is disabled or we need to fall back to polling
 	stasks := synchronizer.SplitTasks{
 		SplitSyncTask: tasks.NewFetchSplitsTask(workers.SplitUpdater, int(cfg.Sync.SplitRefreshRateMs/1000), logger),
-		SegmentSyncTask: tasks.NewFetchSegmentsTask(workers.SegmentUpdater, int(cfg.Sync.SegmentRefreshRateMs/1000), advanced.SegmentWorkers,
-			advanced.SegmentQueueSize, logger, appMonitor),
+		SegmentSyncTask: tasks.NewFetchSegmentsTask(
+			caching.NewCacheAwareSegmentSyncForPolling(splitStorage, segmentStorage, ruleBasedStorage, splitAPI.SegmentFetcher, logger, localTelemetryStorage, httpCache, appMonitor),
+			int(cfg.Sync.SegmentRefreshRateMs/1000), advanced.SegmentWorkers, advanced.SegmentQueueSize, logger, appMonitor,
+		),
 		TelemetrySyncTask:        tasks.NewRecordTelemetryTask(workers.TelemetryRecorder, int(cfg.Sync.Advanced.InternalMetricsRateMs), logger),
 		ImpressionSyncTask:       impressionTask,
 		ImpressionsCountSyncTask: impressionCountTask,
@@ -334,10 +355,11 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	// Creating Synchronizer for tasks
 	sync := ssync.NewSynchronizer(*advanced, stasks, workers, logger, nil, []tasks.Task{telemetryConfigTask, telemetryUsageTask, telemetryKeysClientSideTask, telemetryKeysServerSideTask})
+	managedSync := &reconciliationLoggingSynchronizer{Synchronizer: sync, logger: logger}
 
 	mstatus := make(chan int, 1)
 	syncManager, err := synchronizer.NewSynchronizerManager(
-		sync,
+		managedSync,
 		logger,
 		*advanced,
 		splitAPI.AuthClient,
@@ -610,13 +632,26 @@ func (p *snapshotPeek) remove() {
 	p.path = ""
 }
 
-// errCountLogger counts the errors the snapshot collection logs, so undecodable flags are not silently skipped.
+// errCountLogger retains constructor metadata errors and counts entity decode errors during FetchAll.
 type errCountLogger struct {
 	logging.LoggerInterface
-	errors int
+	errors   int
+	messages []string
+	capture  bool
 }
 
-func (l *errCountLogger) Error(msg ...interface{}) { l.errors++ }
+func (l *errCountLogger) Error(msg ...interface{}) {
+	l.errors++
+	if l.capture {
+		l.messages = append(l.messages, fmt.Sprint(msg...))
+	}
+}
+
+func (l *errCountLogger) resetForDecode() {
+	l.errors = 0
+	l.messages = nil
+	l.capture = false
+}
 
 // peekSnapshotFlagCN opens the snapshot database read-only and returns its highest flag change number, archived flags
 // included, like the storage does at preload: 0 or more for a readable bucket, -1 when the flags cannot be read. An
@@ -631,8 +666,14 @@ func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, err
 			logger.Warning(fmt.Sprintf("error closing the snapshot database after reading its change number: %v", cerr))
 		}
 	}()
-	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil)}
-	all, err := persistent.NewSplitChangesCollection(db, counter).FetchAll()
+	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil), capture: true}
+	collection := persistent.NewSplitChangesCollection(db, counter)
+	if counter.errors > 0 {
+		logger.Warning(fmt.Sprintf("snapshot feature flag metadata unreadable, comparing as -1: %s", strings.Join(counter.messages, "; ")))
+		return -1, nil
+	}
+	counter.resetForDecode()
+	all, err := collection.FetchAll()
 	if err != nil {
 		if !errors.Is(err, persistent.ErrorBucketNotFound) {
 			logger.Warning(fmt.Sprintf("snapshot flags unreadable, comparing as -1: %v", err))
@@ -643,13 +684,8 @@ func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, err
 		logger.Warning(fmt.Sprintf("%d feature flags in the snapshot file could not be decoded, comparing as -1", counter.errors))
 		return -1, nil
 	}
-	var cn int64
-	for i := range all {
-		if all[i].ChangeNumber > cn {
-			cn = all[i].ChangeNumber
-		}
-	}
-	return cn, nil
+	_, hasRestoreCap := collection.ServedTillCap()
+	return storage.EffectiveFlagCursor(collection.ChangeNumber(), hasRestoreCap, all), nil
 }
 
 // loadBootSnapshot decodes and checks the configured snapshot file and returns its payload. It logs nothing. A missing

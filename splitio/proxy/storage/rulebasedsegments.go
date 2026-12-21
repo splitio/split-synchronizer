@@ -16,6 +16,8 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 )
 
+const ruleBasedSegmentHistoryCapacity = 1000
+
 // ProxyRuleBasedSegmentsStorage defines the interface of a storage that can be used for serving payloads
 // for different requested `since` parameters
 type ProxyRuleBasedSegmentsStorage interface {
@@ -24,11 +26,12 @@ type ProxyRuleBasedSegmentsStorage interface {
 
 // ProxyRuleBasedSegmentsStorageImpl implements the ProxyRuleBasedSegmentsStorage interface and the RuleBasedSegmentProducer interface
 type ProxyRuleBasedSegmentsStorageImpl struct {
-	snapshot      mutexmap.RuleBasedSegmentsStorageImpl
+	snapshot      storage.RuleBasedSegmentsStorage
 	db            *persistent.RBChangesCollection
 	logger        logging.LoggerInterface
 	oldestKnownCN int64
-	mtx           sync.Mutex
+	mtx           sync.RWMutex
+	writeMtx      sync.Mutex // serializes each complete publish-plus-Bolt sequence of Update and ReplaceAll
 	historic      optimized.HistoricChangesRB
 	redis         redisstate.RuleBasedSegmentWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
@@ -41,6 +44,9 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) CapServedTill(cn int64) {
 
 // LiftServedTillCap removes the till cap set by CapServedTill, so incremental ChangesSince serves the real till again.
 func (p *ProxyRuleBasedSegmentsStorageImpl) LiftServedTillCap() {
+	if err := p.db.ClearServedTillCap(); err != nil {
+		p.logger.Error("error clearing persisted rule-based segment restore cap: ", err)
+	}
 	p.tillCap.lift()
 }
 
@@ -57,29 +63,25 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) WithRedisWriter(w redisstate.RuleBas
 func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.LoggerInterface, restoreBackup bool) *ProxyRuleBasedSegmentsStorageImpl {
 	disk := persistent.NewRBChangesCollection(db, logger)
 	snapshot := mutexmap.NewRuleBasedSegmentsStorage()
-	historic := optimized.NewHistoricRBChanges(1000)
+	historic := optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
 
 	var initialCN int64 = -1
 	if restoreBackup {
 		initialCN = snapshotFromDiskRB(snapshot, historic, disk, logger)
 	}
-	return &ProxyRuleBasedSegmentsStorageImpl{
-		snapshot:      *snapshot,
+	result := &ProxyRuleBasedSegmentsStorageImpl{
+		snapshot:      snapshot,
 		db:            disk,
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
 	}
-}
-
-func (p *ProxyRuleBasedSegmentsStorageImpl) sinceIsTooOld(since int64) bool {
-	if since == -1 {
-		return false
+	if restoreBackup {
+		if cn, ok := disk.ServedTillCap(); ok {
+			result.tillCap.set("", cn)
+		}
 	}
-
-	p.mtx.Lock()
-	defer p.mtx.Unlock()
-	return since < p.oldestKnownCN
+	return result
 }
 
 func snapshotFromDiskRB(
@@ -100,10 +102,11 @@ func snapshotFromDiskRB(
 
 	var filtered []dtos.RuleBasedSegmentDTO
 	var cn = src.ChangeNumber()
+	_, hasRestoreCap := src.ServedTillCap()
 	for idx := range all {
 
-		// Make sure the CN matches is at least large as the payloads' max.
-		if thisCN := all[idx].ChangeNumber; thisCN > cn {
+		// Legacy snapshots have no committed restore cursor, so retain the max-entity fallback.
+		if thisCN := all[idx].ChangeNumber; !hasRestoreCap && thisCN > cn {
 			cn = thisCN
 		}
 		if all[idx].Status == constants.SplitStatusActive {
@@ -112,8 +115,10 @@ func snapshotFromDiskRB(
 	}
 
 	dst.Update(filtered, nil, cn)
-	historic.Update(filtered, nil, cn)
-	src.SetChangeNumber(cn)
+	historic.Update(all, nil, cn)
+	if !hasRestoreCap {
+		src.SetChangeNumber(cn)
+	}
 	return cn
 }
 
@@ -129,22 +134,33 @@ func archivedRBDTOForView(view *optimized.RBView) dtos.RuleBasedSegmentDTO {
 func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.RuleBasedSegmentsDTO, error) {
 	// No flagsets and fetching from -1, return the current snapshot
 	if since == -1 {
+		p.mtx.RLock()
 		cn, err := p.snapshot.ChangeNumber()
 		if err != nil {
+			p.mtx.RUnlock()
 			return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 		}
 		all := p.snapshot.All()
+		p.mtx.RUnlock()
 		return &dtos.RuleBasedSegmentsDTO{Since: since, Till: cn, RuleBasedSegments: all}, nil
 	}
 
-	if p.sinceIsTooOld(since) {
+	// history and snapshot are read under one lock so a concurrent ReplaceAll cannot mix old history with new content
+	p.mtx.RLock()
+	if since < p.oldestKnownCN {
+		p.mtx.RUnlock()
 		return nil, ErrSinceParamTooOld
 	}
 
+	cn, err := p.snapshot.ChangeNumber()
+	if err != nil {
+		p.mtx.RUnlock()
+		return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
+	}
 	views := p.historic.GetUpdatedSince(since)
 	namesToFetch := make([]string, 0, len(views))
 	all := make([]dtos.RuleBasedSegmentDTO, 0, len(views))
-	var till int64 = since
+	till := max(since, cn)
 	for idx := range views {
 		if t := views[idx].LastUpdated; t > till {
 			till = t
@@ -155,8 +171,10 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 			all = append(all, archivedRBDTOForView(&views[idx]))
 		}
 	}
+	fetched := p.snapshot.FetchMany(namesToFetch)
+	p.mtx.RUnlock()
 
-	for name, rbSegments := range p.snapshot.FetchMany(namesToFetch) {
+	for name, rbSegments := range fetched {
 		if rbSegments == nil {
 			p.logger.Warning(fmt.Sprintf(
 				"possible inconsistency between historic & snapshot storages. Rule-based segment `%s` is missing in the latter",
@@ -180,6 +198,13 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangeNumber() (int64, error) {
 	return p.snapshot.ChangeNumber()
 }
 
+// OldestKnownCN returns the oldest cursor covered by retained rule-based segment history.
+func (p *ProxyRuleBasedSegmentsStorageImpl) OldestKnownCN() int64 {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
+	return p.oldestKnownCN
+}
+
 // Contains checks if the given rule-based segments are present in storage
 func (p *ProxyRuleBasedSegmentsStorageImpl) Contains(rbs []string) bool {
 	return p.snapshot.Contains(rbs)
@@ -195,9 +220,49 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) LargeSegments() *set.ThreadUnsafeSet
 	return p.snapshot.LargeSegments()
 }
 
-// ReplaceAll replaces all rule-based segments in storage
+// ReplaceAll replaces the snapshot, the history and the rule-based segment cursor with rbs at changeNumber. Entities absent from
+// rbs are removed. The Bolt replacement commits before local state is published, so a failed write leaves the
+// previous serving snapshot intact.
 func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegmentDTO, cn int64) error {
-	return p.snapshot.ReplaceAll(rbs, cn)
+	p.writeMtx.Lock()
+	defer p.writeMtx.Unlock()
+
+	incoming := make(map[string]struct{}, len(rbs))
+	for idx := range rbs {
+		incoming[rbs[idx].Name] = struct{}{}
+	}
+
+	historic := optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
+	historic.Update(rbs, nil, cn)
+	active := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
+	archived := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
+	for _, rb := range rbs {
+		if rb.Status == constants.SplitStatusActive {
+			active = append(active, rb)
+		} else {
+			archived = append(archived, rb)
+		}
+	}
+
+	if err := p.db.ReplaceAllWithError(rbs, cn); err != nil {
+		return fmt.Errorf("error persisting replaced rule-based segments: %w", err)
+	}
+
+	p.mtx.Lock()
+	var stale []dtos.RuleBasedSegmentDTO
+	for _, rb := range p.snapshot.All() {
+		if _, ok := incoming[rb.Name]; !ok {
+			stale = append(stale, rb)
+		}
+	}
+	err := p.snapshot.Update(active, append(stale, archived...), cn)
+	p.historic = historic
+	p.oldestKnownCN = cn
+	p.mtx.Unlock()
+	if err != nil {
+		return fmt.Errorf("error replacing rule-based segments snapshot: %w", err)
+	}
+	return nil
 }
 
 // RuleBasedSegmentNames retrieves the names of all rule-based segments
@@ -215,55 +280,112 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) SetChangeNumber(cn int64) error {
 	return p.snapshot.SetChangeNumber(cn)
 }
 
-// Update
+// Update applies a change and retains storage logging for callers that discard returned errors.
 func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
+	return p.update(toAdd, toRemove, changeNumber, true)
+}
+
+// UpdateWithoutLogging applies a change without logging failures, leaving error reporting to the caller.
+func (p *ProxyRuleBasedSegmentsStorageImpl) UpdateWithoutLogging(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
+	return p.update(toAdd, toRemove, changeNumber, false)
+}
+
+func (p *ProxyRuleBasedSegmentsStorageImpl) update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64, logFailure bool) error {
+	p.writeMtx.Lock()
+	defer p.writeMtx.Unlock()
+
 	// TODO Add the other logic
 	// A change number below the stored one is ignored, see ProxySplitStorageImpl.Update
 	if current, err := p.snapshot.ChangeNumber(); err == nil && changeNumber < current {
 		p.logger.Debug(fmt.Sprintf("ignoring rule-based segment update with change number %d, the stored change number is %d", changeNumber, current))
 		return nil
 	}
-	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
-
 	if len(toAdd) == 0 && len(toRemove) == 0 {
+		// A valid empty page only advances the cursor. Persist it before publishing so a failed write leaves
+		// the in-memory cursor behind and lets the same page be retried.
+		if err := p.db.UpdateWithError(nil, nil, changeNumber); err != nil {
+			if logFailure {
+				p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d: %v", changeNumber, err))
+			}
+			return fmt.Errorf("error persisting rule-based segments: %w", err)
+		}
+		p.mtx.Lock()
+		var err error
+		published := p.db.PublishIfCurrent(changeNumber, func() {
+			p.setStartingPointLocked(changeNumber)
+			err = p.snapshot.SetChangeNumber(changeNumber)
+		})
+		p.mtx.Unlock()
+		if !published {
+			p.logger.Debug(fmt.Sprintf("skipping stale rule-based segment publication at change number %d", changeNumber))
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("error updating rule-based segments snapshot change number: %w", err)
+		}
 		return nil
 	}
 
-	p.mtx.Lock()
-	p.snapshot.Update(toAdd, toRemove, changeNumber)
-	p.historic.Update(toAdd, toRemove, changeNumber)
+	// Persist before publishing the cursor. The fetch loop chooses its next `since` from the in-memory cursor, so
+	// publishing a cursor that Bolt did not commit would let the next fetch skip the page that failed to persist.
+	// Bolt I/O still runs outside p.mtx, so incremental readers continue while the transaction is stalled.
 	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
+
+	var snapshotErr error
+	p.mtx.Lock()
+	if errDB == nil {
+		published := p.db.PublishIfCurrent(changeNumber, func() {
+			p.setStartingPointLocked(changeNumber)
+			snapshotErr = p.snapshot.Update(toAdd, toRemove, changeNumber)
+			// Bolt already committed this batch. Preserve history and Redis even if the snapshot fails,
+			// since dropping a committed change from those sinks would lose it for incremental consumers.
+			p.historic.Update(toAdd, toRemove, changeNumber)
+		})
+		if !published {
+			p.mtx.Unlock()
+			p.logger.Debug(fmt.Sprintf("skipping stale rule-based segment publication at change number %d", changeNumber))
+			return nil
+		}
+	}
 	redis := p.redis
 	p.mtx.Unlock()
+
 	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable copy.
 	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
 	// skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned follow-up:
 	// resync from the in-memory snapshot instead of Bolt.
-	if errDB != nil {
-		// the commons updater discards the returned error, so the failure is logged here
+	if errDB != nil && logFailure {
 		p.logger.Error(fmt.Sprintf("error persisting rule-based segments at change number %d%s: %v", changeNumber, queuedNote(redis != nil), errDB))
 	}
+	if snapshotErr != nil && logFailure {
+		p.logger.Error(fmt.Sprintf("error updating rule-based segments snapshot: %v", snapshotErr))
+	}
 	// enqueue to the Redis writer outside the lock so the sink never blocks storage readers.
-	// The enqueue runs after the lock is released and assumes a single writer: the sync manager calls Update
-	// from one goroutine, so enqueues keep the snapshot order. A second concurrent caller would need the
-	// enqueue moved under an ordered lock.
 	if redis != nil {
 		redis.PutRuleBasedSegments(toAdd, toRemove, changeNumber)
 	}
 	if errDB != nil {
 		return fmt.Errorf("error persisting rule-based segments: %w", errDB)
 	}
+	if snapshotErr != nil {
+		return fmt.Errorf("error updating rule-based segments snapshot: %w", snapshotErr)
+	}
 	return nil
 }
 
 func (p *ProxyRuleBasedSegmentsStorageImpl) setStartingPoint(cn int64) {
 	p.mtx.Lock()
+	p.setStartingPointLocked(cn)
+	p.mtx.Unlock()
+}
+
+// setStartingPointLocked is setStartingPoint for callers already holding p.mtx for writing.
+func (p *ProxyRuleBasedSegmentsStorageImpl) setStartingPointLocked(cn int64) {
 	// will be executed only the first time this method is called or when
 	// an older change is registered
 	if p.oldestKnownCN == -1 || cn < p.oldestKnownCN {
 		p.oldestKnownCN = cn
 	}
-	p.mtx.Unlock()
 }
 
 // FetchMany fetches rule-based segments in the storage and returns an array of rule-based segments dtos

@@ -7,7 +7,34 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestLiftServedTillCapsLiftsWhenPersistedClearFails(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbw.Discard() })
+	logger := logging.NewLogger(nil)
+	wrapper := &toggledBoltWrapper{BoltDBWrapper: dbw}
+
+	disk := persistent.NewSegmentChangesCollection(wrapper, logger)
+	require.NoError(t, disk.Update("seg", set.NewSet("k2"), set.NewSet(), 2))
+	require.NoError(t, disk.Update("seg", set.NewSet("k6"), set.NewSet(), 6))
+	require.NoError(t, disk.SetRestoreCursor("seg", 4))
+
+	ss := NewProxySegmentStorage(wrapper, logger, true)
+	capped, err := ss.ChangesSince("seg", 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), capped.Till)
+
+	wrapper.down = true
+	require.Error(t, ss.LiftServedTillCaps(), "a failed persisted clear must be reported")
+	wrapper.down = false
+
+	lifted, err := ss.ChangesSince("seg", 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), lifted.Till)
+}
 
 func TestSegmentsServedTillCap(t *testing.T) {
 	logger := logging.NewLogger(nil)

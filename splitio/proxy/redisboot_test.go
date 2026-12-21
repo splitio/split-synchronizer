@@ -1686,27 +1686,69 @@ func TestLogBootSummaryNotNewerIsInfo(t *testing.T) {
 
 func TestSnapshotFlagChangeNumber(t *testing.T) {
 	logger := &bootTestLogger{}
-	mk := func(flags ...dtos.SplitDTO) string {
+	mk := func(withCursor bool, flags ...dtos.SplitDTO) string {
 		path := filepath.Join(t.TempDir(), "p.db")
 		db, err := persistent.NewBoltWrapper(path, nil)
 		require.NoError(t, err)
 		if len(flags) > 0 {
-			persistent.NewSplitChangesCollection(db, logger).Update(flags, nil, 99)
+			cursor := flags[0].ChangeNumber
+			for _, flag := range flags[1:] {
+				if flag.ChangeNumber > cursor {
+					cursor = flag.ChangeNumber
+				}
+			}
+			require.NoError(t, persistent.NewSplitChangesCollection(db, logger).UpdateWithError(flags, nil, cursor))
+			if !withCursor {
+				require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+					return tx.DeleteBucket([]byte(persistent.SplitChangesCollectionCursorBucket))
+				}))
+			}
 		}
 		require.NoError(t, db.Discard())
 		return path
 	}
-	cn, err := peekSnapshotFlagCN(mk(dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 4}, dtos.SplitDTO{Name: "b", Status: "ARCHIVED", ChangeNumber: 8}), logger)
+	cn, err := peekSnapshotFlagCN(mk(true, dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 4}, dtos.SplitDTO{Name: "b", Status: "ARCHIVED", ChangeNumber: 8}), logger)
 	require.NoError(t, err)
 	assert.EqualValues(t, 8, cn, "archived flags count")
 
-	cn, err = peekSnapshotFlagCN(mk(), logger)
+	cn, err = peekSnapshotFlagCN(mk(false, dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 7}), logger)
+	require.NoError(t, err)
+	assert.EqualValues(t, 7, cn, "legacy snapshots keep the max-entity fallback")
+
+	cn, err = peekSnapshotFlagCN(mk(true), logger)
 	require.NoError(t, err)
 	assert.EqualValues(t, -1, cn, "no bucket is unreadable")
 	assert.False(t, logger.has("warning", ""), "a missing bucket is an empty snapshot, not a warning")
 
 	_, err = peekSnapshotFlagCN(filepath.Join(t.TempDir(), "missing.db"), logger)
 	require.Error(t, err)
+}
+
+func TestSnapshotFlagMetadataFailureRetainsItsCause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	require.NoError(t, persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).UpdateWithError(
+		[]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 7}}, nil, 7,
+	))
+	require.NoError(t, db.Discard())
+
+	raw, err := bolt.Open(path, 0644, nil)
+	require.NoError(t, err)
+	require.NoError(t, raw.Update(func(tx *bolt.Tx) error {
+		metadata, err := tx.CreateBucketIfNotExists([]byte(persistent.SplitChangesCollectionCursorBucket))
+		require.NoError(t, err)
+		return metadata.Put([]byte("changeNumber"), []byte{1})
+	}))
+	require.NoError(t, raw.Close())
+
+	logger := &bootTestLogger{}
+	cn, err := peekSnapshotFlagCN(path, logger)
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), cn)
+	assert.True(t, logger.has("warning", "error loading feature flag cursor"), "the warning must retain the metadata operation")
+	assert.True(t, logger.has("warning", "invalid changeNumber length 1"), "the warning must retain the underlying cause")
+	assert.False(t, logger.has("warning", "could not be decoded"), "metadata failures are not entity decode failures")
 }
 
 func TestNewBootReportCountsAndSkipped(t *testing.T) {
@@ -1921,11 +1963,33 @@ func bootPeekBoltFile(t *testing.T, flags ...dtos.SplitDTO) []byte {
 	path := filepath.Join(t.TempDir(), "peek.db")
 	db, err := persistent.NewBoltWrapper(path, nil)
 	require.NoError(t, err)
-	persistent.NewSplitChangesCollection(db, &bootTestLogger{}).Update(flags, nil, 99)
+	cursor := int64(0)
+	for _, flag := range flags {
+		if flag.ChangeNumber > cursor {
+			cursor = flag.ChangeNumber
+		}
+	}
+	require.NoError(t, persistent.NewSplitChangesCollection(db, &bootTestLogger{}).UpdateWithError(flags, nil, cursor))
 	require.NoError(t, db.Discard())
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	return raw
+}
+
+// A persisted empty-page cursor is newer than every entity, so the peek must compare it with redis instead of
+// returning the max entity and potentially letting redis discard newer snapshot state.
+func TestSnapshotFlagChangeNumberHonorsPersistedCursor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	require.NoError(t, err)
+	collection := persistent.NewSplitChangesCollection(db, &bootTestLogger{})
+	require.NoError(t, collection.UpdateWithError([]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 7}}, nil, 7))
+	require.NoError(t, collection.UpdateWithError(nil, nil, 12))
+	require.NoError(t, db.Discard())
+
+	cn, err := peekSnapshotFlagCN(path, &bootTestLogger{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, cn)
 }
 
 func TestSnapshotPeekChangeNumber(t *testing.T) {
@@ -1987,7 +2051,7 @@ func TestPeekSnapshotFlagCNUndecodableFlag(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.db")
 	db, err := persistent.NewBoltWrapper(path, nil)
 	require.NoError(t, err)
-	persistent.NewSplitChangesCollection(db, &bootTestLogger{}).Update([]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 5}}, nil, 99)
+	require.NoError(t, persistent.NewSplitChangesCollection(db, &bootTestLogger{}).UpdateWithError([]dtos.SplitDTO{{Name: "a", Status: "ACTIVE", ChangeNumber: 5}}, nil, 99))
 	require.NoError(t, db.Discard())
 
 	raw, err := bolt.Open(path, 0600, nil)

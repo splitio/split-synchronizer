@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -34,6 +35,7 @@ type ProxySegmentStorageImpl struct {
 	db             persistent.SegmentChangesCollection
 	mysegments     optimized.MySegmentsCache
 	redis          atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
+	writeMtx       sync.Mutex                               // serializes each complete segment update across local state and Redis enqueue
 	tillCap        tillCaps
 }
 
@@ -42,9 +44,18 @@ func (s *ProxySegmentStorageImpl) CapServedTill(name string, cn int64) {
 	s.tillCap.set(name, cn)
 }
 
-// LiftServedTillCaps lifts every till cap set by CapServedTill.
-func (s *ProxySegmentStorageImpl) LiftServedTillCaps() {
+// LiftServedTillCaps lifts every till cap set by CapServedTill after the persisted caps are cleared. A failed clear is
+// logged and the in-memory caps are lifted anyway, matching the flag and rule-based segment implementations: leaving
+// them set would serve a stale till for every later request.
+func (s *ProxySegmentStorageImpl) LiftServedTillCaps() error {
+	var clearErr error
+	if disk, ok := s.db.(*persistent.SegmentChangesCollectionImpl); ok {
+		if clearErr = disk.ClearServedTillCaps(); clearErr != nil {
+			s.logger.Error("error clearing persisted segment restore caps: ", clearErr)
+		}
+	}
 	s.tillCap.lift()
+	return clearErr
 }
 
 // WithRedisWriter sets the writer that mirrors segment key changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
@@ -65,12 +76,18 @@ func NewProxySegmentStorage(db persistent.DBWrapper, logger logging.LoggerInterf
 	if restoreFromBackup {
 		populateCachesFromDisk(cache, nameCountCache, disk, logger)
 	}
-	return &ProxySegmentStorageImpl{
+	result := &ProxySegmentStorageImpl{
 		db:             disk,
 		mysegments:     cache,
 		logger:         logger,
 		nameCountCache: nameCountCache,
 	}
+	if restoreFromBackup {
+		for name, cn := range disk.ServedTillCaps() {
+			result.tillCap.set(name, cn)
+		}
+	}
+	return result
 }
 
 // ChangesSince returns the `segmentChanges` like payload to from a certain CN to the last snapshot
@@ -88,7 +105,7 @@ func (s *ProxySegmentStorageImpl) ChangesSince(name string, since int64) (*dtos.
 
 	added := make([]string, 0)
 	removed := make([]string, 0)
-	till := since
+	till := max(since, item.ChangeNumber)
 
 	// Horrible loop borrowed from sdk-api
 	for _, skey := range item.Keys {
@@ -165,8 +182,20 @@ func (s *ProxySegmentStorageImpl) SegmentContainsKey(segmentName string, key str
 	return false, nil
 }
 
-// Update method
+// Update applies a segment change and logs persistence failures for commons callers that discard the returned error.
 func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+	return s.update(name, toAdd, toRemove, changeNumber, true)
+}
+
+// UpdateWithoutLogging applies a segment change for a caller that propagates and logs the returned error itself.
+func (s *ProxySegmentStorageImpl) UpdateWithoutLogging(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
+	return s.update(name, toAdd, toRemove, changeNumber, false)
+}
+
+func (s *ProxySegmentStorageImpl) update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64, logFailure bool) error {
+	s.writeMtx.Lock()
+	defer s.writeMtx.Unlock()
+
 	// A change number below the stored one for this segment is ignored: an older fetch that finishes last must not
 	// replace newer state. An equal change number is applied.
 	if current := s.db.ChangeNumber(name); changeNumber < current {
@@ -187,11 +216,10 @@ func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet
 		(*redis).PutSegment(name, stringsFrom(toAdd), stringsFrom(toRemove), changeNumber)
 	}
 	if errDB != nil {
-		// The commons updater discards the returned error, so log it once.
-		if !errors.Is(errDB, persistent.ErrSegmentUnreadable) {
-			// the persistent layer already logged an unreadable record
+		if logFailure {
 			s.logger.Error(fmt.Sprintf("error persisting segment %s at change number %d%s: %v", name, changeNumber, queuedNote(redis != nil), errDB))
-		} else if redis != nil {
+		}
+		if errors.Is(errDB, persistent.ErrSegmentUnreadable) && redis != nil {
 			// Only the unreadable-record case asks for a resync: Bolt dropped the record with its cursor, so the
 			// segment check must repair what the delta cannot. Other Bolt failures request none, because a
 			// Bolt-based resync could rewrite the enqueued segment from older Bolt state until the in-memory resync lands.

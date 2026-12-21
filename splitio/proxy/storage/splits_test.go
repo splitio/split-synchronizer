@@ -18,6 +18,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // boltDownDBWrapper makes every local store write fail; reads go to the real in-memory wrapper
@@ -149,7 +150,7 @@ func TestSplitStorageWithFlagsets(t *testing.T) {
 	res, err = pss.ChangesSince(-1, []string{"s1"})
 	assert.Nil(t, err)
 	assert.Equal(t, int64(-1), res.Since)
-	assert.Equal(t, int64(1), res.Till)
+	assert.Equal(t, int64(2), res.Till)
 	assert.ElementsMatch(t, []dtos.SplitDTO{
 		{Name: "f1", ChangeNumber: 1, Status: "ACTIVE", Sets: []string{"s1", "s2"}},
 	}, res.Splits)
@@ -359,6 +360,44 @@ func TestChangesSince(t *testing.T) {
 	}
 }
 
+func TestChangesSinceReplaysRemovalAndIgnoresRollback(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	pss := NewProxySplitStorage(dbw, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+	w := &recordingFlagWriter{}
+	pss.WithRedisWriter(w)
+
+	f1 := dtos.SplitDTO{Name: "f1", ChangeNumber: 1, Status: "ACTIVE", TrafficTypeName: "ttt"}
+	f2 := dtos.SplitDTO{Name: "f2", ChangeNumber: 2, Status: "ACTIVE", TrafficTypeName: "ttt"}
+	removed := dtos.SplitDTO{Name: "f2", ChangeNumber: 3, Status: "ARCHIVED", TrafficTypeName: "ttt"}
+	pss.Update([]dtos.SplitDTO{f1}, nil, 1)
+	pss.Update([]dtos.SplitDTO{f2}, nil, 2)
+	pss.Update(nil, []dtos.SplitDTO{removed}, 3)
+	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 2, Status: "ACTIVE", TrafficTypeName: "stale"}}, nil, 2)
+
+	replay, err := pss.ChangesSince(2, nil)
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(3), replay.Till)
+		if assert.Len(t, replay.Splits, 1) {
+			assert.Equal(t, "f2", replay.Splits[0].Name)
+			assert.Equal(t, "ARCHIVED", replay.Splits[0].Status)
+			assert.Equal(t, int64(3), replay.Splits[0].ChangeNumber)
+		}
+	}
+
+	snapshot, err := pss.ChangesSince(-1, nil)
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(3), snapshot.Till)
+		assert.Equal(t, []dtos.SplitDTO{f1}, snapshot.Splits)
+	}
+	cn, err := pss.ChangeNumber()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(3), cn)
+	assert.Equal(t, 3, w.calls, "the lower change number must not be queued for Redis")
+	assert.Equal(t, []dtos.SplitDTO{f1, f2}, w.toAdd)
+	assert.Equal(t, []dtos.SplitDTO{removed}, w.toRemove)
+}
+
 func TestGetAllFlagSetNames(t *testing.T) {
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	if err != nil {
@@ -536,7 +575,8 @@ func TestSplitUpdateQueuesRedisOnBoltFailure(t *testing.T) {
 	assert.Equal(t, 0, w.resyncs, "no Bolt-based resync is requested, it would rewrite the old Bolt state")
 	cn, err := pss.ChangeNumber()
 	assert.Nil(t, err)
-	assert.Equal(t, int64(5), cn, "the in-memory snapshot is updated as before")
+	assert.Equal(t, int64(-1), cn, "a failed write must not publish a cursor the next fetch would skip")
+	assert.Empty(t, pss.All(), "the failed batch is not served locally until it is persisted")
 }
 
 // The Bolt failure log says the change was queued for Redis only when a writer is attached.
@@ -601,4 +641,49 @@ func TestFlagWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
 
 	pss.Update([]dtos.SplitDTO{{Name: "f1", ChangeNumber: 201, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 201)
 	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
+}
+
+func TestSplitStalePublicationLogsAndSkipsRedis(t *testing.T) {
+	tests := []struct {
+		name   string
+		update func(*ProxySplitStorageImpl) error
+	}{
+		{
+			name: "update",
+			update: func(splits *ProxySplitStorageImpl) error {
+				return splits.UpdateWithError([]dtos.SplitDTO{{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
+			},
+		},
+		{
+			name: "empty update",
+			update: func(splits *ProxySplitStorageImpl) error {
+				return splits.UpdateWithError(nil, nil, 5)
+			},
+		},
+		{
+			name: "candidate",
+			update: func(splits *ProxySplitStorageImpl) error {
+				return splits.UpdateCandidate([]dtos.SplitDTO{{Name: "stale", ChangeNumber: 5, Status: "ACTIVE"}}, nil, 5)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := logging.NewLogger(&logging.LoggerOptions{DebugWriter: &buf, LogLevel: logging.LevelDebug})
+			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Discard() })
+			splits := NewProxySplitStorage(db, logger, flagsets.NewFlagSetFilter(nil), false)
+			rbs := persistent.NewRBChangesCollection(db, logger)
+			require.NoError(t, persistent.ApplyRestoreCursors(splits.db, rbs, nil, 10, 11, nil))
+			writer := &recordingFlagWriter{}
+			splits.WithRedisWriter(writer)
+
+			require.NoError(t, test.update(splits))
+			assert.Contains(t, buf.String(), "skipping stale feature flag publication at change number 5")
+			assert.Equal(t, 0, writer.calls, "stale state must not be enqueued to Redis")
+		})
+	}
 }

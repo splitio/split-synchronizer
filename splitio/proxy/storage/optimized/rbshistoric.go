@@ -9,6 +9,8 @@ import (
 
 type HistoricChangesRB interface {
 	GetUpdatedSince(since int64) []RBView
+	// Update merges a batch of rule-based segment changes into the retained history. It is used for live
+	// updates and for replaying saved records at boot.
 	Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, newCN int64)
 }
 
@@ -31,6 +33,7 @@ func (h *HistoricChangesRBImpl) GetUpdatedSince(since int64) []RBView {
 	return toRet
 }
 
+// Update merges a batch of rule-based segment changes into the retained history.
 func (h *HistoricChangesRBImpl) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, newCN int64) {
 	h.mutex.Lock()
 	h.updateFrom(toAdd)

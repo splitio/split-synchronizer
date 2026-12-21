@@ -5,13 +5,21 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 )
 
 type HistoricChanges interface {
 	GetUpdatedSince(since int64, flagSets []string) []FeatureView
+	// Update merges a batch of entity changes into the retained history. It is used for live updates
+	// and for replaying saved records at boot.
 	Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, newCN int64)
+	Export() []FeatureView
+	// ReplaceHistory replaces the retained history with an independent copy of views, sorted by change number.
+	// It is used when a generation is assembled from an existing one, not for incremental updates.
+	ReplaceHistory(views []FeatureView)
+	SizeBytes() int64
 }
 
 type HistoricChangesImpl struct {
@@ -34,12 +42,52 @@ func (h *HistoricChangesImpl) GetUpdatedSince(since int64, flagSets []string) []
 	return toRet
 }
 
+// Update merges a batch of entity changes into the retained history.
 func (h *HistoricChangesImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, newCN int64) {
 	h.mutex.Lock()
 	h.updateFrom(toAdd)
 	h.updateFrom(toRemove)
 	sort.Slice(h.data, func(i, j int) bool { return h.data[i].LastUpdated < h.data[j].LastUpdated })
 	h.mutex.Unlock()
+}
+
+func (h *HistoricChangesImpl) Export() []FeatureView {
+	h.mutex.RLock()
+	views := cloneViews(h.data)
+	h.mutex.RUnlock()
+	return views
+}
+
+// ReplaceHistory replaces the retained history with an independent sorted copy of views.
+func (h *HistoricChangesImpl) ReplaceHistory(views []FeatureView) {
+	cloned := cloneViews(views)
+	sort.Slice(cloned, func(i, j int) bool { return cloned[i].LastUpdated < cloned[j].LastUpdated })
+	h.mutex.Lock()
+	h.data = cloned
+	h.mutex.Unlock()
+}
+
+// SizeBytes returns the approximate retained size, including struct and string contents but excluding unused capacity.
+func (h *HistoricChangesImpl) SizeBytes() int64 {
+	h.mutex.RLock()
+	defer h.mutex.RUnlock()
+	size := int64(len(h.data)) * int64(unsafe.Sizeof(FeatureView{}))
+	for idx := range h.data {
+		size += int64(len(h.data[idx].Name) + len(h.data[idx].TrafficTypeName))
+		size += int64(len(h.data[idx].FlagSets)) * int64(unsafe.Sizeof(FlagSetView{}))
+		for _, flagSet := range h.data[idx].FlagSets {
+			size += int64(len(flagSet.Name))
+		}
+	}
+	return size
+}
+
+func cloneViews(views []FeatureView) []FeatureView {
+	cloned := make([]FeatureView, len(views))
+	for idx := range views {
+		cloned[idx] = views[idx].clone()
+	}
+	return cloned
 }
 
 // public interface ends here

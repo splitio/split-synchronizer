@@ -20,4 +20,19 @@ func (h *HistoricStorageMock) Update(toAdd []dtos.SplitDTO, toRemove []dtos.Spli
 	h.Called(toAdd, toRemove, newCN)
 }
 
+// Export implements optimized.HistoricChanges
+func (h *HistoricStorageMock) Export() []optimized.FeatureView {
+	return h.Called().Get(0).([]optimized.FeatureView)
+}
+
+// ReplaceHistory implements optimized.HistoricChanges
+func (h *HistoricStorageMock) ReplaceHistory(views []optimized.FeatureView) {
+	h.Called(views)
+}
+
+// SizeBytes implements optimized.HistoricChanges
+func (h *HistoricStorageMock) SizeBytes() int64 {
+	return h.Called().Get(0).(int64)
+}
+
 var _ optimized.HistoricChanges = (*HistoricStorageMock)(nil)
