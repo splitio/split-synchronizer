@@ -2,10 +2,16 @@ package storage
 
 import (
 	"errors"
+	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/flagsets"
+	"github.com/splitio/go-split-commons/v10/healthcheck/application"
+	"github.com/splitio/go-split-commons/v10/service"
+	"github.com/splitio/go-split-commons/v10/synchronizer/worker/segment"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
@@ -79,3 +85,67 @@ func (failingReadDB) Unlock()                           {}
 func (failingReadDB) GetRawSnapshot() ([]byte, error)   { return nil, nil }
 
 var _ persistent.DBWrapper = failingReadDB{}
+
+// A keyless record has no persisted change number. The commons updater drops an empty delta unless since is -1, so
+// resuming a preloaded empty segment from 0 would request the same page forever.
+func TestSnapshotRestoredEmptySegmentSyncAdvances(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	seeded := NewProxySegmentStorage(db, logger, false)
+	require.NoError(t, seeded.Update("empty", set.NewSet(), set.NewSet(), 500))
+	require.NoError(t, seeded.Update("members", set.NewSet("key"), set.NewSet(), 500))
+	require.NoError(t, seeded.Update("tombstones", set.NewSet(), set.NewSet("old"), 500))
+
+	segments := NewProxySegmentStorage(db, logger, true)
+	for name, want := range map[string]int64{"empty": -1, "members": 500, "tombstones": 500, "unknown": -1} {
+		cn, err := segments.ChangeNumber(name)
+		require.NoError(t, err)
+		assert.Equal(t, want, cn, name)
+	}
+	count, skipped := segments.RestoreStats()
+	assert.Equal(t, 3, count)
+	assert.Zero(t, skipped)
+
+	fetcher := &emptySegmentFetcher{till: 1000}
+	updater := segment.NewSegmentUpdater(nil, segments, nil, fetcher, logger,
+		NewProxyTelemetryFacade(), &application.Dummy{})
+	result, err := updater.SynchronizeSegment("empty", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{-1, 1000}, fetcher.sinces)
+	assert.Equal(t, int64(1000), result.NewChangeNumber)
+	cn, err := segments.ChangeNumber("empty")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1000), cn)
+	changes, err := segments.ChangesSince("empty", -1)
+	require.NoError(t, err)
+	assert.Empty(t, changes.Added)
+	assert.Empty(t, changes.Removed)
+}
+
+// emptySegmentFetcher answers like the backend for a segment with no members. It fails after a few requests so that a
+// cursor that never advances ends the test instead of looping.
+type emptySegmentFetcher struct {
+	till   int64
+	sinces []int64
+}
+
+func (f *emptySegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+	request, err := http.NewRequest(http.MethodGet, "http://localhost", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := options.Apply(request); err != nil {
+		return nil, err
+	}
+	since, err := strconv.ParseInt(request.URL.Query().Get("since"), 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	f.sinces = append(f.sinces, since)
+	if len(f.sinces) > 5 {
+		return nil, errors.New("segment cursor does not advance")
+	}
+	return &dtos.SegmentChangesDTO{Name: name, Since: since, Till: max(since, f.till), Added: []string{}, Removed: []string{}}, nil
+}

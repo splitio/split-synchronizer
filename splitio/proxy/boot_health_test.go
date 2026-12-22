@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -8,6 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,9 +23,15 @@ import (
 	"github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	adminControllers "github.com/splitio/split-synchronizer/v5/splitio/admin/controllers"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -563,4 +573,125 @@ type countingSynchronizer struct {
 func (s *countingSynchronizer) SyncAll() error {
 	s.calls.Add(1)
 	return nil
+}
+
+// A force-fresh boot that falls back to a snapshot holding an empty segment must finish its first sync, serve the SDK
+// port and keep the restored data, with Redis state enabled or disabled.
+func TestStartForceFreshSnapshotWithEmptySegmentBecomesReady(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		redis bool
+	}{{name: "redis enabled", redis: true}, {name: "redis disabled"}} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.redis {
+				startRequireRedis(t)
+			}
+			if !isolatedStartTest(t) {
+				return
+			}
+			var mtx sync.Mutex
+			var emptySinces []string
+			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/splitChanges"):
+					_, _ = fmt.Fprintf(w, `{"splits":[],"since":%d,"till":%d}`, since, since)
+				case strings.Contains(r.URL.Path, "/segmentChanges/"):
+					name := path.Base(r.URL.Path)
+					if name == "seg_empty" {
+						mtx.Lock()
+						emptySinces = append(emptySinces, r.URL.Query().Get("since"))
+						mtx.Unlock()
+					}
+					_, _ = fmt.Fprintf(w, `{"name":%q,"added":[],"removed":[],"since":%d,"till":%d}`, name, since, max(since, 1000))
+				default:
+					_, _ = w.Write([]byte(`{}`))
+				}
+			}))
+			t.Cleanup(cloud.Close)
+
+			cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
+			cfg.Initialization.ForceFreshStartup = true
+			if c.redis {
+				startSeedRedisFlags(t, cfg)
+			} else {
+				cfg.Storage.Redis.Enabled = false
+			}
+			cfg.Initialization.Snapshot = writeEmptySegmentSnapshot(t, cfg)
+
+			logger := &startTestLogger{}
+			done := startInBackground(logger, cfg)
+			waitForStartLog(t, done, logger, "Synchronizer tasks started", 20*time.Second)
+			admin := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+			require.Eventually(t, func() bool {
+				status, _ := bootReportGetJSON(t, admin+"/health/readiness")
+				return status == http.StatusOK
+			}, 10*time.Second, 20*time.Millisecond)
+
+			sdk := func(route string) map[string]any {
+				req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/api/%s", cfg.Server.Port, route), nil)
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer "+cfg.Server.ClientApikeys[0])
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				defer func() { _ = resp.Body.Close() }()
+				require.Equal(t, http.StatusOK, resp.StatusCode, route)
+				var body map[string]any
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+				return body
+			}
+			splits := sdk("splitChanges?since=-1")["splits"].([]any)
+			require.Len(t, splits, 1)
+			assert.Equal(t, "segmentFlag", splits[0].(map[string]any)["name"])
+			assert.Empty(t, sdk("segmentChanges/seg_empty?since=-1")["added"])
+			assert.Equal(t, []any{"member"}, sdk("segmentChanges/seg_members?since=-1")["added"])
+			assert.Equal(t, []any{"gone"}, sdk("segmentChanges/seg_tombstones?since=1")["removed"])
+			assert.Equal(t, []any{map[string]any{"id": "", "name": "seg_members"}}, sdk("mySegments/member")["mySegments"])
+
+			_, body := bootReportGetJSON(t, admin+"/admin/observability")
+			report := bootReportField(t, body, "bootReport")
+			assert.Equal(t, "snapshotFile", report["source"])
+			assert.Equal(t, float64(3), report["segments"])
+			assert.Equal(t, float64(0), report["skippedSegments"])
+			assert.Equal(t, true, report["initialSyncComplete"])
+
+			mtx.Lock()
+			defer mtx.Unlock()
+			require.GreaterOrEqual(t, len(emptySinces), 2)
+			assert.Equal(t, []string{"-1", "1000"}, emptySinces[:2])
+		})
+	}
+}
+
+// writeEmptySegmentSnapshot writes a snapshot with one flag that references an empty segment, one with a member and one
+// with only a tombstone, stored through the same storage calls a running proxy uses.
+func writeEmptySegmentSnapshot(t *testing.T, cfg *pconf.Main) string {
+	t.Helper()
+	logger := logging.NewLogger(nil)
+	dbPath := filepath.Join(t.TempDir(), "payload.db")
+	db, err := persistent.NewBoltWrapper(dbPath, nil)
+	require.NoError(t, err)
+
+	flag := startTestFlag("segmentFlag", 5)
+	for _, name := range []string{"seg_empty", "seg_members", "seg_tombstones"} {
+		flag.Conditions = append(flag.Conditions, dtos.ConditionDTO{
+			ConditionType: "ROLLOUT",
+			MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND", Matchers: []dtos.MatcherDTO{{
+				MatcherType:        "IN_SEGMENT",
+				UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: name},
+			}}},
+		})
+	}
+	persistent.NewSplitChangesCollection(db, logger).Update([]dtos.SplitDTO{flag}, nil, 5)
+	segments := storage.NewProxySegmentStorage(db, logger, false)
+	require.NoError(t, segments.Update("seg_empty", set.NewSet(), set.NewSet(), 1000))
+	require.NoError(t, segments.Update("seg_members", set.NewSet("member"), set.NewSet(), 1000))
+	require.NoError(t, segments.Update("seg_tombstones", set.NewSet(), set.NewSet("gone"), 1000))
+	require.NoError(t, db.Discard())
+
+	payload, err := os.ReadFile(dbPath)
+	require.NoError(t, err)
+	hash := util.HashAPIKey(cfg.Apikey + cfg.FlagSpecVersion + strings.Join(cfg.FlagSetsFilter, "::"))
+	return writeTestSnapshot(t, snapshot.Metadata{Version: 1, Storage: 1, Hash: strconv.Itoa(int(hash)), FlagSpecVersion: cfg.FlagSpecVersion}, payload)
 }
