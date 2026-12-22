@@ -1066,6 +1066,44 @@ func TestChargedCacheAndFlightResponses(t *testing.T) {
 		}
 	})
 
+	t.Run("uncacheable response is charged its retained size exactly once", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, 4*responseSize, logging.NewLogger(nil))
+		writeStarted := make(chan struct{}, 1)
+		releaseWrite := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+		defer unblock()
+		results := make(chan generationRouteResult, 1)
+		go func() {
+			writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: writeStarted, release: releaseWrite}
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+			request.Header.Set("Accept-Encoding", "gzip;q=0")
+			fixture.router.ServeHTTP(writer, request)
+			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+		}()
+		select {
+		case <-writeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("uncacheable response did not reach its final write")
+		}
+		_, charged := fixture.admission.Usage("cell-a")
+		unblock()
+		result := <-results
+		if result.status != http.StatusOK || result.body == "" {
+			t.Fatalf("uncacheable response = %d, body %q", result.status, result.body)
+		}
+		if charged != responseSize {
+			t.Fatalf("uncacheable response held %d bytes at final write, want its retained size %d once", charged, responseSize)
+		}
+		if fixture.cache.Stats().Entries != 0 {
+			t.Fatalf("uncacheable response was retained: %d entries", fixture.cache.Stats().Entries)
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+			t.Fatalf("uncacheable response leaked admission: %d/%d", requests, bytes)
+		}
+	})
+
 	t.Run("concurrent warm cache responses respect exact byte capacity", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
 		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 4, 3*responseSize, logging.NewLogger(nil))

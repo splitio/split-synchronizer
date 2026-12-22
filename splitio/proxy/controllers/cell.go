@@ -232,9 +232,8 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 			return
 		}
 		var charge int64
-		if !cacheable {
-			charge = caching.RetainedGenerationResponseSize(response) + additionalCharge
-		} else if leader && captured {
+		if captured && leader {
+			// Capture already charged the body bytes; only the non-body retained overhead remains.
 			charge = additionalCharge
 		}
 		finishGenerationWrite(ctx, response, charge)
