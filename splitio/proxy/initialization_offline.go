@@ -71,6 +71,7 @@ type offlineBoot struct {
 	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl
 	segmentStorage   *storage.ProxySegmentStorageImpl
 	restore          BootRestoreStats
+	state            *redisstate.BootState // redis source only; the boot report reads its skipped segments
 }
 
 // bootOffline picks the state an offline proxy serves. A usable snapshot file wins. With redis enabled an absent or
@@ -177,6 +178,7 @@ func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offline
 		ruleBasedStorage: ruleBasedStorage,
 		segmentStorage:   segmentStorage,
 		restore:          boot.Restore,
+		state:            boot.State,
 	}, nil
 }
 
@@ -256,7 +258,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	drop := pTasks.NewNoopRecordingTask()
 	rtm := common.NewRuntime(true, idleSyncManager{}, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
 	bootReport := &redisstate.BootReportHolder{}
-	report := newBootReport(BootDecision{Source: boot.source, Reason: "valid offline state", Restore: boot.restore}, true, bootStart, splitStorage, ruleBasedStorage, segmentStorage)
+	report := newBootReport(BootDecision{Source: boot.source, State: boot.state, Reason: "valid offline state", Restore: boot.restore}, true, bootStart, splitStorage, ruleBasedStorage, segmentStorage)
 	report.BootMode = "offline"
 	bootReport.Set(report)
 	storages := adminCommon.Storages{

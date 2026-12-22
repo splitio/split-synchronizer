@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
@@ -26,6 +28,7 @@ import (
 	commonsflagsets "github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func writeTestSnapshot(t *testing.T, meta snapshot.Metadata, payload []byte) string {
@@ -561,5 +564,73 @@ func TestOfflineWarnsWhenSnapshotReferencesLargeSegments(t *testing.T) {
 	}
 	if !strings.Contains(msg, "default treatment") {
 		t.Errorf("warning should say flags return the default treatment: %q", msg)
+	}
+}
+
+// A partial offline redis restore must report the segments it skipped, without touching the cloud or the lease.
+func TestOfflineRedisBootReportsSkippedSegments(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	var cloudCalls atomic.Int64
+	cloud := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { cloudCalls.Add(1) }))
+	t.Cleanup(cloud.Close)
+
+	cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
+	keys := startSeedRedisFlags(t, cfg)
+	ctx := context.Background()
+	raw := goredis.NewClient(&goredis.Options{Addr: "localhost:6379"})
+	t.Cleanup(func() { _ = raw.Close() })
+	// startTestPrefix removes every key under the prefix at cleanup.
+	// Only referenced segments are restored, so the single flag names all four.
+	flag := startTestFlag("startFlag", 3)
+	condition := dtos.ConditionDTO{MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND"}}
+	for _, name := range []string{"active", "empty", "tombstones", "held"} {
+		condition.MatcherGroup.Matchers = append(condition.MatcherGroup.Matchers, dtos.MatcherDTO{
+			MatcherType:        "IN_SEGMENT",
+			UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: name},
+		})
+	}
+	flag.Conditions = []dtos.ConditionDTO{condition}
+	encoded, err := json.Marshal(flag)
+	require.NoError(t, err)
+	require.NoError(t, raw.HSet(ctx, keys.FlagData(), flag.Name, string(encoded)).Err())
+	require.NoError(t, raw.HSet(ctx, keys.Meta(),
+		keys.SegmentCursorField("active"), "3",
+		keys.SegmentCursorField("empty"), "3",
+		keys.SegmentCursorField("tombstones"), "3",
+		keys.SegmentCursorField("held"), "-1",
+	).Err())
+	require.NoError(t, raw.ZAdd(ctx, keys.SegmentActive("active"), goredis.Z{Score: 3, Member: "k1"}).Err())
+	require.NoError(t, raw.ZAdd(ctx, keys.SegmentTombstones("tombstones"), goredis.Z{Score: 3, Member: "k2"}).Err())
+	metaBefore, err := raw.HGetAll(ctx, keys.Meta()).Result()
+	require.NoError(t, err)
+
+	cfg.Offline = true
+	cfg.Storage.Redis.OfflineFingerprint = util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
+	cfg.Apikey = ""
+	done := startInBackground(&startTestLogger{}, cfg)
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+	bootReportWaitAdmin(t, base)
+
+	_, obs := bootReportGetJSON(t, base+"/admin/observability")
+	report := bootReportField(t, obs, "bootReport")
+	assert.Equal(t, "offline", report["bootMode"])
+	assert.Equal(t, "redis", report["source"])
+	assert.Equal(t, float64(1), report["flags"])
+	assert.Equal(t, float64(3), report["segments"])
+	assert.Equal(t, float64(1), report["skippedSegments"])
+	assert.Equal(t, int64(0), cloudCalls.Load(), "offline must not call the cloud")
+	leases, err := raw.Exists(ctx, keys.Lease()).Result()
+	require.NoError(t, err)
+	assert.Zero(t, leases, "offline must not take the lease")
+	metaAfter, err := raw.HGetAll(ctx, keys.Meta()).Result()
+	require.NoError(t, err)
+	assert.Equal(t, metaBefore, metaAfter, "offline must not move cursors")
+	select {
+	case err := <-done:
+		t.Fatalf("offline Start returned unexpectedly: %v", err)
+	default:
 	}
 }

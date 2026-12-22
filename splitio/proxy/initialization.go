@@ -335,7 +335,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	mstatus := make(chan int, 1)
 	syncManager, err := synchronizer.NewSynchronizerManager(
-		sync,
+		&stopAwareSynchronizer{Synchronizer: sync, health: bootAdminServer.health},
 		logger,
 		*advanced,
 		splitAPI.AuthClient,
@@ -735,8 +735,8 @@ func coldStartBackoff(attempt int) time.Duration {
 }
 
 func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) (error, *initialSyncRetry) {
-	attemptInit := func() bool {
-		go m.Start()
+	launch := func() { go m.Start() }
+	await := func() bool {
 		status := <-mstatus
 		switch status {
 		case synchronizer.Ready:
@@ -746,6 +746,10 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 			return false
 		}
 		return false // should not reach here TODO:LOG!
+	}
+	attemptInit := func() bool {
+		launch()
+		return await()
 	}
 
 	if attemptInit() { // succeeded at first try
@@ -763,14 +767,31 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 		return errUnrecoverable, nil
 	}
 
-	return errRetrying, &initialSyncRetry{attempt: attemptInit, cancel: make(chan struct{})}
+	retry := &initialSyncRetry{cancel: make(chan struct{})}
+	retry.attempt = func() bool { return retry.unlessStopped(launch) && await() }
+	return errRetrying, retry
 }
 
-// initialSyncRetry defers warm retries until the SDK socket is bound. Stop prevents future attempts and backoff sleeps.
+// initialSyncRetry defers warm retries until the SDK socket is bound. Stop prevents future attempts and backoff sleeps,
+// and no manager is launched once it has returned.
 type initialSyncRetry struct {
 	attempt func() bool
 	cancel  chan struct{}
 	once    sync.Once
+	mtx     sync.Mutex // orders manager launches against Stop
+}
+
+// unlessStopped runs launch and reports true, unless Stop was already called.
+func (r *initialSyncRetry) unlessStopped(launch func()) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	select {
+	case <-r.cancel:
+		return false
+	default:
+	}
+	launch()
+	return true
 }
 
 func (r *initialSyncRetry) Start() {
@@ -798,6 +819,8 @@ func (r *initialSyncRetry) Start() {
 
 func (r *initialSyncRetry) Stop() {
 	if r != nil {
+		r.mtx.Lock()
+		defer r.mtx.Unlock()
 		r.once.Do(func() { close(r.cancel) })
 	}
 }

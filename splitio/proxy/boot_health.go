@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 )
 
@@ -30,10 +31,12 @@ func (h *proxyHealth) setReady() {
 
 func (h *proxyHealth) stop() {
 	if h != nil {
-		h.lifecycle.Lock()
-		defer h.lifecycle.Unlock()
+		// Readiness clears first: an in-flight initial sync completion can block on network I/O. The lock then makes
+		// the caller wait for it, so cleanup never overlaps it.
 		h.stopping.Store(true)
 		h.ready.Store(false)
+		h.lifecycle.Lock()
+		defer h.lifecycle.Unlock()
 	}
 }
 
@@ -53,6 +56,22 @@ func (h *proxyHealth) completeInitialSync(complete func()) bool {
 	}
 	complete()
 	return true
+}
+
+var errProxyStopping = errors.New("proxy is stopping")
+
+// stopAwareSynchronizer refuses the full sync once the proxy is stopping. A manager whose Start goroutine only runs
+// after syncManager.Stop found nothing to stop then gives up instead of arming its periodic tasks.
+type stopAwareSynchronizer struct {
+	synchronizer.Synchronizer
+	health *proxyHealth
+}
+
+func (s *stopAwareSynchronizer) SyncAll() error {
+	if !s.health.canCompleteInitialSync() {
+		return errProxyStopping
+	}
+	return s.Synchronizer.SyncAll()
 }
 
 // sdkAcceptListener publishes readiness only when net/http has entered its accept loop.

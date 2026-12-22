@@ -6,12 +6,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/splitio/go-split-commons/v10/conf"
+	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-toolkit/v5/logging"
 	adminControllers "github.com/splitio/split-synchronizer/v5/splitio/admin/controllers"
@@ -279,4 +282,208 @@ func TestProxyShutdownClearsReadinessBeforeCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not unblock")
 	}
+}
+
+// Readiness must drop as soon as a stop begins, even while the initial sync callback is stuck in its telemetry call.
+// Cleanup still waits for the callback, and nothing completes after the stop.
+func TestProxyStopClearsReadinessWhileInitialSyncTelemetryIsBlocked(t *testing.T) {
+	manager := &blockingSyncManager{entered: make(chan struct{}), release: make(chan struct{})}
+	close(manager.release)
+	runtime := common.NewRuntime(true, manager, logging.NewLogger(nil), "test", nil, nil, newStaticAppMonitor(), newStaticServicesMonitor())
+	health := &proxyHealth{}
+	health.setReady()
+	runtime.SetShutdownHook(health.stop)
+
+	gate := newSourceGate(false)
+	telemetryEntered := make(chan struct{})
+	telemetryRelease := make(chan struct{})
+	var monitorStarts atomic.Int64
+	completed := make(chan bool, 1)
+	go func() {
+		completed <- health.completeInitialSync(func() {
+			gate.open()
+			monitorStarts.Add(1)
+			close(telemetryEntered)
+			<-telemetryRelease
+		})
+	}()
+	select {
+	case <-telemetryEntered:
+	case <-time.After(time.Second):
+		t.Fatal("initial sync callback did not reach telemetry")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		runtime.Shutdown()
+		close(shutdownDone)
+	}()
+	assert.Eventually(t, func() bool { return !health.Ready() }, time.Second, time.Millisecond,
+		"readiness must clear while the callback is still blocked")
+	select {
+	case <-manager.entered:
+		t.Error("cleanup must not overlap an in-flight initial sync callback")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(telemetryRelease)
+	assert.True(t, <-completed)
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the callback")
+	}
+
+	lateGate := newSourceGate(false)
+	assert.False(t, health.completeInitialSync(func() {
+		lateGate.open()
+		monitorStarts.Add(1)
+	}), "a callback after stop must be rejected")
+	assert.False(t, lateGate.isOpen(), "a late callback must not open the writer gate")
+	assert.Equal(t, int64(1), monitorStarts.Load(), "a late callback must not restart monitors")
+	health.setReady()
+	assert.False(t, health.Ready(), "a late completion must not restore readiness")
+}
+
+// Stop can land after the retry loop has checked for cancellation and before it launches the manager.
+func TestInitialSyncRetryStopBeforeAttemptDoesNotStartManager(t *testing.T) {
+	status := make(chan int, 1)
+	manager := &failingStartManager{status: status}
+	err, retry := startBGSync(manager, status, true, func() {})
+	require.ErrorIs(t, err, errRetrying)
+	require.Equal(t, int64(1), manager.starts.Load())
+
+	attempt := retry.attempt
+	attempted := make(chan bool, 1)
+	retry.attempt = func() bool {
+		retry.Stop()
+		ok := attempt()
+		attempted <- ok
+		return ok
+	}
+	retry.Start()
+	select {
+	case ok := <-attempted:
+		assert.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("retry attempt did not return")
+	}
+	assert.Never(t, func() bool { return manager.starts.Load() > 1 }, 50*time.Millisecond, time.Millisecond,
+		"no manager can start after Stop completes")
+}
+
+type failingStartManager struct {
+	blockingSyncManager
+	status chan int
+	starts atomic.Int64
+}
+
+func (m *failingStartManager) Start() {
+	m.starts.Add(1)
+	m.status <- synchronizer.Error
+}
+
+// Through Start: a graceful admin shutdown during a blocked telemetry call must report not-ready right away.
+func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	var splitCalls atomic.Int64
+	telemetryEntered := make(chan struct{})
+	telemetryRelease := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(telemetryRelease) }) }
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/metrics/config") {
+			enterOnce.Do(func() { close(telemetryEntered) })
+			<-telemetryRelease
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		if splitCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		since := r.URL.Query().Get("since")
+		_, _ = fmt.Fprintf(w, `{"splits":[],"since":%s,"till":%s}`, since, since)
+	}))
+	t.Cleanup(cloud.Close)
+	t.Cleanup(release)
+
+	cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	done := startInBackground(&startTestLogger{}, cfg)
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+	select {
+	case <-telemetryEntered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the background initial sync never reached telemetry")
+	}
+	status, _ := bootReportGetJSON(t, base+"/health/readiness")
+	require.Equal(t, http.StatusOK, status)
+
+	stopped := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(base + "/shutdown/stop/graceful")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("graceful stop answered %d", resp.StatusCode)
+			}
+		}
+		stopped <- err
+	}()
+	assert.Eventually(t, func() bool {
+		status, body := bootReportGetJSON(t, base+"/health/readiness")
+		return status == http.StatusServiceUnavailable && body["ready"] == false
+	}, 2*time.Second, 10*time.Millisecond, "readiness must clear while telemetry is blocked")
+	status, _ = bootReportGetJSON(t, base+"/health/liveness")
+	assert.Equal(t, http.StatusOK, status)
+
+	release()
+	select {
+	case err := <-stopped:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("graceful stop did not answer")
+	}
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after the graceful stop")
+	}
+}
+
+// A launch that happened just before Stop can reach the manager after syncManager.Stop found it idle.
+func TestLateManagerStartAfterStopArmsNothing(t *testing.T) {
+	health := &proxyHealth{}
+	inner := &countingSynchronizer{}
+	status := make(chan int, 1)
+	manager, err := synchronizer.NewSynchronizerManager(&stopAwareSynchronizer{Synchronizer: inner, health: health},
+		logging.NewLogger(nil), conf.AdvancedConfig{}, nil, nil, status, nil, dtos.Metadata{}, nil, nil)
+	require.NoError(t, err)
+
+	health.stop()
+	manager.Stop()
+	manager.Start() // any periodic task would panic: countingSynchronizer implements SyncAll only
+
+	assert.Equal(t, synchronizer.Error, <-status)
+	assert.False(t, manager.IsRunning())
+	assert.Zero(t, inner.calls.Load())
+}
+
+type countingSynchronizer struct {
+	synchronizer.Synchronizer
+	calls atomic.Int64
+}
+
+func (s *countingSynchronizer) SyncAll() error {
+	s.calls.Add(1)
+	return nil
 }
