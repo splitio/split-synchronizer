@@ -141,6 +141,38 @@ func TestDependenciesDegradedRedisKeepsApplicationHealthy(t *testing.T) {
 	}
 }
 
+type readinessStub bool
+
+func (r readinessStub) Ready() bool { return bool(r) }
+
+func TestProxyProbeSchemaAndLegacyIndependence(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		app := &monitorMock{statusCall: func() application.HealthDto { return application.HealthDto{Healthy: false} }}
+		ctrl := NewHealthCheckController(logging.NewLogger(nil), app, nil).WithProxyProbes(readinessStub(ready))
+		code, body := healthBody(t, ctrl, "/health/liveness")
+		if code != http.StatusOK || body["live"] != true || len(body) != 1 {
+			t.Errorf("liveness = %d %v", code, body)
+		}
+		code, body = healthBody(t, ctrl, "/health/readiness")
+		wantCode := http.StatusServiceUnavailable
+		if ready {
+			wantCode = http.StatusOK
+		}
+		if code != wantCode || body["ready"] != ready || len(body) != 1 {
+			t.Errorf("readiness = %d %v, want %d ready=%v", code, body, wantCode, ready)
+		}
+	}
+
+	ctrl := NewHealthCheckController(logging.NewLogger(nil), &monitorMock{}, nil)
+	router := gin.New()
+	ctrl.Register(router)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/liveness", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("non-proxy controller exposed liveness: %d", rec.Code)
+	}
+}
+
 // bootReportFake is a fixed boot reporter.
 type bootReportFake struct{ report redisstate.BootReport }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	stdsync "sync"
 	"syscall"
 	"time"
 
@@ -41,6 +42,9 @@ type RuntimeImpl struct {
 	osSignals          chan os.Signal
 	appMonitor         application.MonitorIterface
 	servicesMonitor    services.MonitorIterface
+	shutdownHook       func()
+	shutdownTransition stdsync.Once
+	shutdownOnce       stdsync.Once
 }
 
 // NewRuntime constructs a RuntimeImpl object
@@ -62,12 +66,27 @@ func NewRuntime(
 		slackWriter:        slackWriter,
 		syncManager:        syncManager,
 		impListener:        listener,
-		blocker:            make(chan struct{}),
+		blocker:            make(chan struct{}, 1),
 		shutdownRegistered: sync.NewAtomicBool(false),
 		osSignals:          make(chan os.Signal, 1),
 		appMonitor:         appMonitor,
 		servicesMonitor:    servicesMonitor,
 	}
+}
+
+// SetShutdownHook installs the proxy's first shutdown action without changing the Runtime interface.
+func (r *RuntimeImpl) SetShutdownHook(hook func()) {
+	if r.proxy {
+		r.shutdownHook = hook
+	}
+}
+
+func (r *RuntimeImpl) beginShutdown() {
+	r.shutdownTransition.Do(func() {
+		if r.shutdownHook != nil {
+			r.shutdownHook()
+		}
+	})
 }
 
 // RegisterShutdownHandler installs a shutdown handler that will be triggered when a SIGTERM/SIGQUIT/SIGINT is received
@@ -95,21 +114,24 @@ func (r *RuntimeImpl) Uptime() time.Duration {
 
 // Shutdown stops sends a SIGTERM to the current process
 func (r *RuntimeImpl) Shutdown() {
-	r.logger.Info("\n\n * Starting graceful shutdown")
-	r.logger.Info(" * Waiting goroutines stop")
-	if r.slackWriter != nil {
-		message, attachments := buildSlackShutdownMessage(r.dashboardTitle, false)
-		r.slackWriter.PostNow(message, attachments)
-	}
-	r.syncManager.Stop()
-	if r.impListener != nil {
-		r.impListener.Stop(true)
-	}
-	r.appMonitor.Stop()
-	r.servicesMonitor.Stop()
+	r.beginShutdown()
+	r.shutdownOnce.Do(func() {
+		r.logger.Info("\n\n * Starting graceful shutdown")
+		r.logger.Info(" * Waiting goroutines stop")
+		if r.slackWriter != nil {
+			message, attachments := buildSlackShutdownMessage(r.dashboardTitle, false)
+			r.slackWriter.PostNow(message, attachments)
+		}
+		r.syncManager.Stop()
+		if r.impListener != nil {
+			r.impListener.Stop(true)
+		}
+		r.appMonitor.Stop()
+		r.servicesMonitor.Stop()
 
-	r.logger.Info(" * Shutdown complete - see you soon!")
-	r.blocker <- struct{}{}
+		r.logger.Info(" * Shutdown complete - see you soon!")
+		r.blocker <- struct{}{}
+	})
 }
 
 // Block puts the current goroutine on hold until Shutdown is complete
@@ -119,6 +141,7 @@ func (r *RuntimeImpl) Block() {
 
 // Kill sends a SIGKILL and aborts the app immediately
 func (r *RuntimeImpl) Kill() {
+	r.beginShutdown()
 	r.osSignals <- syscall.SIGKILL
 }
 

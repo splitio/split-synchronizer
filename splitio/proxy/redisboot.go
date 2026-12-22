@@ -17,6 +17,7 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	hcServices "github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -39,9 +40,18 @@ const (
 // BootDecision is the boot outcome. State is non-nil whenever redis was read, including absent, corrupt, foreign and
 // empty-valid states, and nil only when no read happened. Only BootSourceRedis is restored.
 type BootDecision struct {
-	Source BootSource
-	State  *redisstate.BootState
-	Reason string
+	Source  BootSource
+	State   *redisstate.BootState
+	Reason  string
+	Restore BootRestoreStats
+}
+
+// BootRestoreStats latches the records accepted by the selected Redis restore sink.
+type BootRestoreStats struct {
+	Known             bool
+	Flags             int
+	RuleBasedSegments int
+	Segments          int
 }
 
 // bootReadClient is the boot read client: reader commands, key prefix and Close.
@@ -222,6 +232,18 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 		return fallbackBootDecision(cfg, nil, reasonRedisNotNewer), nil
 	}
 	decision, err := decideFromState(cfg, logger, state)
+	if err == nil && decision.Source == BootSourceRedis {
+		decision.Restore.Known = true
+		if recorded != nil {
+			decision.Restore.Flags = recorded.flags
+			decision.Restore.RuleBasedSegments = recorded.ruleBasedSegments
+			decision.Restore.Segments = recorded.segments
+		} else {
+			decision.Restore.Flags = activeFlags(state.Flags)
+			decision.Restore.RuleBasedSegments = activeRuleBasedSegments(state.RuleBasedSegments)
+			decision.Restore.Segments = state.SegmentCount
+		}
+	}
 	if err == nil && snapCNKnown && decision.Source == BootSourceRedis {
 		decision.Reason = fmt.Sprintf("redis flags.till %d is newer than snapshot change number %d", state.FlagCursor, snapCN)
 	}
@@ -234,19 +256,49 @@ const reasonRedisNotNewer = "redis state is not newer than the snapshot file"
 // recordingSink forwards to the restore sink and keeps the first error it returned, so a failed restore can be told
 // apart from a failed read.
 type recordingSink struct {
-	next redisstate.RestoreSink
-	err  error
+	next              redisstate.RestoreSink
+	err               error
+	flags             int
+	ruleBasedSegments int
+	segments          int
 }
 
 func (r *recordingSink) Entities(flags []dtos.SplitDTO, ruleBasedSegments []dtos.RuleBasedSegmentDTO) error {
 	err := r.next.Entities(flags, ruleBasedSegments)
 	r.note(err)
+	if err == nil {
+		r.flags += activeFlags(flags)
+		r.ruleBasedSegments += activeRuleBasedSegments(ruleBasedSegments)
+	}
 	return err
+}
+
+func activeFlags(flags []dtos.SplitDTO) int {
+	count := 0
+	for _, flag := range flags {
+		if flag.Status == "ACTIVE" {
+			count++
+		}
+	}
+	return count
+}
+
+func activeRuleBasedSegments(segments []dtos.RuleBasedSegmentDTO) int {
+	count := 0
+	for _, segment := range segments {
+		if segment.Status == "ACTIVE" {
+			count++
+		}
+	}
+	return count
 }
 
 func (r *recordingSink) Segment(s redisstate.SegmentState) error {
 	err := r.next.Segment(s)
 	r.note(err)
+	if err == nil {
+		r.segments++
+	}
 	return err
 }
 
@@ -390,19 +442,28 @@ const bootAdminShutdownTimeout = 5 * time.Second
 // bootAdminUnavailable is the 503 body for every non-health route while the proxy starts.
 const bootAdminUnavailable = "proxy is starting"
 
-// bootAdmin is a minimal admin listener that holds the admin address while the proxy restores its state and runs the
-// initial sync, so health probes get an answer instead of a refused connection. It serves 200 on the two health
-// routes (liveness: the process is alive) and 503 on everything else. The body keeps the shape of the real health
-// endpoint (healthy, healthySince, items) with healthy=false, plus a "redis" object for the boot. The routes are
-// unauthenticated, like the real ones. startBootAdmin owns the serve goroutine; stop shuts the server down and joins
-// it. The full admin server replaces it once the storages it needs exist.
+// bootAdmin owns the permanent proxy admin socket. It serves temporary health DTOs and unauthenticated deployment
+// probes during restore, then atomically swaps to the normal admin handler. Both phases share TLS and the read-header
+// bound; stop is used only for startup failure or final process cleanup.
 type bootAdmin struct {
-	server  *http.Server  // set before the serve goroutine starts, read-only afterwards
-	once    sync.Once     // makes stop idempotent
-	done    chan struct{} // closed when the serve goroutine exits
-	logger  logging.LoggerInterface
-	phase   atomic.Value // current boot phase string, written by setPhase and read by the health handler
-	summary atomic.Value // BootSummary of the boot decision, written by setSummary and read by the health handler
+	server       *http.Server  // one server and one bound socket for boot and normal serving
+	once         sync.Once     // makes stop idempotent
+	done         chan struct{} // closed when the serve goroutine exits
+	logger       logging.LoggerInterface
+	phase        atomic.Value // current boot phase string, written by setPhase and read by the health handler
+	summary      atomic.Value // BootSummary of the boot decision, written by setSummary and read by the health handler
+	handler      atomic.Value // http.Handler, swapped atomically to the normal admin handler
+	health       *proxyHealth
+	redisEnabled bool
+}
+
+// promote swaps in the normal admin handler on the existing socket, without a close/rebind window.
+type bootHandler struct{ http.Handler }
+
+func (b *bootAdmin) promote(handler http.Handler) {
+	if b != nil {
+		b.handler.Store(bootHandler{Handler: handler})
+	}
 }
 
 // setSummary records the boot decision summary served under "redis" on the boot health routes. It is safe on a nil receiver.
@@ -419,7 +480,7 @@ func (b *bootAdmin) setPhase(phase string) {
 	}
 }
 
-// startBootAdmin binds the admin address synchronously, so an unusable address fails the boot before the redis read.
+// startBootAdmin binds the admin address synchronously after cheap startup validation.
 func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin, error) {
 	tlsConfig, err := util.TLSConfigForServer(&cfg.Admin.TLS)
 	if err != nil {
@@ -431,31 +492,49 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 		return nil, common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
 	}
 
-	b := &bootAdmin{logger: logger, done: make(chan struct{})}
+	b := &bootAdmin{logger: logger, done: make(chan struct{}), health: &proxyHealth{}, redisEnabled: cfg.Storage.Redis.Enabled && !cfg.Offline}
 	b.phase.Store(bootPhaseReading)
-	health := func(w http.ResponseWriter, _ *http.Request) {
+	appHealth := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		redis := map[string]interface{}{"enabled": true, "bootPhase": b.phase.Load()}
-		if s, ok := b.summary.Load().(BootSummary); ok {
-			redis["source"] = string(s.Source)
-			redis["reason"] = s.Reason
-			redis["skippedSegments"] = s.SkippedSegments
-		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		w.WriteHeader(http.StatusInternalServerError)
+		body := map[string]interface{}{
 			"healthy":      false,
 			"healthySince": nil,
 			"items":        []interface{}{},
-			"redis":        redis,
-		})
+		}
+		if b.redisEnabled {
+			redis := map[string]interface{}{"enabled": true, "bootPhase": b.phase.Load()}
+			if s, ok := b.summary.Load().(BootSummary); ok {
+				redis["source"] = string(s.Source)
+				redis["reason"] = s.Reason
+				redis["skippedSegments"] = s.SkippedSegments
+			}
+			body["redis"] = redis
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health/application", health)
-	mux.HandleFunc("GET /health/dependencies", health)
+	mux.HandleFunc("GET /health/liveness", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]bool{"live": true})
+	})
+	mux.HandleFunc("GET /health/readiness", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ready": false})
+	})
+	mux.HandleFunc("GET /health/application", appHealth)
+	mux.HandleFunc("GET /health/dependencies", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(hcServices.HealthDto{Status: "degraded", Items: []hcServices.ItemDto{}})
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, bootAdminUnavailable, http.StatusServiceUnavailable)
 	})
+	b.handler.Store(bootHandler{Handler: mux})
 
-	b.server = &http.Server{Handler: mux, TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
+	b.server = &http.Server{TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
+	b.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.handler.Load().(bootHandler).ServeHTTP(w, r)
+	})
 	go func() {
 		defer close(b.done)
 		var serveErr error

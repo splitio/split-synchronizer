@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -222,6 +223,7 @@ func newRedisStateSupervisor(cfg *pconf.Main, logger logging.LoggerInterface, sp
 		leaseTTL:     time.Duration(cfg.Storage.Redis.LeaseTtlMs) * time.Millisecond,
 		resetPending: cfg.Initialization.ForceFreshStartup,
 		standby:      true, // not a fault before the role loop reports its first state
+		role:         redisRoleWaiting,
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
 	}
@@ -242,8 +244,12 @@ func newLeaseOwner() string {
 // isRedisUnavailable reports whether err means Redis could not be reached, as opposed to a configuration or protocol error.
 func isRedisUnavailable(err error) bool {
 	var netErr net.Error
-	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) ||
-		strings.Contains(err.Error(), redisSentinelsUnreachable)
+	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, redisSentinelsUnreachable) || strings.Contains(text, "connection refused") ||
+		strings.Contains(text, "connection reset") || strings.Contains(text, "i/o timeout") || strings.Contains(text, "no route to host")
 }
 
 // redisSentinelsUnreachable is the message go-redis (v9.7.3, sentinel.go) returns when no sentinel answers. It is a
@@ -283,6 +289,9 @@ type redisStateSupervisor struct {
 	standby      bool                 // guarded by mtx: the last non-writer state is expected, not a fault
 	startupFault bool                 // guarded by mtx: Redis was unreachable at startup and no acquire attempt has run since
 	lease        redisstate.LeaseInfo // guarded by mtx
+	role         string               // guarded by mtx
+	errorCode    string               // guarded by mtx
+	generation   uint64               // guarded by mtx; changes when the active writer term changes
 }
 
 // detach removes the writer from the storages so they stop queuing changes for a writer that is gone.
@@ -310,11 +319,42 @@ func (s *redisStateSupervisor) Lease() redisstate.LeaseInfo {
 	return s.lease
 }
 
-// setLease records the lease of the current term. renewed is the role clock time the lease was last extended.
-func (s *redisStateSupervisor) setLease(fence int64, renewed time.Time) {
+// setLease records a newly acquired term. A renew timestamp stays unknown until a renew actually succeeds.
+func (s *redisStateSupervisor) setLease(fence int64, observed time.Time) {
 	s.mtx.Lock()
-	s.lease = redisstate.LeaseInfo{Holder: true, Fence: fence, LastRenewUnixMs: renewed.UnixMilli()}
+	s.observeOwnerLocked(s.owner, observed)
+	s.lease.Holder = true
+	s.lease.Fence = fence
+	s.lease.Term = fence
+	s.lease.LastRenewUnixMs = 0
+	s.role = redisRoleStarting
+	s.errorCode = ""
 	s.mtx.Unlock()
+}
+
+// observeOwnerLocked hashes an owner returned by the lease script and records when it was observed.
+func (s *redisStateSupervisor) observeOwnerLocked(owner string, observed time.Time) {
+	if owner == "" {
+		return
+	}
+	hash := sha256.Sum256([]byte(owner))
+	hashText := hex.EncodeToString(hash[:])
+	observedMs := observed.UnixMilli()
+	s.lease.OwnerHash = &hashText
+	s.lease.OwnerObservedAtUnixMs = &observedMs
+}
+
+func (s *redisStateSupervisor) observeOwner(owner string, observed time.Time) {
+	s.mtx.Lock()
+	s.observeOwnerLocked(owner, observed)
+	s.mtx.Unlock()
+}
+
+func (s *redisStateSupervisor) clearHeldLeaseLocked() {
+	s.lease.Holder = false
+	s.lease.Fence = 0
+	s.lease.Term = 0
+	s.lease.LastRenewUnixMs = 0
 }
 
 // setLeaseUnlessFenced is setLease for a renew. When the self-fence timer already fenced the term, the lease info
@@ -326,14 +366,86 @@ func (s *redisStateSupervisor) setLeaseUnlessFenced(t *term, renewed time.Time) 
 	if t.fencedNow.Load() {
 		return
 	}
-	s.lease = redisstate.LeaseInfo{Holder: true, Fence: t.token, LastRenewUnixMs: renewed.UnixMilli()}
+	s.observeOwnerLocked(s.owner, renewed)
+	s.lease.Holder = true
+	s.lease.Fence = t.token
+	s.lease.Term = t.token
+	s.lease.LastRenewUnixMs = renewed.UnixMilli()
 }
 
-// clearLease records that this proxy no longer holds the lease.
+// clearLease records that this proxy no longer holds the lease while retaining the last owner observation.
 func (s *redisStateSupervisor) clearLease() {
 	s.mtx.Lock()
-	s.lease = redisstate.LeaseInfo{}
+	s.clearHeldLeaseLocked()
 	s.mtx.Unlock()
+}
+
+const (
+	redisRoleWaiting    = "waiting"
+	redisRoleStandby    = "standby"
+	redisRoleStarting   = "starting"
+	redisRoleWriter     = "writer"
+	redisRoleFault      = "fault"
+	redisRoleSelfFenced = "self_fenced"
+	redisRoleStopped    = "stopped"
+
+	redisErrUnavailable     = "redis_unavailable"
+	redisErrAcquire         = "lease_acquire_failed"
+	redisErrReadOnly        = "redis_read_only"
+	redisErrMismatch        = "environment_mismatch"
+	redisErrWriterStart     = "writer_start_failed"
+	redisErrWriterUnhealthy = "writer_unhealthy"
+	redisErrSelfFenced      = "lease_self_fenced"
+	redisErrLeaseLost       = "lease_lost"
+	redisErrRenew           = "lease_renew_failed"
+	redisErrWriterStopped   = "writer_stopped"
+	redisErrRoleLoopStopped = "role_loop_stopped"
+)
+
+// Snapshot returns a coherent role/lease view and writer counters from that same term.
+func (s *redisStateSupervisor) Snapshot() redisstate.StateSnapshot {
+	for {
+		s.mtx.Lock()
+		snapshot := redisstate.StateSnapshot{Role: s.role, ErrorCode: s.errorCode, Lease: s.lease}
+		generation := s.generation
+		holder := s.writer.Load()
+		s.mtx.Unlock()
+
+		if holder != nil {
+			snapshot.Status = holder.w.Status()
+		} else {
+			s.mtx.Lock()
+			snapshot.Status = redisstate.Status{LastError: s.lastErr, EnvironmentMismatch: s.mismatch, MaxmemoryPolicyState: "not-probed"}
+			s.mtx.Unlock()
+		}
+
+		s.mtx.Lock()
+		if generation != s.generation {
+			s.mtx.Unlock()
+			continue
+		}
+		if snapshot.Role == "" {
+			snapshot.Role = redisRoleWaiting
+		}
+		if snapshot.Status.MaxmemoryPolicyState == "" {
+			snapshot.Status.MaxmemoryPolicyState = "not-probed"
+			if holder != nil {
+				snapshot.Status.MaxmemoryPolicyState = "unknown"
+			}
+		}
+		if snapshot.Role == redisRoleWriter {
+			switch {
+			case snapshot.Status.EnvironmentMismatch:
+				snapshot.ErrorCode = redisErrMismatch
+			case !snapshot.Status.Healthy:
+				snapshot.ErrorCode = redisErrWriterUnhealthy
+			default:
+				snapshot.ErrorCode = ""
+			}
+		}
+		s.mtx.Unlock()
+		return snapshot
+	}
 }
 
 // The only texts /health/dependencies can show for the Redis mirror. That route has no authentication, so it never
@@ -383,6 +495,8 @@ func (s *redisStateSupervisor) DependencyHealth() (healthy bool, message string)
 func (s *redisStateSupervisor) setStartupFault() {
 	s.mtx.Lock()
 	s.startupFault = true
+	s.role = redisRoleFault
+	s.errorCode = redisErrUnavailable
 	s.mtx.Unlock()
 }
 

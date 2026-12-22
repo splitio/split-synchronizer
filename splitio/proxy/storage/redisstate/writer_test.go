@@ -5401,24 +5401,28 @@ func TestMaxmemoryPolicyProbe(t *testing.T) {
 		name       string
 		client     func() Client
 		wantPolicy string
+		wantState  string
 		wantWarn   bool
 	}{
-		{"allkeys-lru warns", func() Client { return &wtConfigClient{wtClient: &wtClient{}, policy: "allkeys-lru"} }, "allkeys-lru", true},
-		{"noeviction is recorded without a warning", func() Client { return &wtConfigClient{wtClient: &wtClient{}, policy: "noeviction"} }, "noeviction", false},
+		{"allkeys-lru warns", func() Client { return &wtConfigClient{wtClient: &wtClient{}, policy: "allkeys-lru"} }, "allkeys-lru", "observed", true},
+		{"noeviction is recorded without a warning", func() Client { return &wtConfigClient{wtClient: &wtClient{}, policy: "noeviction"} }, "noeviction", "observed", false},
+		{"empty policy is unknown", func() Client { return &wtConfigClient{wtClient: &wtClient{}} }, "", "unknown", false},
 		{"CONFIG blocked is unknown", func() Client {
 			return &wtConfigClient{wtClient: &wtClient{}, err: errors.New("ERR unknown command 'CONFIG'")}
-		}, "", false},
-		{"a client without CONFIG GET is unknown", func() Client { return &wtClient{} }, "", false},
+		}, "", "unknown", false},
+		{"a client without CONFIG GET is unknown", func() Client { return &wtClient{} }, "", "unknown", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			log := &wtLogger{}
 			w, err := NewWriter(tc.client(), wtKeys(t), wtFingerprint, wtOptions(), log)
 			require.NoError(t, err)
+			assert.Equal(t, "not-probed", w.Status().MaxmemoryPolicyState)
 			require.NoError(t, w.Start(nil))
 			defer w.Stop()
 
 			assert.Equal(t, tc.wantPolicy, w.Status().MaxmemoryPolicy)
+			assert.Equal(t, tc.wantState, w.Status().MaxmemoryPolicyState)
 			if tc.wantWarn {
 				assert.Contains(t, log.warnText(), "maxmemory-policy")
 				assert.Contains(t, log.warnText(), tc.wantPolicy)

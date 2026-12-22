@@ -6,9 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
-	"unicode/utf8"
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -240,12 +238,16 @@ func (f *fakeRedisStateReporter) Status() redisstate.Status {
 	return f.status
 }
 
-func proxyObservabilityBody(t *testing.T, redisState redisstate.StatusReporter) map[string]interface{} {
+func (f *fakeRedisStateReporter) Snapshot() redisstate.StateSnapshot {
+	return redisstate.StateSnapshot{Status: f.status, Role: "waiting"}
+}
+
+func proxyObservabilityBody(t *testing.T, redisState redisstate.SnapshotReporter) map[string]interface{} {
 	t.Helper()
 	return proxyObservabilityBodyWithBoot(t, redisState, nil)
 }
 
-func proxyObservabilityBodyWithBoot(t *testing.T, redisState redisstate.StatusReporter, boot redisstate.BootReporter) map[string]interface{} {
+func proxyObservabilityBodyWithBoot(t *testing.T, redisState redisstate.SnapshotReporter, boot redisstate.BootReporter) map[string]interface{} {
 	t.Helper()
 	logger := logging.NewLogger(nil)
 	extSplitStorage := &extMockSplitStorage{
@@ -311,7 +313,7 @@ func proxyObservabilityBodyWithBoot(t *testing.T, redisState redisstate.StatusRe
 }
 
 func TestProxyObservabilityIncludesRedisState(t *testing.T) {
-	reporter := &fakeRedisStateReporter{status: redisstate.Status{Healthy: true, PendingChanges: 7, LagMs: 42}}
+	reporter := &fakeRedisStateReporter{status: redisstate.Status{Healthy: true, PendingChanges: 7, LagMs: 42, LastError: "dial tcp 192.0.2.10:6379: connection refused"}}
 	result := proxyObservabilityBody(t, reporter)
 
 	raw, ok := result["redisState"]
@@ -331,6 +333,15 @@ func TestProxyObservabilityIncludesRedisState(t *testing.T) {
 	if state["lagMs"] != float64(42) {
 		t.Errorf("redisState.lagMs should be 42. Actual %v", state["lagMs"])
 	}
+	if state["errorCode"] != "redis_unavailable" || state["lastError"] != "Redis is unavailable" {
+		t.Errorf("redisState error must use the safe fixed mapping. Actual %v", state)
+	}
+	if _, ok := state["role"]; !ok {
+		t.Errorf("redisState.role is missing. Actual %v", state)
+	}
+	if _, ok := state["maxmemoryPolicyState"]; !ok {
+		t.Errorf("redisState.maxmemoryPolicyState is missing. Actual %v", state)
+	}
 	if _, ok := result["proxyEndpointStats"]; !ok {
 		t.Error("proxyEndpointStats should still be present")
 	}
@@ -342,12 +353,15 @@ type fakeLeaseReporter struct {
 }
 
 func (f *fakeLeaseReporter) Lease() redisstate.LeaseInfo { return f.lease }
+func (f *fakeLeaseReporter) Snapshot() redisstate.StateSnapshot {
+	return redisstate.StateSnapshot{Status: f.status, Role: "waiting", Lease: f.lease}
+}
 
 func TestObservabilityRedisStateIncludesLease(t *testing.T) {
 	t.Run("lease is added beside the existing keys", func(t *testing.T) {
 		reporter := &fakeLeaseReporter{
 			fakeRedisStateReporter: fakeRedisStateReporter{status: redisstate.Status{Healthy: true, PendingChanges: 7}},
-			lease:                  redisstate.LeaseInfo{Holder: true, Fence: 3, LastRenewUnixMs: 1700000002000},
+			lease:                  redisstate.LeaseInfo{Holder: true, Fence: 3, Term: 3, LastRenewUnixMs: 1700000002000},
 		}
 		state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
 		if state["healthy"] != true || state["pendingChanges"] != float64(7) {
@@ -367,7 +381,7 @@ func TestObservabilityRedisStateIncludesLease(t *testing.T) {
 
 	t.Run("owner is never serialized, in holder, standby and self-fenced views", func(t *testing.T) {
 		for name, tc := range map[string]redisstate.LeaseInfo{
-			"holder":      {Holder: true, Fence: 3, LastRenewUnixMs: 1700000002000},
+			"holder":      {Holder: true, Fence: 3, Term: 3, LastRenewUnixMs: 1700000002000},
 			"standby":     {},
 			"self-fenced": {Holder: false, Fence: 0, LastRenewUnixMs: 0},
 		} {
@@ -376,19 +390,32 @@ func TestObservabilityRedisStateIncludesLease(t *testing.T) {
 			if _, ok := lease["owner"]; ok {
 				t.Errorf("%s: lease.owner must be absent. Actual %v", name, lease)
 			}
-			if len(lease) != 3 {
-				t.Errorf("%s: lease should have only holder, fence and lastRenewUnixMs. Actual %v", name, lease)
+			for _, key := range []string{"holder", "ownerHash", "ownerObservedAtUnixMs", "fence", "term", "lastRenewUnixMs"} {
+				if _, ok := lease[key]; !ok {
+					t.Errorf("%s: lease.%s must be present. Actual %v", name, key, lease)
+				}
 			}
-			if lease["holder"] != tc.Holder || lease["fence"] != float64(tc.Fence) || lease["lastRenewUnixMs"] != float64(tc.LastRenewUnixMs) {
-				t.Errorf("%s: lease should match %+v. Actual %v", name, tc, lease)
+			if len(lease) != 6 {
+				t.Errorf("%s: lease should have only the safe lease fields. Actual %v", name, lease)
+			}
+			if lease["holder"] != tc.Holder {
+				t.Errorf("%s: lease holder = %v", name, lease["holder"])
+			}
+			if tc.Holder {
+				if lease["fence"] != float64(tc.Fence) || lease["term"] != float64(tc.Fence) || lease["lastRenewUnixMs"] != float64(tc.LastRenewUnixMs) {
+					t.Errorf("%s: held lease should match %+v. Actual %v", name, tc, lease)
+				}
+			} else if lease["fence"] != nil || lease["term"] != nil || lease["lastRenewUnixMs"] != nil {
+				t.Errorf("%s: non-held numeric fields must be null. Actual %v", name, lease)
 			}
 		}
 	})
 
-	t.Run("a reporter without lease info omits the key", func(t *testing.T) {
+	t.Run("a reporter without an observation keeps nullable lease keys", func(t *testing.T) {
 		state := proxyObservabilityBody(t, &fakeRedisStateReporter{status: redisstate.Status{Healthy: true}})["redisState"].(map[string]interface{})
-		if _, ok := state["lease"]; ok {
-			t.Error("lease should be absent when the reporter has none")
+		lease, ok := state["lease"].(map[string]interface{})
+		if !ok || lease["holder"] != false || lease["ownerHash"] != nil || lease["fence"] != nil || lease["term"] != nil {
+			t.Errorf("unknown lease = %v", state["lease"])
 		}
 	})
 }
@@ -409,31 +436,23 @@ func TestProxyObservabilityWithoutRedisStateUnchanged(t *testing.T) {
 	}
 }
 
-func TestProxyObservabilityTruncatesRedisStateError(t *testing.T) {
-	t.Run("short error is returned unchanged", func(t *testing.T) {
-		reporter := &fakeRedisStateReporter{status: redisstate.Status{LastError: "connection refused"}}
-		state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
-		if state["lastError"] != "connection refused" {
-			t.Errorf("lastError should be unchanged. Actual %v", state["lastError"])
-		}
-	})
+func TestProxyObservabilityUsesFixedRedisErrors(t *testing.T) {
+	for code, want := range redisErrorTexts {
+		t.Run(code, func(t *testing.T) {
+			reporter := &fixedErrorReporter{code: code}
+			state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
+			if state["lastError"] != want || state["errorCode"] != code {
+				t.Errorf("safe error = %v, want %s/%s", state, code, want)
+			}
+		})
+	}
+}
 
-	t.Run("long error is cut to 200 bytes on a rune boundary", func(t *testing.T) {
-		// 199 ASCII bytes followed by a 2-byte rune: a plain byte cut at 200 would split the rune.
-		long := strings.Repeat("a", 199) + "\u00e9" + strings.Repeat("b", 100)
-		reporter := &fakeRedisStateReporter{status: redisstate.Status{LastError: long}}
-		state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
-		got, _ := state["lastError"].(string)
-		if len(got) > 200 {
-			t.Errorf("lastError should be at most 200 bytes. Actual %d", len(got))
-		}
-		if !utf8.ValidString(got) {
-			t.Errorf("lastError must be valid UTF-8. Actual %q", got)
-		}
-		if got != strings.Repeat("a", 199) {
-			t.Errorf("lastError should keep the 199 ASCII bytes. Actual %d bytes", len(got))
-		}
-	})
+type fixedErrorReporter struct{ code string }
+
+func (f *fixedErrorReporter) Status() redisstate.Status { return redisstate.Status{} }
+func (f *fixedErrorReporter) Snapshot() redisstate.StateSnapshot {
+	return redisstate.StateSnapshot{Status: redisstate.Status{LastError: "raw hostname pid 192.0.2.10:6379"}, Role: "fault", ErrorCode: f.code}
 }
 
 func TestProxyObservabilityWithoutBootReportUnchanged(t *testing.T) {
@@ -448,7 +467,7 @@ func TestProxyObservabilityWithoutBootReportUnchanged(t *testing.T) {
 
 func TestProxyObservabilityIncludesBootReport(t *testing.T) {
 	holder := &redisstate.BootReportHolder{}
-	holder.Set(redisstate.BootReport{Source: "redis", Reason: "newer", SkippedSegments: 1, Flags: 4, RuleBasedSegments: 2, Segments: 3, BootDurationMs: 12})
+	holder.Set(redisstate.BootReport{Source: "redis", BootMode: "online", Reason: "newer", SkippedSegments: 1, Flags: 4, RuleBasedSegments: 2, Segments: 3, BootDurationMs: 12})
 	holder.MarkInitialSyncComplete()
 	result := proxyObservabilityBodyWithBoot(t, &fakeRedisStateReporter{}, holder)
 
@@ -461,7 +480,7 @@ func TestProxyObservabilityIncludesBootReport(t *testing.T) {
 	if !ok {
 		t.Fatalf("bootReport should be an object. Actual %v", result["bootReport"])
 	}
-	want := map[string]interface{}{"source": "redis", "reason": "newer", "skippedSegments": 1.0, "flags": 4.0, "ruleBasedSegments": 2.0, "segments": 3.0, "bootDurationMs": 12.0, "initialSyncComplete": true}
+	want := map[string]interface{}{"source": "redis", "bootMode": "online", "reason": "newer", "skippedSegments": 1.0, "flags": 4.0, "ruleBasedSegments": 2.0, "segments": 3.0, "bootDurationMs": 12.0, "initialSyncComplete": true}
 	if !reflect.DeepEqual(report, want) {
 		t.Errorf("bootReport = %v, want %v", report, want)
 	}

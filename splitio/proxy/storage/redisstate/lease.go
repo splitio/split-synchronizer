@@ -2,6 +2,7 @@ package redisstate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -26,7 +27,7 @@ var (
 	ErrLeaseReadOnly = errors.New("redis state writer lease cannot be taken, the configured Redis endpoint is a read only replica (READONLY)")
 )
 
-// AcquireScript takes the writer lease and returns {token, 1} when acquired or {0, 0} when another owner holds it.
+// AcquireScript takes the writer lease and returns {token, 1, owner} when acquired or {0, 0, holder} when another owner holds it.
 // KEYS: 1 lease, 2 meta. ARGV: 1 owner, 2 fingerprint, 3 ttlMs, 4 newTerm (0|1), 5 forceFresh (0|1).
 // Order: checkMeta, foreign fingerprint refusal (unless forceFresh), lease check (held returns {0, 0} and writes
 // nothing), then write an absent fingerprint, fence bump or same-term reuse, SET lease PX. A refused call writes nothing.
@@ -40,7 +41,7 @@ if stored ~= false and stored ~= ARGV[2] and ARGV[5] ~= '1' then
 end
 local cur = redis.call('GET', KEYS[1])
 if cur ~= false and cur ~= ARGV[1] then
-  return {0, 0}
+  return {0, 0, cur}
 end
 if stored == false then
   redis.call('HSET', KEYS[2], 'fingerprint', ARGV[2])
@@ -53,7 +54,7 @@ if not token then
   token = redis.call('HINCRBY', KEYS[2], 'fence', 1)
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
-return {tonumber(token), 1}
+return {tonumber(token), 1, ARGV[1]}
 `
 
 // RenewScript extends the lease when the caller still owns it and returns the current fence.
@@ -118,26 +119,55 @@ func withBound(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, LeaseCallBound)
 }
 
-// Acquire takes the lease for owner and returns the fencing token of this term. ErrLeaseHeld means another owner holds
-// the lease; ErrEnvironmentMismatch means a foreign fingerprint was refused (forceFresh false). newTerm bumps the fence
-// even when the lease key still exists for owner; forceFresh lets a foreign fingerprint through without rewriting it.
+// AcquireResult is the validated acquire reply. Owner is the owner observed in the same EVAL, whether this call
+// acquired the lease or found another holder. It is internal and must be hashed before it is exposed.
+type AcquireResult struct {
+	Token int64
+	Owner string
+}
+
+// Acquire takes the lease for owner and returns the fencing token of this term.
 func (c *LeaseClient) Acquire(ctx context.Context, keys Keys, owner, fingerprint string, ttl time.Duration, newTerm, forceFresh bool) (int64, error) {
+	result, err := c.AcquireDetailed(ctx, keys, owner, fingerprint, ttl, newTerm, forceFresh)
+	return result.Token, err
+}
+
+// AcquireDetailed also returns the owner observed by the acquire script. ErrLeaseHeld still reports contention.
+func (c *LeaseClient) AcquireDetailed(ctx context.Context, keys Keys, owner, fingerprint string, ttl time.Duration, newTerm, forceFresh bool) (AcquireResult, error) {
 	ctx, cancel := withBound(ctx)
 	defer cancel()
 	res, err := c.client.Eval(ctx, AcquireScript, []string{keys.Lease(), keys.Meta()},
 		owner, fingerprint, ttl.Milliseconds(), boolArg(newTerm), boolArg(forceFresh)).Slice()
 	if err != nil {
-		return 0, acquireError(err)
+		return AcquireResult{}, acquireError(err)
 	}
-	if len(res) != 2 {
-		return 0, fmt.Errorf("lease acquire: unexpected reply of %d values", len(res))
+	return decodeAcquireReply(res, owner)
+}
+
+func decodeAcquireReply(res []interface{}, owner string) (AcquireResult, error) {
+	if len(res) != 3 {
+		return AcquireResult{}, fmt.Errorf("lease acquire: unexpected reply of %d values", len(res))
 	}
-	token, _ := res[0].(int64)
-	acquired, _ := res[1].(int64)
-	if acquired == 0 {
-		return 0, ErrLeaseHeld
+	token, tokenOK := res[0].(int64)
+	acquired, acquiredOK := res[1].(int64)
+	observedOwner, ownerOK := res[2].(string)
+	if !tokenOK || !acquiredOK || !ownerOK || observedOwner == "" || (acquired != 0 && acquired != 1) {
+		return AcquireResult{}, fmt.Errorf("lease acquire: malformed reply")
 	}
-	return token, nil
+	switch acquired {
+	case 0:
+		if token != 0 {
+			return AcquireResult{}, fmt.Errorf("lease acquire: malformed held reply")
+		}
+		return AcquireResult{Owner: observedOwner}, ErrLeaseHeld
+	case 1:
+		if token <= 0 || observedOwner != owner {
+			return AcquireResult{}, fmt.Errorf("lease acquire: malformed acquired reply")
+		}
+		return AcquireResult{Token: token, Owner: observedOwner}, nil
+	default:
+		panic("unreachable")
+	}
 }
 
 // acquireError maps an Acquire script error to the error the caller acts on
@@ -201,11 +231,46 @@ func boolArg(b bool) string {
 	return "0"
 }
 
-// LeaseInfo is what this proxy knows about its own writer lease, for the admin observability endpoint. Fence is the
-// fencing token of the current term: acquire bumps it once per term, so it is also the term number. The lease owner
-// id is not part of it: it is built from the host name and process id, and this endpoint must not show them.
+// LeaseInfo is the safe writer-lease projection. OwnerHash and OwnerObservedAtUnixMs retain the last successful
+// observation after step-down. Current-term numeric fields are serialized as null unless Holder is true.
 type LeaseInfo struct {
-	Holder          bool  `json:"holder"`
-	Fence           int64 `json:"fence"`
-	LastRenewUnixMs int64 `json:"lastRenewUnixMs"`
+	Holder                bool
+	OwnerHash             *string
+	OwnerObservedAtUnixMs *int64
+	Fence                 int64
+	Term                  int64
+	LastRenewUnixMs       int64
+}
+
+// MarshalJSON keeps every lease key present while distinguishing unknown and non-held values from numeric zero.
+func (l LeaseInfo) MarshalJSON() ([]byte, error) {
+	var fence, term, renewed *int64
+	if l.Holder && l.Fence > 0 && l.Term == l.Fence {
+		fence, term = &l.Fence, &l.Term
+		if l.LastRenewUnixMs > 0 {
+			renewed = &l.LastRenewUnixMs
+		}
+	}
+	return json.Marshal(struct {
+		Holder                bool    `json:"holder"`
+		OwnerHash             *string `json:"ownerHash"`
+		OwnerObservedAtUnixMs *int64  `json:"ownerObservedAtUnixMs"`
+		Fence                 *int64  `json:"fence"`
+		Term                  *int64  `json:"term"`
+		LastRenewUnixMs       *int64  `json:"lastRenewUnixMs"`
+	}{l.Holder, l.OwnerHash, l.OwnerObservedAtUnixMs, fence, term, renewed})
+}
+
+// StateSnapshot is one coherent, safe view of the Redis role, writer counters and lease observation.
+type StateSnapshot struct {
+	Status    Status
+	Role      string
+	ErrorCode string
+	Lease     LeaseInfo
+}
+
+// SnapshotReporter is the Redis admin reporter contract.
+type SnapshotReporter interface {
+	StatusReporter
+	Snapshot() StateSnapshot
 }

@@ -47,8 +47,10 @@ func TestLeaseAcquireOnlyOneWins(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), tokenA)
 
-	_, err = lc.Acquire(ctx, keys, "owner-b", "fp", time.Minute, false, false)
+	contended, err := lc.AcquireDetailed(ctx, keys, "owner-b", "fp", time.Minute, false, false)
 	assert.ErrorIs(t, err, ErrLeaseHeld)
+	assert.Equal(t, "owner-a", contended.Owner)
+	assert.Zero(t, contended.Token)
 
 	fence, err := lc.Renew(ctx, keys, "owner-a", time.Minute)
 	require.NoError(t, err)
@@ -174,8 +176,9 @@ func TestLeaseAcquireHeldLeaseWritesNothingWhenFingerprintAbsent(t *testing.T) {
 	require.NoError(t, lc.client.HSet(ctx, keys.Meta(), FenceField, 5).Err())
 	require.NoError(t, lc.client.Set(ctx, keys.Lease(), "owner-a", time.Minute).Err())
 
-	_, err := lc.Acquire(ctx, keys, "owner-b", "fp-other", time.Minute, true, false)
+	result, err := lc.AcquireDetailed(ctx, keys, "owner-b", "fp-other", time.Minute, true, false)
 	assert.ErrorIs(t, err, ErrLeaseHeld)
+	assert.Equal(t, "owner-a", result.Owner)
 	assert.Equal(t, map[string]string{FenceField: "5"}, lc.client.HGetAll(ctx, keys.Meta()).Val())
 	assert.Equal(t, "owner-a", lc.client.Get(ctx, keys.Lease()).Val())
 }
@@ -287,6 +290,26 @@ func TestNewLeaseClientOptions(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidReadConfig)
 	_, err = leaseOptions(nil)
 	assert.ErrorIs(t, err, ErrInvalidReadConfig)
+}
+
+func TestDecodeAcquireReplyRejectsMalformedValues(t *testing.T) {
+	for name, reply := range map[string][]interface{}{
+		"wrong length":         {int64(1), int64(1)},
+		"token type":           {"1", int64(1), "owner-a"},
+		"acquired type":        {int64(1), true, "owner-a"},
+		"owner type":           {int64(1), int64(1), 123},
+		"empty owner":          {int64(1), int64(1), ""},
+		"bad acquired flag":    {int64(1), int64(2), "owner-a"},
+		"nonpositive token":    {int64(0), int64(1), "owner-a"},
+		"wrong acquired owner": {int64(1), int64(1), "owner-b"},
+		"held with token":      {int64(1), int64(0), "owner-b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeAcquireReply(reply, "owner-a")
+			assert.Error(t, err)
+			assert.NotErrorIs(t, err, ErrLeaseHeld)
+		})
+	}
 }
 
 func TestAcquireErrorClassesReadOnly(t *testing.T) {

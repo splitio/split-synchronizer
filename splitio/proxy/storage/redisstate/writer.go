@@ -249,6 +249,8 @@ type Status struct {
 	// MaxmemoryPolicy is the maxmemory-policy Redis reported at writer start. Empty means unknown: the probe was not
 	// possible (CONFIG blocked, as on ElastiCache) or the client cannot run it. Anything but noeviction can evict the mirror.
 	MaxmemoryPolicy string `json:"maxmemoryPolicy"`
+	// MaxmemoryPolicyState distinguishes a probe that has not run from an attempted but unavailable probe.
+	MaxmemoryPolicyState string `json:"maxmemoryPolicyState"`
 }
 
 // Options configures a Writer
@@ -454,7 +456,7 @@ func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logge
 		signal:      make(chan struct{}, 1),
 		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
-		stats:       Status{Healthy: true},
+		stats:       Status{Healthy: true, MaxmemoryPolicyState: "not-probed"},
 	}
 	w.wait = w.sleep
 	return w, nil
@@ -508,6 +510,9 @@ func (w *Writer) Start(source Source) error {
 // leaves it unknown (empty) and logs nothing above Debug: managed Redis often blocks CONFIG. A policy other than
 // noeviction logs one Warning, because Redis can then evict mirror keys. It never fails Start.
 func (w *Writer) probeMaxmemoryPolicy() {
+	w.mtx.Lock()
+	w.stats.MaxmemoryPolicyState = "unknown"
+	w.mtx.Unlock()
 	reader, ok := w.client.(ConfigReader)
 	if !ok {
 		return
@@ -519,6 +524,9 @@ func (w *Writer) probeMaxmemoryPolicy() {
 	}
 	w.mtx.Lock()
 	w.stats.MaxmemoryPolicy = policy
+	if policy != "" {
+		w.stats.MaxmemoryPolicyState = "observed"
+	}
 	w.mtx.Unlock()
 	if policy != "" && policy != "noeviction" {
 		w.logger.Warning(fmt.Sprintf("redis state: maxmemory-policy is %q, not noeviction: Redis can evict mirror keys when it runs out of memory, which leaves the stored state incomplete", policy))

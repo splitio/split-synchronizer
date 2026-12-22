@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/admin"
@@ -88,20 +89,18 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// with no skipped segment). The preload depends on it. The retry of a
 	// failed first cloud sync uses firstSyncMayRetry, which also accepts a Redis restore with skipped segments.
 	var haveLocalState = false
-	var bootAdminServer *bootAdmin
-	if cfg.Storage.Redis.Enabled && !cfg.Initialization.ForceFreshStartup {
-		// Validate before binding so a bad setting is reported without a port conflict masking it. The check runs
-		// again inside resolveRedisBootInto on purpose: it is cheap and that path is also exercised directly.
+	if cfg.Storage.Redis.Enabled {
+		// Validate before binding so a bad setting is reported without a port conflict masking it.
 		if err = validateRedisStateSettings(&cfg.Storage.Redis); err != nil {
 			return err
 		}
-		// Hold the admin address from before the redis read until the full admin server takes over.
-		bootAdminServer, err = startBootAdmin(cfg, logger)
-		if err != nil {
-			return err
-		}
-		defer bootAdminServer.stop()
 	}
+	bootAdminServer, err := startBootAdmin(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer bootAdminServer.stop()
+	redisRead := cfg.Storage.Redis.Enabled && !cfg.Initialization.ForceFreshStartup
 	// With redis enabled the in-memory db and the storages exist before the read, so the reader restores each segment
 	// into them as it goes instead of holding every segment in memory. They are thrown away unless redis wins.
 	var dbInstance *persistent.BoltDBWrapper
@@ -109,7 +108,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	var ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl
 	var segmentStorage *storage.ProxySegmentStorageImpl
 	var sink redisstate.RestoreSink
-	if bootAdminServer != nil {
+	if redisRead {
 		dbInstance, err = persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
@@ -138,7 +137,6 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// falls through to the redis read, and is fatal only when redis has no usable state either. An absent file is no
 	// snapshot when redis is enabled.
 	snapFile := cfg.Initialization.Snapshot
-	redisRead := bootAdminServer != nil
 	var snapPayload []byte
 	var snapErr error
 	snapUsable := false
@@ -365,7 +363,11 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// health monitors are only started after successful init (otherwise they'll fail if the app doesn't sync correctly within the
 	/// specified refresh period)
 	before := time.Now()
-	err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+	var initialRetry *initialSyncRetry
+	err, initialRetry = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+		if !bootAdminServer.health.canCompleteInitialSync() {
+			return
+		}
 		bootReport.MarkInitialSyncComplete()
 		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
 		logger.Info("Synchronizer tasks started")
@@ -400,7 +402,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
 	}
 
-	rtm := common.NewRuntime(false, syncManager, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
+	rtm := common.NewRuntime(true, syncManager, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
 	storages := adminCommon.Storages{
 		SplitStorage:             splitStorage,
 		SegmentStorage:           segmentStorage,
@@ -439,6 +441,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		HcServicesMonitor: servicesMonitor,
 		FullConfig:        cfgForAdmin,
 		TLS:               adminTLSConfig,
+		ProbeReadiness:    bootAdminServer.health,
 		FlagSpecVersion:   cfg.FlagSpecVersion,
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
@@ -487,21 +490,44 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		proxyOptions.ImpressionListener.Start()
 	}
 
-	bootAdminServer.stop()
-	go func() {
-		if err := adminServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error(fmt.Sprintf("admin server stopped: %v", err))
-		}
-	}()
-
 	proxyAPI := New(proxyOptions)
-	go proxyAPI.Start()
+	sdkServeResult, err := serveProxySDK(proxyAPI, bootAdminServer.health, func() { bootAdminServer.promote(adminServer.Handler()) })
+	if err != nil {
+		return err
+	}
+	if initialRetry != nil {
+		rtm.SetShutdownHook(func() {
+			bootAdminServer.health.stop()
+			initialRetry.Stop()
+		})
+		if bootAdminServer.health.canCompleteInitialSync() {
+			initialRetry.Start()
+		}
+	} else {
+		rtm.SetShutdownHook(bootAdminServer.health.stop)
+	}
 
 	rtm.RegisterShutdownHandler()
 	// Past this point the process serves until shutdown, so the restored boot DB is kept.
 	keepBootDB = true
-	rtm.Block()
-	return nil
+	shutdownDone := make(chan struct{})
+	go func() {
+		rtm.Block()
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+		_ = proxyAPI.Close()
+		<-sdkServeResult
+		return nil
+	case serveErr := <-sdkServeResult:
+		bootAdminServer.health.stop()
+		rtm.Shutdown()
+		if serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
+			return common.NewInitError(errors.New("proxy SDK server stopped unexpectedly"), common.ExitTaskInitialization)
+		}
+		return serveErr
+	}
 }
 
 var (
@@ -547,27 +573,35 @@ func redisBootIsLocalState(boot BootDecision) bool {
 // errSnapshotConfigMismatch reports a snapshot made for another apikey, flag spec version or flag sets filter.
 var errSnapshotConfigMismatch = errors.New("snapshot cfg (apikey, version, flagsets) does not match the provided one")
 
-// newBootReport builds the boot report from the decision and the restored storages. Skipped segments are not counted
-// in the segment count, and are reported only for the redis source.
+// newBootReport builds the latched report from records accepted by the selected restore path.
 func newBootReport(boot BootDecision, restoredLocalState bool, start time.Time, splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) redisstate.BootReport {
 	report := redisstate.BootReport{
 		Source:         string(boot.Source),
+		BootMode:       "online",
 		Reason:         boot.Reason,
-		Flags:          len(splits.SplitNames()),
-		Segments:       len(segs.NamesAndCount()),
 		BootDurationMs: time.Since(start).Milliseconds(),
 	}
-	if boot.Source == BootSourceSnapshotFile && !restoredLocalState {
-		// A configured but missing or ignored snapshot file restored nothing: the boot is cold.
-		report.Source = string(BootSourceCold)
-	}
-	if names, err := rbs.RuleBasedSegmentNames(); err == nil {
-		report.RuleBasedSegments = len(names)
-	} else {
-		report.RuleBasedSegments = -1
-	}
-	if boot.Source == BootSourceRedis {
+	switch boot.Source {
+	case BootSourceRedis:
 		report.SkippedSegments = boot.Summary().SkippedSegments
+		if boot.Restore.Known {
+			report.Flags = boot.Restore.Flags
+			report.RuleBasedSegments = boot.Restore.RuleBasedSegments
+			report.Segments = boot.Restore.Segments
+		} else {
+			report.Flags = len(splits.SplitNames())
+			report.RuleBasedSegments = rbs.RestoreCount()
+			report.Segments = len(segs.NamesAndCount())
+		}
+	case BootSourceSnapshotFile:
+		if restoredLocalState {
+			report.Flags = splits.RestoreCount()
+			report.RuleBasedSegments = rbs.RestoreCount()
+			report.Segments, report.SkippedSegments = segs.RestoreStats()
+		}
+	}
+	if boot.Source == BootSourceSnapshotFile && !restoredLocalState {
+		report.Source = string(BootSourceCold)
 	}
 	return report
 }
@@ -700,7 +734,7 @@ func coldStartBackoff(attempt int) time.Duration {
 	return d
 }
 
-func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) error {
+func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) (error, *initialSyncRetry) {
 	attemptInit := func() bool {
 		go m.Start()
 		status := <-mstatus
@@ -714,8 +748,8 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 		return false // should not reach here TODO:LOG!
 	}
 
-	if attemptInit() { // succeeeded at first try
-		return nil
+	if attemptInit() { // succeeded at first try
+		return nil, nil
 	}
 
 	if !haveLocalState {
@@ -723,21 +757,49 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 		for attempt := 1; attempt < coldStartMaxAttempts; attempt++ {
 			coldStartSleep(coldStartBackoff(attempt))
 			if attemptInit() {
-				return nil
+				return nil, nil
 			}
 		}
-		return errUnrecoverable
+		return errUnrecoverable, nil
 	}
 
+	return errRetrying, &initialSyncRetry{attempt: attemptInit, cancel: make(chan struct{})}
+}
+
+// initialSyncRetry defers warm retries until the SDK socket is bound. Stop prevents future attempts and backoff sleeps.
+type initialSyncRetry struct {
+	attempt func() bool
+	cancel  chan struct{}
+	once    sync.Once
+}
+
+func (r *initialSyncRetry) Start() {
 	go func() {
 		boff := backoff.New(2, 10*time.Minute)
-		for !attemptInit() {
-			time.Sleep(boff.Next())
+		for {
+			select {
+			case <-r.cancel:
+				return
+			default:
+			}
+			if r.attempt() {
+				return
+			}
+			timer := time.NewTimer(boff.Next())
+			select {
+			case <-r.cancel:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}()
+}
 
-	return errRetrying
-
+func (r *initialSyncRetry) Stop() {
+	if r != nil {
+		r.once.Do(func() { close(r.cancel) })
+	}
 }
 
 func getAppCounterConfigs() (hcAppCounter.ThresholdConfig, hcAppCounter.ThresholdConfig, hcAppCounter.ThresholdConfig) {

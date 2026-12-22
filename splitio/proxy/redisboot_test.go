@@ -854,15 +854,21 @@ func TestBootAdminPhaseIsServed(t *testing.T) {
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
 
 	status, body := bootAdminGet(t, base+"/health/application")
-	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, http.StatusInternalServerError, status)
 	assert.Equal(t, false, body["healthy"])
 	redis, ok := body["redis"].(map[string]interface{})
 	require.True(t, ok, "redis section missing in %v", body)
 	assert.Equal(t, bootPhaseReading, redis["bootPhase"])
+	status, body = bootAdminGet(t, base+"/health/liveness")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, true, body["live"])
+	status, body = bootAdminGet(t, base+"/health/readiness")
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Equal(t, false, body["ready"])
 
 	b.setPhase(bootPhaseInitialSync)
 	status, body = bootAdminGet(t, base+"/health/application")
-	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, http.StatusInternalServerError, status)
 	assert.Equal(t, false, body["healthy"])
 	redis, ok = body["redis"].(map[string]interface{})
 	require.True(t, ok, "redis section missing in %v", body)
@@ -1065,8 +1071,8 @@ func TestStartRedisAppearsAfterStartMirrorsState(t *testing.T) {
 	adminURL := fmt.Sprintf("http://127.0.0.1:%d/admin/observability", cfg.Admin.Port)
 	waiting := readRedisStateStatus(t, adminURL)
 	t.Logf("status while waiting: %+v", waiting)
-	if waiting.Healthy || !strings.HasPrefix(waiting.LastError, "not writer:") {
-		t.Errorf("status while Redis is absent = %+v, want unhealthy with a not-writer error", waiting)
+	if waiting.Healthy || waiting.LastError != "Redis is unavailable" {
+		t.Errorf("status while Redis is absent = %+v, want unhealthy with the safe availability error", waiting)
 	}
 
 	// Phase 2: Redis appears.
@@ -1723,7 +1729,17 @@ func TestNewBootReportCountsAndSkipped(t *testing.T) {
 
 	r := newBootReport(BootDecision{Source: BootSourceRedis, Reason: "x", State: &state}, true, time.Now().Add(-time.Second), splits, rbs, segs)
 	assert.GreaterOrEqual(t, r.BootDurationMs, int64(1000), "the duration is measured from the start time")
-	assert.Equal(t, redisstate.BootReport{Source: "redis", Reason: "x", SkippedSegments: 1, Flags: 1, Segments: 1, BootDurationMs: r.BootDurationMs}, r)
+	assert.Equal(t, redisstate.BootReport{Source: "redis", BootMode: "online", Reason: "x", SkippedSegments: 1, Flags: 1, Segments: 1, BootDurationMs: r.BootDurationMs}, r)
+	raw, err := json.Marshal(r)
+	require.NoError(t, err)
+	var wire map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &wire))
+	assert.Equal(t, "online", wire["bootMode"])
+
+	// Redis delivery counts successful records, including valid records with no active members.
+	require.NoError(t, segs.Update("empty", set.NewSet(), set.NewSet(), 1))
+	r = newBootReport(BootDecision{Source: BootSourceRedis, Reason: "x", State: &state, Restore: BootRestoreStats{Known: true, Flags: 1, Segments: 2}}, true, time.Now(), splits, rbs, segs)
+	assert.Equal(t, 2, r.Segments, "an accepted empty segment is a restored record")
 
 	r = newBootReport(BootDecision{Source: BootSourceSnapshotFile, Reason: "y", State: &state}, true, time.Now(), splits, rbs, segs)
 	assert.Equal(t, 0, r.SkippedSegments, "skipped segments are reported for the redis source only")
@@ -1817,6 +1833,7 @@ func TestBootReportExposedForEachSource(t *testing.T) {
 			_, obs := bootReportGetJSON(t, base+"/admin/observability")
 			report := bootReportField(t, obs, "bootReport")
 			assert.Equal(t, c.wantSource, report["source"], "observability bootReport.source")
+			assert.Equal(t, "online", report["bootMode"])
 			assert.EqualValues(t, c.wantFlags, report["flags"], "observability bootReport.flags")
 			assert.Equal(t, true, report["initialSyncComplete"], "observability bootReport.initialSyncComplete")
 			for _, key := range []string{"activeSplits", "activeSegments", "activeFlagSets", "proxyEndpointStats"} {
@@ -1857,6 +1874,7 @@ func TestBootReportExposedWithRedisDisabled(t *testing.T) {
 	_, obs := bootReportGetJSON(t, base+"/admin/observability")
 	report := bootReportField(t, obs, "bootReport")
 	assert.Equal(t, "cold", report["source"], "boot report source with redis disabled")
+	assert.Equal(t, "online", report["bootMode"])
 	assert.Equal(t, true, report["initialSyncComplete"])
 
 	for _, path := range []string{"/health/application", "/health/dependencies"} {

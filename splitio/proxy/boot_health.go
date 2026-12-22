@@ -1,0 +1,78 @@
+package proxy
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"sync/atomic"
+
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
+)
+
+// proxyHealth is the proxy-only deployment probe state. Stopping is sticky and wins over every late completion.
+type proxyHealth struct {
+	ready    atomic.Bool
+	stopping atomic.Bool
+}
+
+func (h *proxyHealth) Ready() bool {
+	return h != nil && h.ready.Load() && !h.stopping.Load()
+}
+
+func (h *proxyHealth) setReady() {
+	if h != nil && !h.stopping.Load() {
+		h.ready.Store(true)
+	}
+}
+
+func (h *proxyHealth) stop() {
+	if h != nil {
+		h.stopping.Store(true)
+		h.ready.Store(false)
+	}
+}
+
+func (h *proxyHealth) canCompleteInitialSync() bool {
+	return h != nil && !h.stopping.Load()
+}
+
+// sdkAcceptListener publishes readiness only when net/http has entered its accept loop.
+type sdkAcceptListener struct {
+	net.Listener
+	health *proxyHealth
+}
+
+func (l *sdkAcceptListener) Accept() (net.Conn, error) {
+	l.health.setReady()
+	return l.Listener.Accept()
+}
+
+// serveProxySDK binds the configured SDK address before returning and owns the serving goroutine. Any serve exit
+// clears readiness. The returned channel receives exactly one result.
+func serveProxySDK(api *API, health *proxyHealth, beforeServe func()) (<-chan error, error) {
+	listener, err := api.Bind()
+	if err != nil {
+		health.stop()
+		return nil, common.NewInitError(fmt.Errorf("error starting proxy SDK server: %w", err), common.ExitTaskInitialization)
+	}
+	if beforeServe != nil {
+		beforeServe()
+	}
+	return serveProxySDKOnListener(api, health, listener), nil
+}
+
+func serveProxySDKOnListener(api *API, health *proxyHealth, listener net.Listener) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		defer health.stop()
+		err := api.Serve(&sdkAcceptListener{Listener: listener, health: health})
+		health.stop()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			err = common.NewInitError(fmt.Errorf("proxy SDK server stopped: %w", err), common.ExitTaskInitialization)
+		}
+		result <- err
+		close(result)
+	}()
+	return result
+}

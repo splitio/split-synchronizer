@@ -90,7 +90,7 @@ func TestBootAdminServesHealthOverTLS(t *testing.T) {
 	base := fmt.Sprintf("127.0.0.1:%d", cfg.Admin.Port)
 
 	status, body := bootAdminGetTLS(t, client, "https://"+base+"/health/application")
-	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, http.StatusInternalServerError, status)
 	assert.Equal(t, false, body["healthy"])
 	redis, ok := body["redis"].(map[string]interface{})
 	require.True(t, ok, "redis section missing in %v", body)

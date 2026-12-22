@@ -36,6 +36,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type syncManagerMock struct {
@@ -72,7 +73,10 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// No snapshot and error: the cold start makes coldStartMaxAttempts attempts before it is unrecoverable
 	complete := make(chan struct{}, 1)
 	sm.failAll = true
-	err := startBGSync(sm, sm.c, false, func() { complete <- struct{}{} })
+	err, retry := startBGSync(sm, sm.c, false, func() { complete <- struct{}{} })
+	if retry != nil {
+		t.Fatal("cold start must not create a background retry")
+	}
 	if err != errUnrecoverable {
 		t.Error("should be an unrecoverable error. Got: ", err)
 	}
@@ -90,11 +94,16 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// Snapshot and error
 	sm.failAll = false
 	atomic.StoreInt64(&sm.execCount, 0)
-	err = startBGSync(sm, sm.c, true, func() { complete <- struct{}{} })
+	err, retry = startBGSync(sm, sm.c, true, func() { complete <- struct{}{} })
 	if err != errRetrying {
 		t.Error("should be a retrying error. Got: ", err)
 	}
 
+	if retry == nil {
+		t.Fatal("warm start must return its deferred retry")
+	}
+	retry.Start()
+	defer retry.Stop()
 	select {
 	case <-complete:
 		// all good
@@ -105,6 +114,18 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	if atomic.LoadInt64(&sm.execCount) != 2 {
 		t.Error("there should be 2 executions")
 	}
+}
+
+func TestInitialSyncRetryStopPreventsArming(t *testing.T) {
+	var attempts atomic.Int64
+	retry := &initialSyncRetry{attempt: func() bool {
+		attempts.Add(1)
+		return false
+	}, cancel: make(chan struct{})}
+	retry.Stop()
+	retry.Start()
+	time.Sleep(20 * time.Millisecond)
+	assert.Zero(t, attempts.Load())
 }
 
 // mockLogger captures warning messages for testing
@@ -1563,27 +1584,63 @@ func TestStartAdminAnswersDuringSlowBootRead(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("boot read never started\nlogs:\n%s", logger.dump())
 	}
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port), 100*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Error("the SDK socket must stay closed until the restored state can be served")
+	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
-	for _, path := range []string{"/health/application", "/health/dependencies"} {
-		resp, err := http.Get(base + path)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/health/liveness", http.StatusOK},
+		{"/health/readiness", http.StatusServiceUnavailable},
+		{"/health/application", http.StatusInternalServerError},
+		{"/health/dependencies", http.StatusOK},
+	} {
+		resp, err := http.Get(base + tc.path)
 		if err != nil {
-			t.Fatalf("GET %s during the boot read: %v", path, err)
+			t.Fatalf("GET %s during the boot read: %v", tc.path, err)
 		}
-		var body struct {
-			Healthy *bool                  `json:"healthy"`
-			Items   *[]interface{}         `json:"items"`
-			Redis   map[string]interface{} `json:"redis"`
-		}
+		var body map[string]interface{}
 		decodeErr := json.NewDecoder(resp.Body).Decode(&body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("GET %s during the boot read = %d, want 200", path, resp.StatusCode)
+		if resp.StatusCode != tc.status {
+			t.Errorf("GET %s during the boot read = %d, want %d", tc.path, resp.StatusCode, tc.status)
 		}
-		if decodeErr != nil || body.Healthy == nil || *body.Healthy || body.Items == nil {
-			t.Errorf("GET %s body must keep the health shape with healthy=false: %+v (%v)", path, body, decodeErr)
+		if decodeErr != nil {
+			t.Errorf("GET %s returned invalid JSON: %v", tc.path, decodeErr)
+			continue
 		}
-		if body.Redis["bootPhase"] != bootPhaseReading || body.Redis["enabled"] != true {
-			t.Errorf("GET %s redis metadata = %v, want enabled and bootPhase=%s", path, body.Redis, bootPhaseReading)
+		switch tc.path {
+		case "/health/liveness":
+			if body["live"] != true {
+				t.Errorf("liveness body = %v", body)
+			}
+		case "/health/readiness":
+			if body["ready"] != false {
+				t.Errorf("readiness body = %v", body)
+			}
+		case "/health/application":
+			if body["healthy"] != false || body["healthySince"] != nil {
+				t.Errorf("application body = %v", body)
+			}
+			items, ok := body["items"].([]interface{})
+			if !ok || len(items) != 0 {
+				t.Errorf("application items = %v", body["items"])
+			}
+			redis, ok := body["redis"].(map[string]interface{})
+			if !ok || redis["bootPhase"] != bootPhaseReading || redis["enabled"] != true {
+				t.Errorf("application redis metadata = %v", body["redis"])
+			}
+		case "/health/dependencies":
+			deps, ok := body["dependencies"].([]interface{})
+			if !ok || len(deps) != 0 || body["serviceStatus"] != "degraded" {
+				t.Errorf("dependencies body = %v", body)
+			}
+			if _, ok := body["healthy"]; ok {
+				t.Errorf("dependencies must not use the application DTO: %v", body)
+			}
 		}
 	}
 	resp, err := http.Get(base + "/admin/dashboard")
@@ -1607,6 +1664,28 @@ func TestStartAdminAnswersDuringSlowBootRead(t *testing.T) {
 		t.Fatalf("the boot admin server must release the port when start fails: %v", err)
 	}
 	_ = l.Close()
+}
+
+func TestStartSDKPortInUseFailsAndReleasesAdmin(t *testing.T) {
+	startRequireRedis(t)
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	occupied, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port))
+	require.NoError(t, err)
+	logger := &startTestLogger{}
+	done := make(chan error, 1)
+	go func() { done <- start(logger, cfg) }()
+	select {
+	case err := <-done:
+		assertStartExit(t, err, common.ExitTaskInitialization, logger)
+	case <-time.After(30 * time.Second):
+		t.Fatal("an occupied SDK port must fail startup instead of leaving an admin-only process")
+	}
+	require.NoError(t, occupied.Close())
+	for _, port := range []int64{cfg.Admin.Port, cfg.Server.Port} {
+		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		require.NoError(t, err, "port %d was not released", port)
+		require.NoError(t, listener.Close())
+	}
 }
 
 // A port that cannot be bound fails the boot with ExitAdminError before the redis read.

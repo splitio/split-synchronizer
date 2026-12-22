@@ -2,7 +2,7 @@ package controllers
 
 import (
 	"fmt"
-	"unicode/utf8"
+	"strings"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -51,7 +51,7 @@ type ProxyObservabilityController struct {
 	telemetry  pstorage.TimeslicedProxyEndpointTelemetry
 	splits     observability.ObservableSplitStorage
 	segments   observability.ObservableSegmentStorage
-	redisState redisstate.StatusReporter
+	redisState redisstate.SnapshotReporter
 	bootReport redisstate.BootReporter
 }
 
@@ -69,9 +69,21 @@ func (c *ProxyObservabilityController) observability(ctx *gin.Context) {
 		"proxyEndpointStatsTotal": c.telemetry.TotalMetricsReport(),
 	}
 	if c.redisState != nil {
-		status := c.redisState.Status()
-		status.LastError = truncateStatusError(status.LastError, maxRedisStateErrorBytes)
-		body["redisState"] = redisStateBody{Status: status, Lease: leaseOf(c.redisState)}
+		snapshot := c.redisState.Snapshot()
+		code := snapshot.ErrorCode
+		if code == "" && snapshot.Status.LastError != "" {
+			code = inferRedisErrorCode(snapshot.Status.LastError)
+		}
+		status := snapshot.Status
+		status.LastError = redisErrorText(code)
+		if status.MaxmemoryPolicyState == "" {
+			status.MaxmemoryPolicyState = "unknown"
+		}
+		var errorCode *string
+		if code != "" {
+			errorCode = &code
+		}
+		body["redisState"] = redisStateBody{Status: status, Role: snapshot.Role, ErrorCode: errorCode, Lease: snapshot.Lease}
 	}
 	if c.bootReport != nil {
 		body["bootReport"] = c.bootReport.BootReport()
@@ -79,40 +91,47 @@ func (c *ProxyObservabilityController) observability(ctx *gin.Context) {
 	ctx.JSON(200, body)
 }
 
-// leaseReporter is implemented by a Redis state reporter that also knows its writer lease.
-type leaseReporter interface {
-	Lease() redisstate.LeaseInfo
-}
-
-// redisStateBody is the redisState section. The embedded Status keeps its own top-level keys; lease sits beside them.
+// redisStateBody is the single safe snapshot served under redisState.
 type redisStateBody struct {
 	redisstate.Status
-	Lease *redisstate.LeaseInfo `json:"lease,omitempty"`
+	Role      string               `json:"role"`
+	ErrorCode *string              `json:"errorCode"`
+	Lease     redisstate.LeaseInfo `json:"lease"`
 }
 
-// leaseOf returns the lease info of r, or nil when r does not report one.
-func leaseOf(r redisstate.StatusReporter) *redisstate.LeaseInfo {
-	lr, ok := r.(leaseReporter)
-	if !ok {
-		return nil
-	}
-	l := lr.Lease()
-	return &l
+var redisErrorTexts = map[string]string{
+	"redis_unavailable":    "Redis is unavailable",
+	"lease_acquire_failed": "Cannot acquire the Redis writer lease",
+	"redis_read_only":      "Redis endpoint is read-only",
+	"environment_mismatch": "Redis state belongs to another environment",
+	"writer_start_failed":  "Redis writer could not start",
+	"writer_unhealthy":     "Redis writes are degraded",
+	"lease_self_fenced":    "Redis writer self-fenced",
+	"lease_lost":           "Redis writer lease was lost",
+	"lease_renew_failed":   "Redis writer lease renewal failed",
+	"writer_stopped":       "Redis writer stopped unexpectedly",
+	"role_loop_stopped":    "Redis writer role loop stopped unexpectedly",
 }
 
-// maxRedisStateErrorBytes bounds the error text exposed on the endpoint, since it can carry raw network error text.
-const maxRedisStateErrorBytes = 200
+func redisErrorText(code string) string {
+	return redisErrorTexts[code]
+}
 
-// truncateStatusError cuts s to at most maxBytes without splitting a UTF-8 sequence.
-func truncateStatusError(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
+// inferRedisErrorCode is only a compatibility boundary for older reporter implementations. It never exposes raw text.
+func inferRedisErrorCode(raw string) string {
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "dial "), strings.Contains(lower, "connection refused"), strings.Contains(lower, "timeout"), strings.Contains(lower, "eof"):
+		return "redis_unavailable"
+	case strings.Contains(lower, "readonly"):
+		return "redis_read_only"
+	case strings.Contains(lower, "foreign fingerprint"), strings.Contains(lower, "environment"):
+		return "environment_mismatch"
+	case strings.Contains(lower, "starting the writer"), strings.Contains(lower, "creating the redis state writer"):
+		return "writer_start_failed"
+	default:
+		return "writer_unhealthy"
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
 }
 
 // NewObservabilityController constructs and returns the appropriate struct dependeing on whether the app is split-proxy or split-sync

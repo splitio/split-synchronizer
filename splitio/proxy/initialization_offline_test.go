@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,6 +248,8 @@ func TestOfflineRedisBootReadOnly(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
 		assert.Equal(t, BootSourceRedis, boot.source)
+		assert.True(t, boot.restore.Known)
+		assert.Equal(t, 1, boot.restore.Flags)
 		assert.NotNil(t, boot.splitStorage.Split("startFlag"))
 	})
 
@@ -476,6 +480,41 @@ func TestOfflineRedisRejectsCluster(t *testing.T) {
 	cfg.Storage.Redis.OfflineFingerprint = "1"
 	cfg.Storage.Redis.Connection.ClusterMode = true
 	assertInvalidConfiguration(t, Start(logging.NewLogger(nil), cfg))
+}
+
+func TestOfflineBootReportAndProbes(t *testing.T) {
+	if !isolatedStartTest(t) {
+		return
+	}
+	cfg := startTestConfig(t, "", startTestPrefix(t))
+	cfg.Apikey = ""
+	cfg.Offline = true
+	cfg.FlagSpecVersion = "1.3"
+	cfg.Storage.Redis.Enabled = false
+	cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
+	bootReportWaitAdmin(t, base)
+
+	_, obs := bootReportGetJSON(t, base+"/admin/observability")
+	report := bootReportField(t, obs, "bootReport")
+	assert.Equal(t, "offline", report["bootMode"])
+	assert.Equal(t, "snapshotFile", report["source"])
+	assert.Equal(t, float64(0), report["flags"])
+	assert.Equal(t, float64(0), report["segments"])
+	assert.Equal(t, false, report["initialSyncComplete"])
+	assert.NotContains(t, obs, "redisState")
+	status, ready := bootReportGetJSON(t, base+"/health/readiness")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, true, ready["ready"])
+	_, health := bootReportGetJSON(t, base+"/health/application")
+	assert.NotContains(t, health, "redis", "offline health must not expose the boot report")
+	select {
+	case err := <-done:
+		t.Fatalf("offline Start returned unexpectedly: %v", err)
+	default:
+	}
 }
 
 func TestOfflineStaticMonitorsReportHealthy(t *testing.T) {

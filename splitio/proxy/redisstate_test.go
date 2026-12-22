@@ -1065,6 +1065,11 @@ func TestRedisStateStatusWhileWaiting(t *testing.T) {
 	t.Cleanup(sup.Stop)
 	waitForCondition(t, "the role loop to report its state", func() bool { return sup.Status().LastError != "" })
 	assert.Equal(t, redisstate.Status{LastError: "not writer: waiting for first cloud sync"}, sup.Status())
+	snapshot := sup.Snapshot()
+	assert.Equal(t, redisRoleFault, snapshot.Role, "the startup availability fault survives the gate wait")
+	assert.Equal(t, redisErrUnavailable, snapshot.ErrorCode)
+	assert.Equal(t, "not-probed", snapshot.Status.MaxmemoryPolicyState)
+	assert.False(t, snapshot.Lease.Holder)
 	assert.Nil(t, sup.Writer())
 }
 

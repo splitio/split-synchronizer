@@ -192,14 +192,21 @@ func decodeSegmentItem(name string, item []byte) (*SegmentChangesItem, error) {
 
 // FetchAll return a list of SegmentChangesItem
 func (c *SegmentChangesCollectionImpl) FetchAll() ([]SegmentChangesItem, error) {
+	items, _, err := c.FetchAllWithStats()
+	return items, err
+}
+
+// FetchAllWithStats also returns the number of records that could not be decoded.
+func (c *SegmentChangesCollectionImpl) FetchAllWithStats() ([]SegmentChangesItem, int, error) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	items, err := c.collection.FetchAll()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	var toReturn = make([]SegmentChangesItem, 0)
+	skipped := 0
 	for _, item := range items {
 		if item == nil {
 			continue
@@ -211,13 +218,14 @@ func (c *SegmentChangesCollectionImpl) FetchAll() ([]SegmentChangesItem, error) 
 		errq := gob.NewDecoder(&decodeBuffer).Decode(&q)
 		if errq != nil {
 			c.collection.Logger().Error("decode error:", errq)
+			skipped++
 			continue
 		}
 
 		toReturn = append(toReturn, q)
 	}
 
-	return toReturn, nil
+	return toReturn, skipped, nil
 }
 
 // ChangeNumber returns changeNumber

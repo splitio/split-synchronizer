@@ -39,6 +39,7 @@ type ProxySplitStorageImpl struct {
 	mtx           sync.Mutex
 	redis         redisstate.FlagWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
+	restoreCount  int
 }
 
 // CapServedTill caps the till served by incremental ChangesSince at cn, keeping the cap until LiftServedTillCap is called.
@@ -60,8 +61,9 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 	historic := optimized.NewHistoricSplitChanges(1000)
 
 	var initialCN int64 = -1
+	restoreCount := 0
 	if restoreBackup {
-		initialCN = snapshotFromDisk(snapshot, historic, disk, logger)
+		initialCN, restoreCount = snapshotFromDisk(snapshot, historic, disk, logger)
 	}
 	return &ProxySplitStorageImpl{
 		snapshot:      *snapshot,
@@ -70,8 +72,12 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
+		restoreCount:  restoreCount,
 	}
 }
+
+// RestoreCount returns active flags accepted during preload, or -1 when their collection was unreadable.
+func (p *ProxySplitStorageImpl) RestoreCount() int { return p.restoreCount }
 
 // WithRedisWriter sets the writer that mirrors flag changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
 func (p *ProxySplitStorageImpl) WithRedisWriter(w redisstate.FlagWriter) *ProxySplitStorageImpl {
@@ -263,15 +269,15 @@ func snapshotFromDisk(
 	historic optimized.HistoricChanges,
 	src *persistent.SplitChangesCollection,
 	logger logging.LoggerInterface,
-) int64 {
+) (int64, int) {
 	all, err := src.FetchAll()
 	if err != nil {
 		if err.Error() == persistent.ErrorBucketNotFound.Error() {
 			logger.Warning("Feature flags snapshot could not be loaded; proceeding without preloaded feature flags: ", err)
-		} else {
-			logger.Error("error parsing feature flags from snapshot. No data will be available!: ", err)
+			return -1, 0
 		}
-		return -1
+		logger.Error("error parsing feature flags from snapshot. No data will be available!: ", err)
+		return -1, -1
 	}
 
 	var filtered []dtos.SplitDTO
@@ -290,7 +296,7 @@ func snapshotFromDisk(
 	dst.Update(filtered, nil, cn)
 	historic.Update(filtered, nil, cn)
 	src.SetChangeNumber(cn)
-	return cn
+	return cn, len(filtered)
 }
 
 func archivedDTOForView(view *optimized.FeatureView) dtos.SplitDTO {

@@ -38,6 +38,7 @@ type Options struct {
 	HcServicesMonitor   services.MonitorIterface
 	Snapshotter         cstorage.Snapshotter
 	TLS                 *tls.Config
+	ProbeReadiness      controllers.ProbeReadiness
 	FullConfig          interface{}
 	FlagSpecVersion     string
 	LargeSegmentVersion string
@@ -104,6 +105,9 @@ func NewServer(options *Options) (*AdminServer, error) {
 		options.HcAppMonitor,
 		options.HcServicesMonitor,
 	)
+	if options.Proxy {
+		healthcheckController.WithProxyProbes(options.ProbeReadiness)
+	}
 	// The unauthenticated health routes show the boot report only when Redis state is enabled (the writer exists), so
 	// their body is unchanged for every other proxy. Observability always carries the report.
 	if options.Storages.RedisState != nil {
@@ -137,6 +141,9 @@ func NewServer(options *Options) (*AdminServer, error) {
 		},
 	}, nil
 }
+
+// Handler exposes the normal admin routes for a proxy boot-listener handoff without a second server.
+func (a *AdminServer) Handler() http.Handler { return a.server.Handler }
 
 func (a *AdminServer) Start() error {
 	if a.server.TLSConfig != nil {

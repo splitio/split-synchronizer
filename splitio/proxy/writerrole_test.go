@@ -213,6 +213,17 @@ func (f *fakeLease) Acquire(_ context.Context, _ redisstate.Keys, owner, fingerp
 	return call.token, call.err
 }
 
+func (f *fakeLease) AcquireDetailed(ctx context.Context, keys redisstate.Keys, owner, fingerprint string, ttl time.Duration, newTerm, forceFresh bool) (redisstate.AcquireResult, error) {
+	token, err := f.Acquire(ctx, keys, owner, fingerprint, ttl, newTerm, forceFresh)
+	if errors.Is(err, redisstate.ErrLeaseHeld) {
+		return redisstate.AcquireResult{Owner: "synthetic-foreign-owner"}, err
+	}
+	if err != nil {
+		return redisstate.AcquireResult{}, err
+	}
+	return redisstate.AcquireResult{Token: token, Owner: owner}, nil
+}
+
 func (f *fakeLease) Renew(_ context.Context, _ redisstate.Keys, _ string, _ time.Duration) (int64, error) {
 	f.mu.Lock()
 	f.renews++
@@ -1413,6 +1424,11 @@ func TestSelfFenceIsVisibleWhileRenewIsStuck(t *testing.T) {
 	eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called and blocked")
 
 	assert.False(t, h.sup.Lease().Holder, "lease info is already cleared while Abort is blocked")
+	snapshot := h.sup.Snapshot()
+	assert.Equal(t, redisRoleSelfFenced, snapshot.Role)
+	assert.Equal(t, redisErrSelfFenced, snapshot.ErrorCode)
+	assert.Zero(t, snapshot.Lease.Term)
+	assert.NotNil(t, snapshot.Lease.OwnerHash)
 	assert.Empty(t, h.lease.releaseCalls(), "the role loop has not stepped down yet")
 	healthy, msg := h.sup.DependencyHealth()
 	assert.False(t, healthy)
@@ -1433,6 +1449,11 @@ func TestResetFinishingAfterSelfFenceDoesNotRepublishTheWriter(t *testing.T) {
 	h.script.holdReset()
 	h.gate.open()
 	eventually(t, func() bool { return h.script.resetCount() == 1 }, "Reset in progress")
+	starting := h.sup.Snapshot()
+	assert.Equal(t, redisRoleStarting, starting.Role)
+	assert.Empty(t, starting.ErrorCode)
+	assert.True(t, starting.Lease.Holder)
+	assert.Zero(t, starting.Lease.LastRenewUnixMs)
 	w := h.writerAt(0)
 	abortGate := newGate()
 	w.abortGate.Store(abortGate)
@@ -1529,11 +1550,15 @@ func leaseJSON(t *testing.T, l redisstate.LeaseInfo) map[string]interface{} {
 func TestLeaseViewNeverShowsTheOwner(t *testing.T) {
 	t.Run("holder, then self-fenced", func(t *testing.T) {
 		h := newRoleHarness(t, false, true)
-		start := h.clock.Now()
 		h.awaitStarted(1)
 		got := leaseJSON(t, h.sup.Lease())
 		assert.NotContains(t, got, "owner")
-		assert.Equal(t, map[string]interface{}{"holder": true, "fence": float64(1), "lastRenewUnixMs": float64(start.UnixMilli())}, got)
+		assert.Equal(t, true, got["holder"])
+		assert.Equal(t, float64(1), got["fence"])
+		assert.Equal(t, float64(1), got["term"])
+		assert.Nil(t, got["lastRenewUnixMs"], "acquire is not a renew")
+		assert.NotNil(t, got["ownerHash"])
+		assert.NotNil(t, got["ownerObservedAtUnixMs"])
 
 		hung := h.lease.blockNextRenew()
 		h.clock.Advance(2 * time.Second)
@@ -1542,7 +1567,11 @@ func TestLeaseViewNeverShowsTheOwner(t *testing.T) {
 		eventually(t, func() bool { return !h.sup.Lease().Holder }, "self-fence cleared the lease")
 		fenced := leaseJSON(t, h.sup.Lease())
 		assert.NotContains(t, fenced, "owner")
-		assert.Equal(t, map[string]interface{}{"holder": false, "fence": float64(0), "lastRenewUnixMs": float64(0)}, fenced)
+		assert.Equal(t, false, fenced["holder"])
+		assert.Nil(t, fenced["fence"])
+		assert.Nil(t, fenced["term"])
+		assert.Nil(t, fenced["lastRenewUnixMs"])
+		assert.Equal(t, got["ownerHash"], fenced["ownerHash"], "the last observation is historical")
 		hung.open()
 	})
 
@@ -1554,6 +1583,9 @@ func TestLeaseViewNeverShowsTheOwner(t *testing.T) {
 		got := leaseJSON(t, h.sup.Lease())
 		assert.NotContains(t, got, "owner")
 		assert.Equal(t, false, got["holder"])
+		assert.NotNil(t, got["ownerHash"])
+		assert.NotNil(t, got["ownerObservedAtUnixMs"])
+		assert.Nil(t, got["term"])
 	})
 }
 
@@ -1563,7 +1595,17 @@ func TestLeaseInfoFollowsAcquireRenewAndStepDown(t *testing.T) {
 	h.awaitStarted(1)
 
 	got := h.sup.Lease()
-	assert.Equal(t, redisstate.LeaseInfo{Holder: true, Fence: 1, LastRenewUnixMs: start.UnixMilli()}, got)
+	assert.True(t, got.Holder)
+	assert.Equal(t, int64(1), got.Fence)
+	assert.Equal(t, int64(1), got.Term)
+	assert.Zero(t, got.LastRenewUnixMs)
+	assert.NotNil(t, got.OwnerHash)
+	assert.NotNil(t, got.OwnerObservedAtUnixMs)
+	h.writerAt(0).unhealthy.Store(true)
+	degraded := h.sup.Snapshot()
+	assert.Equal(t, redisRoleWriter, degraded.Role)
+	assert.Equal(t, redisErrWriterUnhealthy, degraded.ErrorCode)
+	h.writerAt(0).unhealthy.Store(false)
 
 	h.clock.Advance(2 * time.Second)
 	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "first renew")
@@ -1573,7 +1615,13 @@ func TestLeaseInfoFollowsAcquireRenewAndStepDown(t *testing.T) {
 	h.lease.failRenew(errors.New("transient"), errors.New("transient"))
 	h.clock.Advance(2 * time.Second)
 	eventually(t, func() bool { return !h.sup.Lease().Holder }, "lease cleared on step down")
-	assert.Equal(t, redisstate.LeaseInfo{}, h.sup.Lease())
+	steppedDown := h.sup.Lease()
+	assert.False(t, steppedDown.Holder)
+	assert.Zero(t, steppedDown.Fence)
+	assert.Zero(t, steppedDown.Term)
+	assert.Zero(t, steppedDown.LastRenewUnixMs)
+	assert.Equal(t, got.OwnerHash, steppedDown.OwnerHash)
+	assert.NotNil(t, steppedDown.OwnerObservedAtUnixMs)
 	assert.Equal(t, 1, h.logCount("redis state: lease acquired, fence 1"), "the fence is logged once per acquisition")
 
 	h.clock.Advance(2 * time.Second)

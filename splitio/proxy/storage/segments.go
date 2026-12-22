@@ -35,6 +35,8 @@ type ProxySegmentStorageImpl struct {
 	mysegments     optimized.MySegmentsCache
 	redis          atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
 	tillCap        tillCaps
+	restoreCount   int
+	restoreSkips   int
 }
 
 // CapServedTill holds the till served by ChangesSince for the segment at its committed cursor cn until lifted.
@@ -62,14 +64,17 @@ func NewProxySegmentStorage(db persistent.DBWrapper, logger logging.LoggerInterf
 	cache := optimized.NewMySegmentsCache()
 	disk := persistent.NewSegmentChangesCollection(db, logger)
 	nameCountCache := observability.NewActiveSegmentTracker(100) // just a guess, we don't know the size yet
+	restoreCount, restoreSkips := 0, 0
 	if restoreFromBackup {
-		populateCachesFromDisk(cache, nameCountCache, disk, logger)
+		restoreCount, restoreSkips = populateCachesFromDisk(cache, nameCountCache, disk, logger)
 	}
 	return &ProxySegmentStorageImpl{
 		db:             disk,
 		mysegments:     cache,
 		logger:         logger,
 		nameCountCache: nameCountCache,
+		restoreCount:   restoreCount,
+		restoreSkips:   restoreSkips,
 	}
 }
 
@@ -248,21 +253,25 @@ func (s *ProxySegmentStorageImpl) NamesAndCount() map[string]int {
 	return s.nameCountCache.NamesAndCount()
 }
 
+// RestoreStats returns the successful and undecodable records seen by the one preload pass.
+func (s *ProxySegmentStorageImpl) RestoreStats() (count, skipped int) {
+	return s.restoreCount, s.restoreSkips
+}
+
 func populateCachesFromDisk(
 	dst optimized.MySegmentsCache,
 	names *observability.ActiveSegmentTracker,
 	src *persistent.SegmentChangesCollectionImpl,
 	logger logging.LoggerInterface,
-) {
-	all, err := src.FetchAll()
+) (int, int) {
+	all, skipped, err := src.FetchAllWithStats()
 	if err != nil {
 		if err.Error() == persistent.ErrorBucketNotFound.Error() {
 			logger.Warning("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
-		} else {
-			logger.Error("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
+			return 0, 0
 		}
-
-		return
+		logger.Error("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
+		return -1, -1
 	}
 
 	for idx := range all {
@@ -277,6 +286,7 @@ func populateCachesFromDisk(
 		dst.Update(all[idx].Name, s, set.NewSet())
 		names.Update(all[idx].Name, count, 0)
 	}
+	return len(all), skipped
 }
 
 // stringsFrom returns the string members of the set, skipping any non-string member

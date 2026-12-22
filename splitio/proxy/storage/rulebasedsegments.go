@@ -32,6 +32,7 @@ type ProxyRuleBasedSegmentsStorageImpl struct {
 	historic      optimized.HistoricChangesRB
 	redis         redisstate.RuleBasedSegmentWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
+	restoreCount  int
 }
 
 // CapServedTill caps the till served by incremental ChangesSince at cn, keeping the cap until LiftServedTillCap is called.
@@ -60,8 +61,9 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 	historic := optimized.NewHistoricRBChanges(1000)
 
 	var initialCN int64 = -1
+	restoreCount := 0
 	if restoreBackup {
-		initialCN = snapshotFromDiskRB(snapshot, historic, disk, logger)
+		initialCN, restoreCount = snapshotFromDiskRB(snapshot, historic, disk, logger)
 	}
 	return &ProxyRuleBasedSegmentsStorageImpl{
 		snapshot:      *snapshot,
@@ -69,8 +71,12 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
+		restoreCount:  restoreCount,
 	}
 }
+
+// RestoreCount returns active rule-based segments accepted during preload, or -1 when unreadable.
+func (p *ProxyRuleBasedSegmentsStorageImpl) RestoreCount() int { return p.restoreCount }
 
 func (p *ProxyRuleBasedSegmentsStorageImpl) sinceIsTooOld(since int64) bool {
 	if since == -1 {
@@ -87,15 +93,15 @@ func snapshotFromDiskRB(
 	historic optimized.HistoricChangesRB,
 	src *persistent.RBChangesCollection,
 	logger logging.LoggerInterface,
-) int64 {
+) (int64, int) {
 	all, err := src.FetchAll()
 	if err != nil {
 		if err.Error() == "Bucket not found" {
 			logger.Warning("Rule-based segments snapshot could not be loaded; proceeding with an empty cache: ", err)
-		} else {
-			logger.Error("error parsing rule-based segments from snapshot. No data will be available!: ", err)
+			return -1, 0
 		}
-		return -1
+		logger.Error("error parsing rule-based segments from snapshot. No data will be available!: ", err)
+		return -1, -1
 	}
 
 	var filtered []dtos.RuleBasedSegmentDTO
@@ -114,7 +120,7 @@ func snapshotFromDiskRB(
 	dst.Update(filtered, nil, cn)
 	historic.Update(filtered, nil, cn)
 	src.SetChangeNumber(cn)
-	return cn
+	return cn, len(filtered)
 }
 
 func archivedRBDTOForView(view *optimized.RBView) dtos.RuleBasedSegmentDTO {

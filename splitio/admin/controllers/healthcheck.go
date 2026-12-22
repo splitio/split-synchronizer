@@ -16,6 +16,20 @@ type HealthCheckController struct {
 	appMonitor          application.MonitorIterface
 	dependenciesMonitor services.MonitorIterface
 	bootReport          redisstate.BootReporter
+	proxyProbes         bool
+	readiness           ProbeReadiness
+}
+
+// ProbeReadiness is the proxy SDK serving state, independent of application and dependency monitors.
+type ProbeReadiness interface {
+	Ready() bool
+}
+
+// WithProxyProbes enables the proxy-only unauthenticated liveness and readiness routes.
+func (c *HealthCheckController) WithProxyProbes(readiness ProbeReadiness) *HealthCheckController {
+	c.proxyProbes = true
+	c.readiness = readiness
+	return c
 }
 
 // WithBootReport makes both health bodies carry a "redis" object with the boot report. A nil reporter keeps the bodies
@@ -64,6 +78,17 @@ func (c *HealthCheckController) dependenciesHealth(ctx *gin.Context) {
 func (c *HealthCheckController) Register(router gin.IRouter) {
 	router.GET("/health/application", c.appHealth)
 	router.GET("/health/dependencies", c.dependenciesHealth)
+	if c.proxyProbes {
+		router.GET("/health/liveness", func(ctx *gin.Context) { ctx.JSON(http.StatusOK, gin.H{"live": true}) })
+		router.GET("/health/readiness", func(ctx *gin.Context) {
+			ready := c.readiness != nil && c.readiness.Ready()
+			status := http.StatusServiceUnavailable
+			if ready {
+				status = http.StatusOK
+			}
+			ctx.JSON(status, gin.H{"ready": ready})
+		})
+	}
 }
 
 // NewHealthCheckController instantiates a new HealthCheck controller
