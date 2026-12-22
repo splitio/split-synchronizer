@@ -1,6 +1,8 @@
 package optimized
 
 import (
+	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/dtos"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestHistoricSplitStorage(t *testing.T) {
@@ -341,4 +344,101 @@ func BenchmarkFlagSetProcessing(b *testing.B) {
 			copyAndFilterUsingMaps(data[i].views, data[i].sets, 1)
 		}
 	})
+}
+
+func TestHistoricBulkUpdateMatchesSequential(t *testing.T) {
+	for _, size := range []int{1, 10, bulkIndexThreshold - 1, bulkIndexThreshold, 3 * bulkIndexThreshold} {
+		t.Run(fmt.Sprintf("size %d", size), func(t *testing.T) {
+			preload := make([]dtos.SplitDTO, 0, size/4)
+			for i := 0; i < size/4; i++ {
+				preload = append(preload, dtos.SplitDTO{Name: fmt.Sprintf("f%d", i), Status: "ACTIVE", ChangeNumber: int64(i + 1), TrafficTypeName: "tt", Sets: []string{"a", "b"}})
+			}
+			// a quarter of the names already exist, the rest are new, and every name repeats inside a list and across both
+			var toAdd, toRemove []dtos.SplitDTO
+			for i := 0; i < size; i++ {
+
+				dto := dtos.SplitDTO{Name: fmt.Sprintf("f%d", i%max(size/2, 1)), ChangeNumber: int64(1000 + i), TrafficTypeName: "tt", Sets: []string{"b", fmt.Sprintf("s%d", i%3)}}
+				if i%2 == 0 {
+					dto.Status = "ACTIVE"
+					toAdd = append(toAdd, dto)
+				} else {
+					dto.Status = "ARCHIVED"
+					toRemove = append(toRemove, dto)
+				}
+			}
+
+			bulk := NewHistoricSplitChanges(0)
+			bulk.Update(preload, nil, 1)
+			bulk.Update(toAdd, toRemove, 2)
+
+			sequential := NewHistoricSplitChanges(0)
+			sequential.Update(preload, nil, 1)
+			for i := range toAdd {
+				sequential.Update(toAdd[i:i+1], nil, 2)
+			}
+			for i := range toRemove {
+				sequential.Update(nil, toRemove[i:i+1], 2)
+			}
+
+			got, want := bulk.GetUpdatedSince(math.MinInt64, nil), sequential.GetUpdatedSince(math.MinInt64, nil)
+			assert.Equal(t, viewsByName(want), viewsByName(got))
+			assert.Len(t, got, len(want), "a duplicate name must not create a second view")
+			assert.True(t, sort.SliceIsSorted(got, func(i, j int) bool { return got[i].LastUpdated < got[j].LastUpdated }), "views stay sorted by change number")
+		})
+	}
+}
+
+func TestHistoricBulkIndexThreshold(t *testing.T) {
+	h := NewHistoricSplitChanges(0)
+	assert.Nil(t, h.bulkIndex(bulkIndexThreshold-1), "a streaming update allocates no index")
+	assert.NotNil(t, h.bulkIndex(bulkIndexThreshold), "a restore-sized update builds the index")
+}
+
+func TestHistoricBulkUpdateCrossListDuplicates(t *testing.T) {
+	var preload, toAdd, toRemove []dtos.SplitDTO
+	for i := 0; i < 16; i++ {
+		preload = append(preload, dtos.SplitDTO{Name: fmt.Sprintf("p%d", i), Status: "ACTIVE", ChangeNumber: int64(i + 1), TrafficTypeName: "tt"})
+	}
+	// 32 names (16 preloaded, 16 new) are in both lists; 16 more only in toAdd and 16 only in toRemove: 96 rows in all
+	for i := 0; i < 16; i++ {
+		for _, prefix := range []string{"p", "n"} {
+			name := fmt.Sprintf("%s%d", prefix, i)
+			toAdd = append(toAdd, dtos.SplitDTO{Name: name, Status: "ACTIVE", ChangeNumber: int64(100 + len(toAdd)), TrafficTypeName: "tt"})
+			toRemove = append(toRemove, dtos.SplitDTO{Name: name, Status: "ARCHIVED", ChangeNumber: int64(500 + len(toRemove)), TrafficTypeName: "tt"})
+		}
+		toAdd = append(toAdd, dtos.SplitDTO{Name: fmt.Sprintf("a%d", i), Status: "ACTIVE", ChangeNumber: int64(100 + len(toAdd)), TrafficTypeName: "tt"})
+		toRemove = append(toRemove, dtos.SplitDTO{Name: fmt.Sprintf("r%d", i), Status: "ARCHIVED", ChangeNumber: int64(500 + len(toRemove)), TrafficTypeName: "tt"})
+	}
+	require.GreaterOrEqual(t, len(toAdd)+len(toRemove), bulkIndexThreshold, "the batch takes the indexed path")
+
+	bulk := NewHistoricSplitChanges(0)
+	bulk.Update(preload, nil, 1)
+	bulk.Update(toAdd, toRemove, 2)
+	sequential := NewHistoricSplitChanges(0)
+	sequential.Update(preload, nil, 1)
+	for i := range toAdd {
+		sequential.Update(toAdd[i:i+1], nil, 2)
+	}
+	for i := range toRemove {
+		sequential.Update(nil, toRemove[i:i+1], 2)
+	}
+
+	got, want := bulk.GetUpdatedSince(math.MinInt64, nil), sequential.GetUpdatedSince(math.MinInt64, nil)
+	assert.Equal(t, viewsByName(want), viewsByName(got))
+	assert.Len(t, got, 16+16+16+16, "preloaded, new, add-only and remove-only names appear once each")
+	byName := viewsByName(got)
+	for i := 0; i < 16; i++ {
+		assert.False(t, byName[fmt.Sprintf("p%d", i)].Active, "toRemove is applied after toAdd: preloaded name ends archived")
+		assert.False(t, byName[fmt.Sprintf("n%d", i)].Active, "new name in both lists ends archived")
+		assert.True(t, byName[fmt.Sprintf("a%d", i)].Active)
+		assert.False(t, byName[fmt.Sprintf("r%d", i)].Active)
+	}
+}
+
+func viewsByName(views []FeatureView) map[string]FeatureView {
+	out := make(map[string]FeatureView, len(views))
+	for _, v := range views {
+		out[v.Name] = v
+	}
+	return out
 }

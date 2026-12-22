@@ -364,7 +364,7 @@ func TestOverflowThenLiveChangeThenResyncConverges(t *testing.T) {
 
 	d := e.dump()
 	sk := e.keys.SegmentKeys("s")
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	assert.Equal(t, map[string]float64{"f1": 1, "f2": 2}, d[fk[2]].Scores)
 	assert.Equal(t, map[string]float64{"k1": 1, "k2": 2, "k3": 3, "k4": 4}, d[sk[1]].Scores, "the dropped key change is restored")
 	assert.Equal(t, "2", d[fk[0]].Fields[e.keys.FlagCursorField()])
@@ -416,7 +416,7 @@ func TestRequestResyncRewritesFlagsFromPopulatedSource(t *testing.T) {
 	for f := range meta {
 		assert.False(t, strings.HasPrefix(f, "dirty."), "no marker field, found %s", f)
 	}
-	assert.Equal(t, float64(100), d[e.keys.FlagKeys()[2]].Scores["b"], "the flag missing from Redis is rewritten")
+	assert.Equal(t, float64(100), d[e.keys.FlagScriptKeys()[2]].Scores["b"], "the flag missing from Redis is rewritten")
 }
 
 // a requested resync against an empty or behind source changes nothing: no key is added and no cursor moves back
@@ -444,8 +444,8 @@ func TestRequestResyncEmptySourceChangesNothing(t *testing.T) {
 	meta := d[e.keys.Meta()].Fields
 	assert.Equal(t, "100", meta[e.keys.FlagCursorField()], "the cursor never moves back")
 	assert.Equal(t, "100", meta[e.keys.RuleBasedSegmentCursorField()])
-	assert.Equal(t, float64(100), d[e.keys.FlagKeys()[2]].Scores["a"], "the behind source does not lower a flag")
-	assert.Len(t, d[e.keys.FlagKeys()[2]].Scores, 1, "the behind source adds no flag")
+	assert.Equal(t, float64(100), d[e.keys.FlagScriptKeys()[2]].Scores["a"], "the behind source does not lower a flag")
+	assert.Len(t, d[e.keys.FlagScriptKeys()[2]].Scores, 1, "the behind source adds no flag")
 }
 
 // a flags and segment write followed by a resync leaves no dirty.* field and no key with "dirty" in the namespace
@@ -505,7 +505,7 @@ func (c *recordingClient) recorded() []recordedEval {
 
 // dormantRemovedGone reports whether no tombstone of the segment named dormant still holds the member gone
 func dormantRemovedGone(e *scriptEnv) bool {
-	_, ok := e.dump()[e.keys.FlagKeys()[3]].Scores["dormant"]
+	_, ok := e.dump()[e.keys.FlagScriptKeys()[3]].Scores["dormant"]
 	return !ok
 }
 
@@ -552,10 +552,13 @@ func TestPurgeBatchConfigurable(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.purge())
 
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	d := e.dump()
-	for _, name := range []string{"g1", "g2", "g3"} {
+	for name, cn := range map[string]float64{"g1": 6, "g2": 7, "g3": 8} {
 		assert.NotContains(t, d[fk[1]].Fields, name, "a batch of 1 still purges every expired removal")
+		assert.NotContains(t, d[fk[2]].Scores, name, "the index entry goes with the data")
+		assert.NotContains(t, d[fk[3]].Scores, name, "the removal entry goes with the data")
+		assert.Equal(t, cn, d[fk[4]].Scores[name], "every batch row leaves with its own change number as watermark")
 	}
 	purges := 0
 	for _, c := range rec.recorded() {
@@ -770,7 +773,7 @@ func TestFingerprintMissingMidRunRecreatedByNextWrite(t *testing.T) {
 	w.Stop()
 
 	d := e.dump()
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	assert.Equal(t, wtFingerprint, d[e.keys.Meta()].Fields[FingerprintField], "the next write recreates the fingerprint")
 	assert.Equal(t, "2", d[fk[0]].Fields[e.keys.FlagCursorField()], "the next write writes the cursor")
 }
@@ -855,7 +858,7 @@ func TestResyncCrashMidwayRestartKeepsCursorsBehindData(t *testing.T) {
 
 	d := e.dump()
 	meta := d[e.keys.Meta()].Fields
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	assert.Equal(t, "2", meta[e.keys.FlagCursorField()], "the flags cursor is written together with the flags")
 	assert.Len(t, d[fk[2]].Scores, 2, "both flags are in Redis")
 	assert.Equal(t, "1", meta[e.keys.SegmentCursorField("s1")], "s1 was written before the cut")
@@ -909,7 +912,7 @@ func TestResyncTombstonesRedisOnlyFlag(t *testing.T) {
 	src.wait(t)
 	w.Stop()
 
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	d := e.dump()
 	assert.Contains(t, d[fk[3]].Scores, "b", "b is tombstoned")
 	assert.NotContains(t, d[fk[3]].Scores, "a", "a is listed by the source and stays live")
@@ -929,7 +932,7 @@ func TestResyncTombstonesRedisOnlyRuleBasedSegment(t *testing.T) {
 	src.wait(t)
 	w.Stop()
 
-	rk := e.keys.RuleBasedSegmentKeys()
+	rk := e.keys.RuleBasedSegmentScriptKeys()
 	d := e.dump()
 	assert.Contains(t, d[rk[3]].Scores, "b", "b is tombstoned")
 	assert.NotContains(t, d[rk[3]].Scores, "a", "a is listed by the source and stays live")
@@ -966,11 +969,11 @@ func TestResetBeforeStartRemovesStaleState(t *testing.T) {
 	w.Stop()
 
 	d := e.dump()
-	assert.Equal(t, map[string]float64{"fresh": 4}, d[e.keys.FlagKeys()[2]].Scores, "the source flag is present, the stale one is gone")
-	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "stale")
-	assert.NotContains(t, d[e.keys.FlagKeys()[1]].Fields, "stale", "the stale flag JSON is gone")
-	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[2]].Scores, "stale", "the stale rule-based segment is gone")
-	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[1]].Fields, "stale")
+	assert.Equal(t, map[string]float64{"fresh": 4}, d[e.keys.FlagScriptKeys()[2]].Scores, "the source flag is present, the stale one is gone")
+	assert.NotContains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "stale")
+	assert.NotContains(t, d[e.keys.FlagScriptKeys()[1]].Fields, "stale", "the stale flag JSON is gone")
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentScriptKeys()[2]].Scores, "stale", "the stale rule-based segment is gone")
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentScriptKeys()[1]].Fields, "stale")
 	sk := e.keys.SegmentKeys("stale")
 	assert.Empty(t, d[sk[1]].Scores, "the stale segment has no active keys")
 	assert.Empty(t, d[sk[2]].Scores, "the stale segment has no tombstones")
@@ -1152,10 +1155,10 @@ func TestResyncEmptySourceKeepsRedisState(t *testing.T) {
 	w.Stop()
 
 	d := e.dump()
-	assert.Equal(t, float64(100), d[e.keys.FlagKeys()[2]].Scores["a"], "the flag stays in the index")
-	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "a", "the flag is not tombstoned")
-	assert.Equal(t, float64(100), d[e.keys.RuleBasedSegmentKeys()[2]].Scores["r"])
-	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "r")
+	assert.Equal(t, float64(100), d[e.keys.FlagScriptKeys()[2]].Scores["a"], "the flag stays in the index")
+	assert.NotContains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "a", "the flag is not tombstoned")
+	assert.Equal(t, float64(100), d[e.keys.RuleBasedSegmentScriptKeys()[2]].Scores["r"])
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentScriptKeys()[3]].Scores, "r")
 	assert.Equal(t, map[string]float64{"k": 5}, d[e.keys.SegmentKeys("s")[1]].Scores, "the segment is not dropped")
 	assert.Contains(t, d[e.keys.Meta()].Fields, e.keys.SegmentCursorField("s"))
 }
@@ -1405,9 +1408,9 @@ func TestResyncKeepsFlagNewerThanSourceCursor(t *testing.T) {
 	require.NoError(t, w.resync(src))
 
 	d := e.dump()
-	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "G", "G is not tombstoned")
-	assert.Equal(t, float64(300), d[e.keys.FlagKeys()[2]].Scores["G"], "G keeps its change number")
-	assert.Contains(t, d[e.keys.FlagKeys()[1]].Fields, "G", "G stays in the flag data")
+	assert.NotContains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "G", "G is not tombstoned")
+	assert.Equal(t, float64(300), d[e.keys.FlagScriptKeys()[2]].Scores["G"], "G keeps its change number")
+	assert.Contains(t, d[e.keys.FlagScriptKeys()[1]].Fields, "G", "G stays in the flag data")
 	assert.Contains(t, log.infoText(), "1 stored flags are newer than the source cursor 250", "the skip count is logged at Info")
 }
 
@@ -1421,8 +1424,8 @@ func TestResyncKeepsRuleBasedSegmentNewerThanSourceCursor(t *testing.T) {
 	require.NoError(t, w.resync(src))
 
 	d := e.dump()
-	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "R", "R is not tombstoned")
-	assert.Equal(t, float64(300), d[e.keys.RuleBasedSegmentKeys()[2]].Scores["R"])
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentScriptKeys()[3]].Scores, "R", "R is not tombstoned")
+	assert.Equal(t, float64(300), d[e.keys.RuleBasedSegmentScriptKeys()[2]].Scores["R"])
 	assert.Contains(t, log.infoText(), "1 stored rule-based segments are newer than the source cursor 250")
 }
 
@@ -1440,9 +1443,9 @@ func TestResyncStillTombstonesEntitiesBelowSourceCursor(t *testing.T) {
 	require.NoError(t, w.resync(src))
 
 	d := e.dump()
-	assert.Equal(t, float64(250), d[e.keys.FlagKeys()[2]].Scores["old"], "tombstone at the source cursor")
-	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "old")
-	assert.Contains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rold")
+	assert.Equal(t, float64(250), d[e.keys.FlagScriptKeys()[2]].Scores["old"], "tombstone at the source cursor")
+	assert.Contains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "old")
+	assert.Contains(t, d[e.keys.RuleBasedSegmentScriptKeys()[3]].Scores, "rold")
 	assert.NotContains(t, log.infoText(), "newer than the source cursor", "nothing was skipped")
 }
 
@@ -1464,10 +1467,10 @@ func TestResyncTombstonesEntitiesExactlyAtSourceCursor(t *testing.T) {
 	require.NoError(t, w.resync(src))
 
 	d := e.dump()
-	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "at", "a flag at the cursor is tombstoned")
-	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "above", "a flag above the cursor is kept")
-	assert.Contains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rat")
-	assert.NotContains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rabove")
+	assert.Contains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "at", "a flag at the cursor is tombstoned")
+	assert.NotContains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "above", "a flag above the cursor is kept")
+	assert.Contains(t, d[e.keys.RuleBasedSegmentScriptKeys()[3]].Scores, "rat")
+	assert.NotContains(t, d[e.keys.RuleBasedSegmentScriptKeys()[3]].Scores, "rabove")
 }
 
 // FME-22637: both flag cursors are equal, and a newer rule-based segment in Redis references segment S, whose own cursor
@@ -1641,8 +1644,8 @@ func TestFlagAndRuleBasedSegmentTombstonesStillExpire(t *testing.T) {
 	require.NoError(t, w.purge())
 
 	d := e.dump()
-	assert.NotContains(t, d, e.keys.FlagKeys()[3], "the flag tombstone expired")
-	assert.NotContains(t, d, e.keys.RuleBasedSegmentKeys()[3], "the rule-based segment tombstone expired")
+	assert.NotContains(t, d, e.keys.FlagScriptKeys()[3], "the flag tombstone expired")
+	assert.NotContains(t, d, e.keys.RuleBasedSegmentScriptKeys()[3], "the rule-based segment tombstone expired")
 }
 
 // F3-04: a flag Redis holds but the source does not list is tombstoned at the source cursor, so a restored proxy that
@@ -1664,12 +1667,12 @@ func TestResyncTombstonesRedisOnlyEntitiesAtSourceCursor(t *testing.T) {
 	require.NoError(t, w.resync(src))
 
 	d := e.dump()
-	assert.Equal(t, float64(150), d[e.keys.FlagKeys()[2]].Scores["gone"], "tombstone at the source cursor")
-	assert.Contains(t, d[e.keys.FlagKeys()[3]].Scores, "gone")
-	assert.Equal(t, float64(200), d[e.keys.FlagKeys()[2]].Scores["ahead"], "a stored change number above the cursor is kept")
-	assert.NotContains(t, d[e.keys.FlagKeys()[3]].Scores, "ahead", "and it is not tombstoned")
-	assert.Equal(t, float64(150), d[e.keys.RuleBasedSegmentKeys()[2]].Scores["rgone"])
-	assert.Contains(t, d[e.keys.RuleBasedSegmentKeys()[3]].Scores, "rgone")
+	assert.Equal(t, float64(150), d[e.keys.FlagScriptKeys()[2]].Scores["gone"], "tombstone at the source cursor")
+	assert.Contains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "gone")
+	assert.Equal(t, float64(200), d[e.keys.FlagScriptKeys()[2]].Scores["ahead"], "a stored change number above the cursor is kept")
+	assert.NotContains(t, d[e.keys.FlagScriptKeys()[3]].Scores, "ahead", "and it is not tombstoned")
+	assert.Equal(t, float64(150), d[e.keys.RuleBasedSegmentScriptKeys()[2]].Scores["rgone"])
+	assert.Contains(t, d[e.keys.RuleBasedSegmentScriptKeys()[3]].Scores, "rgone")
 }
 
 // F3-06: an empty source keeps what Redis holds in every group and says so, with the counts
@@ -1708,7 +1711,7 @@ func TestResyncKeepsRemovalTimeOfAlreadyTombstonedEntities(t *testing.T) {
 	e := newScriptEnv(t)
 	require.NoError(t, e.flags(wtFingerprint, 100, ent{"gone", 100, true, `{"name":"gone","changeNumber":100,"status":"ARCHIVED"}`}))
 	require.NoError(t, e.rbs(wtFingerprint, 100, ent{"rgone", 100, true, `{"name":"rgone","changeNumber":100,"status":"ARCHIVED"}`}))
-	fk, rk := e.keys.FlagKeys(), e.keys.RuleBasedSegmentKeys()
+	fk, rk := e.keys.FlagScriptKeys(), e.keys.RuleBasedSegmentScriptKeys()
 	before := e.dump()
 	flagTime, rbsTime := before[fk[3]].Scores["gone"], before[rk[3]].Scores["rgone"]
 	require.NotZero(t, flagTime)
@@ -1729,7 +1732,7 @@ func TestResyncKeepsRemovalTimeOfAlreadyTombstonedEntities(t *testing.T) {
 
 func TestReAddedThenRemovedEntitiesGetAFreshRemovalTime(t *testing.T) {
 	e := newScriptEnv(t)
-	fk, rk := e.keys.FlagKeys(), e.keys.RuleBasedSegmentKeys()
+	fk, rk := e.keys.FlagScriptKeys(), e.keys.RuleBasedSegmentScriptKeys()
 
 	require.NoError(t, e.flags(wtFingerprint, 100, ent{"f", 100, true, `{"name":"f","changeNumber":100,"status":"ARCHIVED"}`}))
 	require.NoError(t, e.rbs(wtFingerprint, 100, ent{"r", 100, true, `{"name":"r","changeNumber":100,"status":"ARCHIVED"}`}))
@@ -1813,4 +1816,51 @@ func TestAheadFrozenSegmentRepairedWhenSourceCatchesUp(t *testing.T) {
 	assert.False(t, w.freezeOf(field).whole, "the repair releases the freeze")
 	assert.False(t, w.freezeOf(field).ahead)
 	assert.Equal(t, "300", e.dump()[e.keys.Meta()].Fields[field])
+}
+
+// F8: a full resync that still lists an archived entity after purge must not recreate it, even through a new Writer
+func TestResyncAfterRestartDoesNotRecreatePurgedArchivedEntities(t *testing.T) {
+	e := newScriptEnv(t)
+	short := wtOptions()
+	short.Retention = time.Millisecond
+	w1, _ := newRealWriter(t, e, short)
+	src := &wtSource{
+		flags: []dtos.SplitDTO{wtFlag("keep", 9, "ACTIVE"), wtFlag("gone", 5, "ARCHIVED")}, flagsCn: 10,
+		rbs: []dtos.RuleBasedSegmentDTO{{Name: "rkeep", ChangeNumber: 9, Status: "ACTIVE"}, {Name: "rgone", ChangeNumber: 5, Status: "ARCHIVED"}}, rbsCn: 10,
+	}
+	require.NoError(t, w1.resync(src))
+	// purge selects rows removed at or before Redis now minus the retention, and the removal clock is Redis TIME,
+	// so wait until the Redis clock has passed the newest tombstone by the retention instead of sleeping
+	fk0, rk0 := e.keys.FlagScriptKeys(), e.keys.RuleBasedSegmentScriptKeys()
+	d0 := e.dump()
+	require.Contains(t, d0[fk0[3]].Scores, "gone", "the archived flag is tombstoned")
+	require.Contains(t, d0[rk0[3]].Scores, "rgone", "the archived rule-based segment is tombstoned")
+	newest := max(d0[fk0[3]].Scores["gone"], d0[rk0[3]].Scores["rgone"])
+	wtWaitUntil(t, "the Redis clock to pass the retention of the tombstones", func() bool {
+		return e.redisNowMs() >= newest+float64(short.Retention.Milliseconds())+1
+	})
+	require.NoError(t, w1.purge())
+
+	fk, rk := e.keys.FlagScriptKeys(), e.keys.RuleBasedSegmentScriptKeys()
+	d := e.dump()
+	require.NotContains(t, d[fk[2]].Scores, "gone", "purge removed the archived flag")
+	require.Equal(t, float64(5), d[fk[4]].Scores["gone"])
+	require.Equal(t, float64(5), d[rk[4]].Scores["rgone"])
+
+	long := wtOptions()
+	long.Retention = time.Hour
+	w2, _ := newRealWriter(t, e, long)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, w2.resync(src))
+		d = e.dump()
+		for _, c := range []struct {
+			keys []string
+			name string
+		}{{fk, "gone"}, {rk, "rgone"}} {
+			assert.NotContains(t, d[c.keys[1]].Fields, c.name, "data stays absent")
+			assert.NotContains(t, d[c.keys[2]].Scores, c.name, "index stays absent")
+			assert.NotContains(t, d[c.keys[3]].Scores, c.name, "no retention interval restarts")
+			assert.Equal(t, float64(5), d[c.keys[4]].Scores[c.name], "watermark unchanged")
+		}
+	}
 }

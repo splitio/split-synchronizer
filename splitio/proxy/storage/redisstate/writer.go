@@ -125,7 +125,7 @@ var (
 	transientTexts = []string{"ERR max number of clients reached", "redis: connection pool timeout", "redis: client is closed"}
 	// configHeads are replies that mean the writer is configured against the wrong endpoint
 	configHeads    = []string{"READONLY"}
-	permanentHeads = []string{"PROXY_BAD_ARGS", "PROXY_DATA_WRONGTYPE", "WRONGTYPE", "CROSSSLOT", "NOPERM"}
+	permanentHeads = []string{"PROXY_BAD_ARGS", "PROXY_DATA_WRONGTYPE", "PROXY_PURGE_INVALID", "WRONGTYPE", "CROSSSLOT", "NOPERM"}
 )
 
 // classify maps a Redis or client error to its class. The order is the table: configuration (READONLY) and transient first (even inside a Lua
@@ -703,7 +703,7 @@ func (w *Writer) Reset() error {
 //  1. HGetAll meta, read only.
 //  2. 'meta' calls HDEL every meta field except fence, fingerprint and the segment cursors (flags.till and rbs.till
 //     included), so the reader is invalid before any data key goes.
-//  3. 'del' calls, each with at most resetBatch data keys: the 7 fixed keys first, then each segment's three keys
+//  3. 'del' calls, each with at most resetBatch data keys: the 9 fixed keys first, then each segment's three keys
 //     together with its cursor field as ARGV, so a segment and its cursor leave in the same call and never straddle two.
 //     An aborted Reset leaves only the segments not yet deleted, each still with its cursor, so a rerun deletes them.
 //  4. 'fingerprint' sets meta fingerprint to the writer's own, taking over a foreign one.
@@ -748,6 +748,7 @@ func (w *Writer) resetFenced() error {
 	for _, key := range []string{
 		k.PurgeLast(), k.FlagData(), k.FlagIndex(), k.FlagRemoved(),
 		k.RuleBasedSegmentData(), k.RuleBasedSegmentIndex(), k.RuleBasedSegmentRemoved(),
+		k.FlagPurged(), k.RuleBasedSegmentPurged(),
 	} {
 		units = append(units, unit{keys: []string{key}})
 	}
@@ -1833,10 +1834,10 @@ func (w *Writer) write(c *change) (bool, error) {
 	switch c.kind {
 	case kindFlags:
 		ents, skipped := w.flagEntities(c.flags, c.removals)
-		return w.writeEntities("flag write", FlagScript, w.keys.FlagKeys(), w.keys.FlagCursorField(), ents, c.cn, skipped)
+		return w.writeEntities("flag write", FlagScript, w.keys.FlagScriptKeys(), w.keys.FlagCursorField(), ents, c.cn, skipped)
 	case kindRuleBasedSegments:
 		ents, skipped := w.rbsEntities(c.rbs, c.removals)
-		return w.writeEntities("rule-based segment write", RuleBasedSegmentScript, w.keys.RuleBasedSegmentKeys(), w.keys.RuleBasedSegmentCursorField(), ents, c.cn, skipped)
+		return w.writeEntities("rule-based segment write", RuleBasedSegmentScript, w.keys.RuleBasedSegmentScriptKeys(), w.keys.RuleBasedSegmentCursorField(), ents, c.cn, skipped)
 	default:
 		return w.writeSegment(c.segment, c.adds, c.rems, c.cn, false)
 	}

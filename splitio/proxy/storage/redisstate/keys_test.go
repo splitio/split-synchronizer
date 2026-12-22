@@ -35,6 +35,13 @@ func TestKeyAccessorsAreTheSliceLayout(t *testing.T) {
 	assert.Equal(t, base+".segat.s", k.SegmentRemovalClock("s"))
 	assert.Equal(t, []string{k.Meta(), k.SegmentActive("s"), k.SegmentTombstones("s"), k.SegmentRemovalClock("s")}, k.SegmentKeys("s"))
 
+	assert.Equal(t, base+".flags.purged", k.FlagPurged())
+	assert.Equal(t, base+".rbs.purged", k.RuleBasedSegmentPurged())
+	assert.Equal(t, []string{k.Meta(), k.FlagData(), k.FlagIndex(), k.FlagRemoved(), k.FlagPurged()}, k.FlagScriptKeys())
+	assert.Equal(t, []string{k.Meta(), k.RuleBasedSegmentData(), k.RuleBasedSegmentIndex(), k.RuleBasedSegmentRemoved(), k.RuleBasedSegmentPurged()}, k.RuleBasedSegmentScriptKeys())
+	assert.Len(t, k.FlagKeys(), 4, "readers keep the four-key layout")
+	assert.Len(t, k.RuleBasedSegmentKeys(), 4, "readers keep the four-key layout")
+
 	assert.Equal(t, "fingerprint", FingerprintField)
 	assert.Equal(t, "updatedAtMs", UpdatedAtField)
 }

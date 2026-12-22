@@ -13,6 +13,9 @@ const (
 	// DataWrongTypeMarker is the error text the write scripts return when the data, index or removal key of an entity
 	// set holds another type. The script checks all of them before its first write, so a refused call writes nothing.
 	DataWrongTypeMarker = "PROXY_DATA_WRONGTYPE"
+	// PurgeInvalidMarker is the error text a standalone purge returns when an expired removal row has no numeric change
+	// number in the index. The script checks every selected row before its first write, so a refused call writes nothing.
+	PurgeInvalidMarker = "PROXY_PURGE_INVALID"
 	// FencedMarker is the error text a fenced script returns when the caller no longer holds the writer lease, or when
 	// its fencing token is not the one stored in the meta hash. A refused call writes nothing.
 	FencedMarker = "PROXY_FENCED"
@@ -67,10 +70,62 @@ local function checkFence(leaseKey, metaKey, owner, token)
 end
 `
 
+// luaExpire defines expireEntities, the one purge helper shared by the standalone purge (strict) and the inline expiry of
+// the entity script (lenient). It selects up to limit rows of the removal clock older than cutoff, then for every valid
+// row writes max(existing watermark, row CN) into the purged zset and deletes the data, index and removal entries, all
+// in the one script call. A row is valid when the index holds a numeric change number for it. Strict mode raises
+// PROXY_PURGE_INVALID before any write when a selected row is invalid. Lenient mode leaves an invalid row untouched, so
+// a resync can rebuild its index entry. Lenient mode pages past invalid rows but inspects at most 10 x limit removal
+// rows per invocation, so a larger invalid prefix can leave later valid rows for a future repair; every page is read
+// before the first write. Strict purge selection is unchanged. The max is done here, not with ZADD GT, which needs Redis 6.2.
+// It returns the number of valid rows it purged.
+const luaExpire = `local function expireEntities(dataKey, indexKey, removedKey, purgedKey, cutoff, limit, strict)
+  local names = {}
+  local cns = {}
+  local offset = 0
+  local inspected = 0
+  local scanCap = 10 * limit
+  while #names < limit and (strict or inspected < scanCap) do
+    local pageSize = limit - #names
+    if not strict then
+      pageSize = math.min(pageSize, scanCap - inspected)
+    end
+    local page = redis.call('ZRANGEBYSCORE', removedKey, '-inf', cutoff, 'LIMIT', offset, pageSize)
+    if #page == 0 then
+      break
+    end
+    inspected = inspected + #page
+    offset = offset + #page
+    for _, name in ipairs(page) do
+      local sc = redis.call('ZSCORE', indexKey, name)
+      if sc ~= false and sc ~= nil and isint(sc) then
+        names[#names + 1] = name
+        cns[#names] = tonumber(sc)
+      elseif strict then
+        error('PROXY_PURGE_INVALID')
+      end
+    end
+  end
+  for i, name in ipairs(names) do
+    local cn = cns[i]
+    local cur = redis.call('ZSCORE', purgedKey, name)
+    if cur == false or cur == nil or tonumber(cur) < cn then
+      redis.call('ZADD', purgedKey, cn, name)
+    end
+    redis.call('HDEL', dataKey, name)
+    redis.call('ZREM', indexKey, name)
+    redis.call('ZREM', removedKey, name)
+  end
+  return #names
+end
+`
+
 // FlagScript atomically upserts feature flags (or any entity set) and their cursor.
-// KEYS come from Keys.FlagKeys plus Keys.Lease as the last key. It validates arguments, the fingerprint and the fence
-// before writing anything.
-const FlagScript = luaPrelude + `-- KEYS: 1 meta, 2 data hash, 3 index zset, 4 removed zset, 5 lease (last)
+// KEYS come from Keys.FlagScriptKeys plus Keys.Lease as the last key. It validates arguments, the fingerprint, the fence
+// and the key types before writing anything. Expired removal rows are purged first, with their purged-CN watermark, and
+// the entities are then applied against the new watermarks: an archived entity at or below its name's watermark is
+// skipped, and any applied active entity clears the watermark of its name.
+const FlagScript = luaPrelude + luaExpire + `-- KEYS: 1 meta, 2 data hash, 3 index zset, 4 removed zset, 5 purged zset, 6 lease (last)
 -- ARGV: 1 fingerprint, 2 retentionMs, 3 cursorField, 4 cursor, 5 n, then per entity 4 values: name, cn, removed(0|1), json, then owner, token (last two)
 if not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[4]) or not isint(ARGV[5]) then
   return redis.error_reply('PROXY_BAD_ARGS')
@@ -95,10 +150,12 @@ checkFence(KEYS[#KEYS], KEYS[1], ARGV[#ARGV - 1], ARGV[#ARGV])
 checkType(KEYS[2], 'hash')
 checkType(KEYS[3], 'zset')
 checkType(KEYS[4], 'zset')
+checkType(KEYS[5], 'zset')
 if not fp then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])
 end
 redis.call('HSET', KEYS[1], 'updatedAtMs', now)
+expireEntities(KEYS[2], KEYS[3], KEYS[4], KEYS[5], now - tonumber(ARGV[2]), 100, false)
 for i = 0, n - 1 do
   local b = 6 + i * 4
   local name = ARGV[b]
@@ -107,7 +164,10 @@ for i = 0, n - 1 do
   local removed = ARGV[b + 2] == '1'
   -- Redis never moves back: cn > cur. A source change number that regresses is a non-goal and is not corrected by resync.
 local apply = cn > cur
-  if (not apply) and cn == cur then
+  local mark = redis.call('ZSCORE', KEYS[5], name)
+  if removed and mark ~= false and mark ~= nil and cn <= tonumber(mark) then
+    apply = false
+  elseif (not apply) and cn == cur then
     if removed then
       apply = (redis.call('ZSCORE', KEYS[4], name) == false)
     else
@@ -124,6 +184,9 @@ local apply = cn > cur
       end
     else
       redis.call('ZREM', KEYS[4], name)
+      if mark ~= false and mark ~= nil then
+        redis.call('ZREM', KEYS[5], name)
+      end
     end
   end
 end
@@ -134,17 +197,10 @@ local till = tonumber(redis.call('HGET', KEYS[1], ARGV[3])) or -1
 if tonumber(ARGV[4]) > till then
   redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
 end
-local cutoff = now - tonumber(ARGV[2])
-local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', cutoff, 'LIMIT', 0, 100)
-for _, name in ipairs(expired) do
-  redis.call('HDEL', KEYS[2], name)
-  redis.call('ZREM', KEYS[3], name)
-  redis.call('ZREM', KEYS[4], name)
-end
 return 1
 `
 
-// RuleBasedSegmentScript is the entity script applied to rule-based segments (KEYS from Keys.RuleBasedSegmentKeys)
+// RuleBasedSegmentScript is the entity script applied to rule-based segments (KEYS from Keys.RuleBasedSegmentScriptKeys)
 const RuleBasedSegmentScript = FlagScript
 
 // SegmentScript atomically applies key additions, removals (tombstones) and the cursor of one segment.
@@ -291,20 +347,30 @@ return 1
 `
 
 // PurgeScript removes up to ARGV[3] expired removal markers from one index: the entries of the removal clock zset
-// (KEYS[4]) older than the retention (ARGV[2]) leave the index (KEYS[3]) and the clock, and for flags and rule-based
-// segments (ARGV[4] = 1) their data (KEYS[2]). KEYS come from Keys.FlagKeys, Keys.RuleBasedSegmentKeys or
-// Keys.SegmentKeys (segments: KEYS[3] tombstones, KEYS[4] removal clock; KEYS[2] is not touched; the writer no longer
-// purges segments, FME-22637), then the optional purge
-// count key (KEYS[5], Keys.PurgeLast), then Keys.Lease as the last key.
-// It checks the fingerprint and the fence like the write scripts (an absent fingerprint is set, a foreign one is refused) and
-// writes the number of entries it removed to the string count key, so the Writer can repeat the call
-// while the count equals the batch. The Client Eval returns no result.
-const PurgeScript = luaPrelude + `-- KEYS: 1 meta, 2 data hash, 3 index zset, 4 removal clock zset, 5 purge count key (optional, only when #KEYS == 6), last lease
--- ARGV: 1 fingerprint, 2 retentionMs, 3 batch, 4 hasData (0|1), 5 owner, 6 token
+// older than the retention (ARGV[2]) leave the index and the clock. KEYS depend on the mode (ARGV[4]):
+//   - entity mode (hasData=1, flags and rule-based segments): Keys.FlagScriptKeys or Keys.RuleBasedSegmentScriptKeys
+//     (meta, data, index, removed, purged), the optional purge count key (Keys.PurgeLast) at KEYS[6], then Keys.Lease last.
+//     6 keys without the count key, 7 with it. Each purged row writes max(existing, its CN) to the purged zset and deletes
+//     its data, index and removal entries in the same call (see luaExpire).
+//   - segment mode (hasData=0): Keys.SegmentKeys (meta, active, tombstones, removal clock), the optional count key at
+//     KEYS[5], then Keys.Lease last. 5 keys without the count key, 6 with it. KEYS[2] is not touched; the writer no longer
+//     purges segments, FME-22637.
+//
+// Any other key count returns PROXY_BAD_ARGS. It checks the fingerprint and the fence like the write scripts (an absent
+// fingerprint is set, a foreign one is refused) and writes the number of rows it selected to the string count key, so the
+// Writer can repeat the call while the count equals the batch. In entity mode it checks the key types before its first
+// write and returns PROXY_PURGE_INVALID, writing nothing (an absent fingerprint is set only after that validation), when a selected row has no numeric CN in the index.
+const PurgeScript = luaPrelude + luaExpire + `-- KEYS: see above; ARGV: 1 fingerprint, 2 retentionMs, 3 batch, 4 hasData (0|1), 5 owner, 6 token
 if #ARGV ~= 6 or not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[3]) or tonumber(ARGV[3]) <= 0 then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
 if ARGV[4] ~= '0' and ARGV[4] ~= '1' then
+  return redis.error_reply('PROXY_BAD_ARGS')
+end
+local entity = ARGV[4] == '1'
+local base = 5
+if entity then base = 6 end
+if #KEYS ~= base and #KEYS ~= base + 1 then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
 local now = nowMs()
@@ -314,19 +380,32 @@ if fp and fp ~= ARGV[1] then
   return redis.error_reply('PROXY_ENV_MISMATCH')
 end
 checkFence(KEYS[#KEYS], KEYS[1], ARGV[#ARGV - 1], ARGV[#ARGV])
-if not fp then
+if entity then
+  checkType(KEYS[2], 'hash')
+  checkType(KEYS[3], 'zset')
+  checkType(KEYS[4], 'zset')
+  checkType(KEYS[5], 'zset')
+end
+if not fp and not entity then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])
 end
 local cutoff = now - tonumber(ARGV[2])
-local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', cutoff, 'LIMIT', 0, tonumber(ARGV[3]))
-for _, name in ipairs(expired) do
-  if ARGV[4] == '1' then
-    redis.call('HDEL', KEYS[2], name)
+local count
+if entity then
+  count = expireEntities(KEYS[2], KEYS[3], KEYS[4], KEYS[5], cutoff, tonumber(ARGV[3]), true)
+  -- the fingerprint is claimed only after strict validation passed: a refused purge writes nothing
+  if not fp then
+    redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])
   end
-  redis.call('ZREM', KEYS[3], name)
-  redis.call('ZREM', KEYS[4], name)
+else
+  local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', cutoff, 'LIMIT', 0, tonumber(ARGV[3]))
+  for _, name in ipairs(expired) do
+    redis.call('ZREM', KEYS[3], name)
+    redis.call('ZREM', KEYS[4], name)
+  end
+  count = #expired
 end
-if #KEYS == 6 then redis.call('SET', KEYS[5], #expired) end
+if #KEYS == base + 1 then redis.call('SET', KEYS[base], count) end
 return 1
 `
 

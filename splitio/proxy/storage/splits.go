@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -156,10 +157,8 @@ func (p *ProxySplitStorageImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.Sp
 	redis := p.redis
 	p.mtx.Unlock()
 
-	// A Bolt failure does not block the Redis enqueue: Bolt is planned for removal, after which Redis is the durable copy.
-	// Until then Redis can hold an entity Bolt lacks, and a resync from Bolt would tombstone it; the takeover rule that
-	// skips stored entities whose change number is above the source cursor (FME-22637) covers that. Planned follow-up:
-	// resync from the in-memory snapshot instead of Bolt.
+	// A Bolt failure does not block the Redis enqueue: Redis can hold an entity Bolt lacks. The Redis state source reads
+	// the in-memory view (completeSnapshot), not Bolt, so a resync still lists that entity.
 	if errDB != nil {
 		p.logger.Error(fmt.Sprintf("error persisting feature flags at change number %d%s: %v", changeNumber, queuedNote(redis != nil), errDB))
 	}
@@ -171,6 +170,36 @@ func (p *ProxySplitStorageImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.Sp
 	if redis != nil {
 		redis.PutFlags(toAdd, toRemove, changeNumber)
 	}
+}
+
+// completeSnapshot returns every flag the proxy knows, archived included, with a cursor that is never ahead of the data.
+// The cursor is read first and the copy is taken under p.mtx, the lock Update holds while it changes the snapshot and the
+// historic view, so a concurrent Update can only leave the cursor behind the data. The snapshot wins for names it holds;
+// every other historic view (removed, or active but kept out of the snapshot by the flag sets) is listed as archived.
+// A fresh store reports cursor 0, as the Bolt source did. No Bolt I/O happens here.
+func (p *ProxySplitStorageImpl) completeSnapshot() ([]dtos.SplitDTO, int64) {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+
+	cn, err := p.snapshot.ChangeNumber()
+	if err != nil || cn < 0 {
+		cn = 0
+	}
+	active := p.snapshot.All()
+	inSnapshot := make(map[string]struct{}, len(active))
+	for idx := range active {
+		inSnapshot[active[idx].Name] = struct{}{}
+	}
+	views := p.historic.GetUpdatedSince(math.MinInt64, nil)
+	all := make([]dtos.SplitDTO, 0, len(active)+len(views))
+	all = append(all, active...)
+	for idx := range views {
+		if _, ok := inSnapshot[views[idx].Name]; ok {
+			continue
+		}
+		all = append(all, archivedDTOForView(&views[idx]))
+	}
+	return all, cn
 }
 
 // ChangeNumber returns the current change number
@@ -288,7 +317,9 @@ func snapshotFromDisk(
 	}
 
 	dst.Update(filtered, nil, cn)
-	historic.Update(filtered, nil, cn)
+	// Historic keeps every persisted entity, archived included, so the Redis state source can list removals;
+	// the snapshot served to SDKs holds only the active ones.
+	historic.Update(all, nil, cn)
 	src.SetChangeNumber(cn)
 	return cn
 }

@@ -89,6 +89,7 @@ func (e *TestResetFEnv) fixedKeys() []string {
 	return []string{
 		k.PurgeLast(), k.FlagData(), k.FlagIndex(), k.FlagRemoved(),
 		k.RuleBasedSegmentData(), k.RuleBasedSegmentIndex(), k.RuleBasedSegmentRemoved(),
+		k.FlagPurged(), k.RuleBasedSegmentPurged(),
 	}
 }
 
@@ -377,7 +378,7 @@ func TestResetFBatchesKeepSegmentWithItsCursor(t *testing.T) {
 		}
 	}
 	calls := spy.calls()
-	require.GreaterOrEqual(t, len(calls), 3, "1207 data keys need at least three batches")
+	require.GreaterOrEqual(t, len(calls), 3, "1209 data keys need at least three batches")
 	require.Equal(t, fixed, calls[0].keys[:len(fixed)], "the fixed keys go first")
 
 	seen := map[string]bool{}
@@ -410,7 +411,7 @@ func TestResetFBatchesKeepSegmentWithItsCursor(t *testing.T) {
 func TestFailoverResetFenceStaleOwnerRejected(t *testing.T) {
 	e := newScriptEnv(t)
 	seedWriterState(e)
-	resetData := []string{e.keys.FlagData(), e.keys.FlagIndex(), e.keys.FlagRemoved()}
+	resetData := []string{e.keys.FlagData(), e.keys.FlagIndex(), e.keys.FlagRemoved(), e.keys.FlagPurged()}
 	require.Nil(t, resetCall(e, resetData, testOwner, testToken, "del", e.keys.FlagCursorField()))
 	assert.Equal(t, strconv.FormatInt(testToken, 10), e.dumpAll()[e.keys.Meta()].Fields[FenceField], "reset dropped the fence")
 
@@ -423,4 +424,20 @@ func TestFailoverResetFenceStaleOwnerRejected(t *testing.T) {
 		assert.True(t, ErrorHasMarker(err, FencedMarker), "%s: %s", call.name, err.Error())
 		assert.Equal(t, before, e.dumpAll(), "%s wrote on stale owner", call.name)
 	}
+}
+
+// Reset deletes both purged watermark keys together with the other fixed keys
+func TestResetDeletesPurgeWatermarks(t *testing.T) {
+	srv := ftStartRedis(t)
+	env := &TestResetFEnv{}
+	env.open(t, srv, "ftresetf-purged")
+	purged := []string{env.keys.FlagPurged(), env.keys.RuleBasedSegmentPurged()}
+	env.seed(t, map[string]interface{}{"fingerprint": wtFingerprint, "flags.till": 1, "rbs.till": 1}, append(env.fixedKeys(), purged...))
+	require.EqualValues(t, 2, env.existing(t, purged...))
+
+	w := env.writer(t, env.client, testToken)
+	require.NoError(t, w.Reset())
+
+	assert.Zero(t, env.existing(t, purged...), "both watermark keys are deleted")
+	assert.Zero(t, env.existing(t, env.fixedKeys()...))
 }

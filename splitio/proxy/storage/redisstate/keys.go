@@ -124,6 +124,16 @@ func (k Keys) FlagRemoved() string {
 	return k.base + ".flags.removed"
 }
 
+// FlagPurged returns the sorted set of purged flag names, scored by the highest change number purged for the name
+func (k Keys) FlagPurged() string {
+	return k.base + ".flags.purged"
+}
+
+// RuleBasedSegmentPurged returns the sorted set of purged rule-based segment names, scored by the highest purged change number
+func (k Keys) RuleBasedSegmentPurged() string {
+	return k.base + ".rbs.purged"
+}
+
 // RuleBasedSegmentData returns the hash holding the JSON of every rule-based segment, by name
 func (k Keys) RuleBasedSegmentData() string {
 	return k.base + ".rbs"
@@ -162,6 +172,18 @@ func (k Keys) FlagKeys() []string {
 // RuleBasedSegmentKeys returns the keys the entity script touches for rule-based segments: meta, data, index, removed
 func (k Keys) RuleBasedSegmentKeys() []string {
 	return []string{k.Meta(), k.RuleBasedSegmentData(), k.RuleBasedSegmentIndex(), k.RuleBasedSegmentRemoved()}
+}
+
+// FlagScriptKeys returns the keys the entity script touches for feature flags: meta, data, index, removed, purged.
+// FlagKeys stays the four keys readers use.
+func (k Keys) FlagScriptKeys() []string {
+	return append(k.FlagKeys(), k.FlagPurged())
+}
+
+// RuleBasedSegmentScriptKeys returns the keys the entity script touches for rule-based segments: meta, data, index,
+// removed, purged. RuleBasedSegmentKeys stays the four keys readers use.
+func (k Keys) RuleBasedSegmentScriptKeys() []string {
+	return append(k.RuleBasedSegmentKeys(), k.RuleBasedSegmentPurged())
 }
 
 // SegmentKeys returns the keys the segment script touches: meta, active, tombstones, removal clock

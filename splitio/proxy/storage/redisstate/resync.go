@@ -86,7 +86,7 @@ func (w *Writer) resync(source Source) error {
 	ents, skipped := w.flagEntities(all, removals)
 	skipped = append(skipped, goneSkipped...)
 	released := w.releaseGroup(w.keys.FlagCursorField())
-	if _, err := w.writeEntities("flag resync", FlagScript, w.keys.FlagKeys(), w.keys.FlagCursorField(), ents, flagsCn, skipped); err != nil {
+	if _, err := w.writeEntities("flag resync", FlagScript, w.keys.FlagScriptKeys(), w.keys.FlagCursorField(), ents, flagsCn, skipped); err != nil {
 		w.restoreGroup(w.keys.FlagCursorField(), released)
 		return fmt.Errorf("writing flags: %w", err)
 	}
@@ -121,7 +121,7 @@ func (w *Writer) resync(source Source) error {
 	rbsEnts, rbsSkipped := w.rbsEntities(allRBS, rbsRemovals)
 	rbsSkipped = append(rbsSkipped, goneRBSSkipped...)
 	releasedRBS := w.releaseGroup(w.keys.RuleBasedSegmentCursorField())
-	if _, err := w.writeEntities("rule-based segment resync", RuleBasedSegmentScript, w.keys.RuleBasedSegmentKeys(), w.keys.RuleBasedSegmentCursorField(), rbsEnts, rbsCn, rbsSkipped); err != nil {
+	if _, err := w.writeEntities("rule-based segment resync", RuleBasedSegmentScript, w.keys.RuleBasedSegmentScriptKeys(), w.keys.RuleBasedSegmentCursorField(), rbsEnts, rbsCn, rbsSkipped); err != nil {
 		w.restoreGroup(w.keys.RuleBasedSegmentCursorField(), releasedRBS)
 		return fmt.Errorf("writing rule-based segments: %w", err)
 	}
@@ -457,7 +457,7 @@ func (w *Writer) purge() error {
 		keys    []string
 		hasData string
 	}
-	targets := []target{{w.keys.FlagKeys(), "1"}, {w.keys.RuleBasedSegmentKeys(), "1"}}
+	targets := []target{{w.keys.FlagScriptKeys(), "1"}, {w.keys.RuleBasedSegmentScriptKeys(), "1"}}
 	for _, t := range targets {
 		for iter := 1; ; iter++ {
 			if w.stopped() {

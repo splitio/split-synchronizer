@@ -220,7 +220,7 @@ func segmentArgs(fp string, retention int64, name, cursorField string, cursor in
 func TestBuiltArgsRunAgainstScripts(t *testing.T) {
 	e := newScriptEnv(t)
 	ents := []ent{{"a", 5, false, `{"v":1}`}, {"b", 6, true, `{"v":2}`}}
-	require.Nil(t, e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(buildEntityArgs(testFp, testRetention, e.keys.FlagCursorField(), 7, ents))))
+	require.Nil(t, e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(buildEntityArgs(testFp, testRetention, e.keys.FlagCursorField(), 7, ents))))
 
 	d := e.dump()
 	assert.Equal(t, map[string]string{"a": `{"v":1}`, "b": `{"v":2}`}, d[e.keys.FlagData()].Fields)
@@ -239,11 +239,11 @@ func TestBuiltArgsRunAgainstScripts(t *testing.T) {
 }
 
 func (e *scriptEnv) flags(fp string, cursor int64, ents ...ent) error {
-	return e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(entityArgs(fp, testRetention, e.keys.FlagCursorField(), cursor, ents...)))
+	return e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(entityArgs(fp, testRetention, e.keys.FlagCursorField(), cursor, ents...)))
 }
 
 func (e *scriptEnv) rbs(fp string, cursor int64, ents ...ent) error {
-	return e.client.Eval(RuleBasedSegmentScript, e.fenceKeys(e.keys.RuleBasedSegmentKeys()), fenceArgs(entityArgs(fp, testRetention, e.keys.RuleBasedSegmentCursorField(), cursor, ents...)))
+	return e.client.Eval(RuleBasedSegmentScript, e.fenceKeys(e.keys.RuleBasedSegmentScriptKeys()), fenceArgs(entityArgs(fp, testRetention, e.keys.RuleBasedSegmentCursorField(), cursor, ents...)))
 }
 
 func (e *scriptEnv) segment(fp string, name string, cursor int64, adds, rems []segKey) error {
@@ -251,11 +251,11 @@ func (e *scriptEnv) segment(fp string, name string, cursor int64, adds, rems []s
 }
 
 func (e *scriptEnv) flagsWithRetention(fp string, retention int64, cursor int64, ents ...ent) error {
-	return e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(entityArgs(fp, retention, e.keys.FlagCursorField(), cursor, ents...)))
+	return e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(entityArgs(fp, retention, e.keys.FlagCursorField(), cursor, ents...)))
 }
 
 func (e *scriptEnv) rbsWithRetention(fp string, retention int64, cursor int64, ents ...ent) error {
-	return e.client.Eval(RuleBasedSegmentScript, e.fenceKeys(e.keys.RuleBasedSegmentKeys()), fenceArgs(entityArgs(fp, retention, e.keys.RuleBasedSegmentCursorField(), cursor, ents...)))
+	return e.client.Eval(RuleBasedSegmentScript, e.fenceKeys(e.keys.RuleBasedSegmentScriptKeys()), fenceArgs(entityArgs(fp, retention, e.keys.RuleBasedSegmentCursorField(), cursor, ents...)))
 }
 
 func (e *scriptEnv) segmentWithRetention(fp string, retention int64, name string, cursor int64, adds, rems []segKey) error {
@@ -287,7 +287,7 @@ func (e *scriptEnv) advanceClock(t *testing.T, base float64, accepted func() err
 
 func TestScriptFlagsUpsertAndCursor(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 
 	require.Nil(t, e.flags(testFp, 6, ent{"a", 5, false, `{"v":"a5"}`}, ent{"b", 6, false, `{"v":"b6"}`}))
 	d := e.dump()
@@ -314,7 +314,7 @@ func TestScriptFlagsUpsertAndCursor(t *testing.T) {
 	assert.Contains(t, d[fk[3]].Scores, "a", "a removal at a newer cn writes a tombstone")
 
 	require.Nil(t, e.rbs(testFp, 3, ent{"r", 3, false, `{"r":1}`}))
-	rk := e.keys.RuleBasedSegmentKeys()
+	rk := e.keys.RuleBasedSegmentScriptKeys()
 	d = e.dump()
 	assert.Equal(t, `{"r":1}`, d[rk[1]].Fields["r"])
 	assert.Equal(t, "3", d[rk[0]].Fields["rbs.till"])
@@ -323,7 +323,7 @@ func TestScriptFlagsUpsertAndCursor(t *testing.T) {
 
 func TestScriptFlagsArchivedKeptThenExpired(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 
 	require.Nil(t, e.flagsWithRetention(testFp, testLongRetention, 10, ent{"gone", 10, true, `{"status":"ARCHIVED"}`}, ent{"live", 9, false, `{"status":"ACTIVE"}`}))
 	d := e.dump()
@@ -346,7 +346,7 @@ func TestScriptFlagsArchivedKeptThenExpired(t *testing.T) {
 
 func TestScriptStaleChangeDoesNotOverwriteNewer(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 
 	require.Nil(t, e.flags(testFp, 10, ent{"a", 10, false, `{"v":10}`}))
 	require.Nil(t, e.flags(testFp, 10, ent{"a", 5, false, `{"v":5}`}))
@@ -530,26 +530,26 @@ func TestScriptBadArgsWritesNothing(t *testing.T) {
 
 	// ARGV layout: 1 fp, 2 retention, 3 cursorField, 4 cursor, 5 n, then per entity name, cn, removed, json
 	args := entityArgs(testFp, testRetention, e.keys.FlagCursorField(), 5, ent{"a", 5, false, `{}`})
-	err := e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(args[:len(args)-1]))
+	err := e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(args[:len(args)-1]))
 	require.NotNil(t, err)
 	assert.True(t, ErrorHasMarker(err, BadArgsMarker), err.Error())
 
 	args = entityArgs(testFp, testRetention, e.keys.FlagCursorField(), 5, ent{"a", 5, false, `{}`})
 	args[4] = "x"
-	err = e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(args))
+	err = e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(args))
 	require.NotNil(t, err)
 	assert.True(t, ErrorHasMarker(err, BadArgsMarker), err.Error())
 
 	// Non-numeric change number and invalid removed flag, both must be refused before any write
 	args = entityArgs(testFp, testRetention, e.keys.FlagCursorField(), 5, ent{"a", 5, false, `{}`})
 	args[6] = "nope"
-	err = e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(args))
+	err = e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(args))
 	require.NotNil(t, err)
 	assert.True(t, ErrorHasMarker(err, BadArgsMarker), err.Error())
 
 	args = entityArgs(testFp, testRetention, e.keys.FlagCursorField(), 5, ent{"a", 5, false, `{}`})
 	args[7] = "2"
-	err = e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(args))
+	err = e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(args))
 	require.NotNil(t, err)
 	assert.True(t, ErrorHasMarker(err, BadArgsMarker), err.Error())
 
@@ -570,7 +570,7 @@ func TestScriptBadArgsWritesNothing(t *testing.T) {
 
 func TestScriptCursorOnlyMovesForward(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	sk := e.keys.SegmentKeys("s")
 
 	for _, step := range []struct{ send, want string }{{"10", "10"}, {"5", "10"}, {"-1", "10"}, {"10", "10"}, {"11", "11"}} {
@@ -608,7 +608,7 @@ func TestScriptCreatesOnlyDocumentedKeys(t *testing.T) {
 func TestScriptTombstoneClockNotRefreshedByResend(t *testing.T) {
 	e := newScriptEnv(t)
 	sk := e.keys.SegmentKeys("s")
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 
 	require.Nil(t, e.segment(testFp, "s", 2, nil, []segKey{{"k", 2}}))
 	d := e.dump()
@@ -642,7 +642,7 @@ func TestResetOnlyDeletesOwnNamespace(t *testing.T) {
 	for _, name := range a.names() {
 		assert.NotContains(t, name, "{SPLITIO_PROXY."+a.keys.Env()+"}", name)
 	}
-	assert.Contains(t, a.names(), b.keys.FlagKeys()[1])
+	assert.Contains(t, a.names(), b.keys.FlagScriptKeys()[1])
 	assert.Contains(t, a.names(), b.keys.Lease(), "the other namespace keeps its lease")
 	assert.Contains(t, a.names(), a.prefix+".SPLITIO.split.x")
 	assert.Len(t, a.names(), 5)
@@ -755,7 +755,7 @@ func TestScriptSegmentCheckDetectsMissingKeys(t *testing.T) {
 
 func TestScriptRuleBasedSegmentArchivedKeptThenExpired(t *testing.T) {
 	e := newScriptEnv(t)
-	rk := e.keys.RuleBasedSegmentKeys()
+	rk := e.keys.RuleBasedSegmentScriptKeys()
 
 	require.Nil(t, e.rbsWithRetention(testFp, testLongRetention, 10, ent{"gone", 10, true, `{"status":"ARCHIVED"}`}, ent{"live", 9, false, `{"status":"ACTIVE"}`}))
 	d := e.dump()
@@ -804,7 +804,7 @@ func TestSegmentCheckUsesCursorField(t *testing.T) {
 
 func TestScriptMetaWrongTypeIsTypedDataWrongTypeIsTyped(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	cf := e.keys.FlagCursorField()
 	args := entityArgs(testFp, testRetention, cf, 6, ent{"a", 5, false, `{}`})
 	require.Nil(t, e.client.Eval(`return redis.call('SET', KEYS[1], 'x')`, fk[0:1]))
@@ -833,9 +833,11 @@ func TestScriptEntityKeyWrongTypeWritesNothing(t *testing.T) {
 		args   func(*scriptEnv) []interface{}
 		bad    int
 	}{
-		{"flag data", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagKeys() }, flagArgs, 1},
-		{"flag index", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagKeys() }, flagArgs, 2},
-		{"flag removed", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagKeys() }, flagArgs, 3},
+		{"flag data", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagScriptKeys() }, flagArgs, 1},
+		{"flag index", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagScriptKeys() }, flagArgs, 2},
+		{"flag removed", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagScriptKeys() }, flagArgs, 3},
+		{"flag purged", FlagScript, func(e *scriptEnv) []string { return e.keys.FlagScriptKeys() }, flagArgs, 4},
+		{"rbs purged", RuleBasedSegmentScript, func(e *scriptEnv) []string { return e.keys.RuleBasedSegmentScriptKeys() }, flagArgs, 4},
 		{"segment active", SegmentScript, func(e *scriptEnv) []string { return e.keys.SegmentKeys("s") }, segArgs, 1},
 		{"segment removed", SegmentScript, func(e *scriptEnv) []string { return e.keys.SegmentKeys("s") }, segArgs, 2},
 		{"segment clock", SegmentScript, func(e *scriptEnv) []string { return e.keys.SegmentKeys("s") }, segArgs, 3},
@@ -888,7 +890,7 @@ func TestScriptRefusesTooLongIntegers(t *testing.T) {
 	cursor := func(v string) error {
 		args := entityArgs(testFp, testRetention, cf, 6, ent{"a", 5, false, `{}`})
 		args[3] = v
-		return e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs(args))
+		return e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(args))
 	}
 	assert.True(t, ErrorHasMarker(cursor("9007199254740993"), BadArgsMarker), "16 digits")
 	assert.True(t, ErrorHasMarker(cursor("-1000000000000000"), BadArgsMarker), "16 digits with a sign")
@@ -898,7 +900,7 @@ func TestScriptRefusesTooLongIntegers(t *testing.T) {
 
 func TestScriptRejectsInvalidNumbers(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	cf := e.keys.FlagCursorField()
 	rejected := func(err error) {
 		t.Helper()
@@ -990,7 +992,7 @@ func TestSegmentTieAcrossChunks(t *testing.T) {
 
 func TestRetentionUsesRedisTime(t *testing.T) {
 	e := newScriptEnv(t)
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 
 	require.Nil(t, e.flagsWithRetention(testFp, testLongRetention, 6, ent{"a", 5, true, `{"a":1}`}))
 	assert.Contains(t, e.dump()[fk[3]].Scores, "a", "tombstone kept under a long window")
@@ -1038,7 +1040,7 @@ func TestPurgeRefusesForeignFingerprint(t *testing.T) {
 	require.Nil(t, e.flags(testFp, 5, ent{"a", 5, false, `{"v":1}`}, ent{"gone", 6, true, `{}`}))
 	before := e.dump()
 
-	err := e.client.Eval(PurgeScript, e.fenceKeys(e.keys.FlagKeys()), fenceArgs([]interface{}{"fp-B", int64(0), int64(500), int64(1)}))
+	err := e.client.Eval(PurgeScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs([]interface{}{"fp-B", int64(0), int64(500), int64(1)}))
 	require.NotNil(t, err)
 	assert.True(t, ErrorHasMarker(err, EnvMismatchMarker), err.Error())
 	assert.Equal(t, before, e.dump(), "a foreign fingerprint deletes nothing, even an expired removal")
@@ -1061,7 +1063,7 @@ func TestPurgeRunsWithoutSource(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.purge())
 
-	fk := e.keys.FlagKeys()
+	fk := e.keys.FlagScriptKeys()
 	d := e.dump()
 	assert.Contains(t, d[fk[1]].Fields, "a", "a live flag is kept")
 	assert.NotContains(t, d[fk[1]].Fields, "gone")
@@ -1202,12 +1204,12 @@ type fencedWriteCall struct {
 
 func fencedWriteCalls(e *scriptEnv) []fencedWriteCall {
 	return []fencedWriteCall{
-		{"flag", FlagScript, e.keys.FlagKeys(), entityArgs(testFp, testRetention, e.keys.FlagCursorField(), 5, ent{"a", 5, false, `{"v":1}`})},
-		{"rule-based segment", RuleBasedSegmentScript, e.keys.RuleBasedSegmentKeys(), entityArgs(testFp, testRetention, e.keys.RuleBasedSegmentCursorField(), 5, ent{"r", 5, false, `{"r":1}`})},
+		{"flag", FlagScript, e.keys.FlagScriptKeys(), entityArgs(testFp, testRetention, e.keys.FlagCursorField(), 5, ent{"a", 5, false, `{"v":1}`})},
+		{"rule-based segment", RuleBasedSegmentScript, e.keys.RuleBasedSegmentScriptKeys(), entityArgs(testFp, testRetention, e.keys.RuleBasedSegmentCursorField(), 5, ent{"r", 5, false, `{"r":1}`})},
 		{"segment", SegmentScript, e.keys.SegmentKeys("s"), segmentArgs(testFp, testRetention, "s", e.keys.SegmentCursorField("s"), 5, []segKey{{"k", 5}}, nil)},
 		{"segment drop", SegmentDropScript, e.keys.SegmentKeys("s"), []interface{}{testFp, "s"}},
 		{"segment repair", SegmentRepairScript, e.keys.SegmentKeys("s"), []interface{}{testFp, e.keys.SegmentCursorField("s")}},
-		{"purge", PurgeScript, e.keys.FlagKeys(), []interface{}{testFp, testRetention, int64(100), int64(0)}},
+		{"purge", PurgeScript, e.keys.FlagScriptKeys(), []interface{}{testFp, testRetention, int64(100), int64(0)}},
 		// ResetScript entries: keys are the data keys only, resetCall adds lease and meta; owner and token come first.
 		{"reset meta", ResetScript, nil, []interface{}{"meta", e.keys.FlagCursorField()}},
 		{"reset del", ResetScript, []string{e.keys.FlagData(), e.keys.FlagIndex(), e.keys.FlagRemoved()}, []interface{}{"del", e.keys.FlagCursorField()}},
@@ -1549,17 +1551,415 @@ func TestFencedPurgeCountKeyUnwrittenWhenRefused(t *testing.T) {
 	e := newScriptEnv(t)
 	seedWriterState(e)
 	before := e.dumpAll()
-	keys := e.fenceKeys(append(slices.Clone(e.keys.FlagKeys()), e.keys.PurgeLast()))
-	require.Len(t, keys, 6)
+	keys := e.fenceKeys(append(slices.Clone(e.keys.FlagScriptKeys()), e.keys.PurgeLast()))
+	require.Len(t, keys, 7)
 
 	for _, id := range []struct {
 		owner interface{}
 		token interface{}
 	}{{testOwner, testToken + 1}, {"other-owner", testToken}} {
-		err := e.client.Eval(PurgeScript, keys, []interface{}{testFp, testRetention, int64(100), int64(0), id.owner, id.token})
+		err := e.client.Eval(PurgeScript, keys, []interface{}{testFp, testRetention, int64(100), int64(1), id.owner, id.token})
 		require.NotNil(t, err)
 		assert.True(t, ErrorHasMarker(err, FencedMarker), err.Error())
 		assert.NotContains(t, e.dumpAll(), e.keys.PurgeLast(), "a refused purge must not write the count key")
 		assert.Equal(t, before, e.dumpAll(), "a refused purge must write nothing")
 	}
+}
+
+const zaddRawScript = `redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2]) return 1`
+
+func (e *scriptEnv) zadd(key string, score int64, member string) {
+	e.t.Helper()
+	require.Nil(e.t, e.client.Eval(zaddRawScript, []string{key}, score, member))
+}
+
+// purgeEntities runs the standalone entity purge on the script keys; the retention is passed in milliseconds
+func (e *scriptEnv) purgeEntities(keys []string, retention int64, withCount bool) error {
+	k := slices.Clone(keys)
+	if withCount {
+		k = append(k, e.keys.PurgeLast())
+	}
+	return e.client.Eval(PurgeScript, e.fenceKeys(k), fenceArgs([]interface{}{testFp, retention, int64(100), int64(1)}))
+}
+
+// entityGroup is one of the two entity groups the F8 watermark covers
+type entityGroup struct {
+	name  string
+	keys  func(*scriptEnv) []string
+	write func(*scriptEnv, string, int64, int64, ...ent) error
+}
+
+var entityGroups = []entityGroup{
+	{"flags", func(e *scriptEnv) []string { return e.keys.FlagScriptKeys() },
+		func(e *scriptEnv, fp string, retention, cursor int64, ents ...ent) error {
+			return e.flagsWithRetention(fp, retention, cursor, ents...)
+		}},
+	{"rule-based segments", func(e *scriptEnv) []string { return e.keys.RuleBasedSegmentScriptKeys() },
+		func(e *scriptEnv, fp string, retention, cursor int64, ents ...ent) error {
+			return e.rbsWithRetention(fp, retention, cursor, ents...)
+		}},
+}
+
+// seedPurged leaves name purged at cn: archived with a long retention, then standalone purge with retention 0
+func seedPurged(t *testing.T, e *scriptEnv, g entityGroup, name string, cn int64) {
+	t.Helper()
+	require.Nil(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"status":"ARCHIVED"}`}))
+	require.Nil(t, e.purgeEntities(g.keys(e), 0, false))
+}
+
+func assertPurged(t *testing.T, e *scriptEnv, g entityGroup, name string, wantWatermark float64) {
+	t.Helper()
+	k := g.keys(e)
+	d := e.dump()
+	assert.NotContains(t, d[k[1]].Fields, name, "data entry gone")
+	assert.NotContains(t, d[k[2]].Scores, name, "index entry gone")
+	assert.NotContains(t, d[k[3]].Scores, name, "removal entry gone")
+	assert.Equal(t, wantWatermark, d[k[4]].Scores[name], "watermark")
+}
+
+func TestScriptPurgeStoresFlagWatermarkAndBlocksArchivedReplay(t *testing.T) {
+	testPurgeStoresWatermark(t, entityGroups[0])
+}
+
+func TestScriptPurgeStoresRBSWatermarkAndBlocksArchivedReplay(t *testing.T) {
+	testPurgeStoresWatermark(t, entityGroups[1])
+}
+
+func testPurgeStoresWatermark(t *testing.T, g entityGroup) {
+	e := newScriptEnv(t)
+	seedPurged(t, e, g, "n", 5)
+	assertPurged(t, e, g, "n", 5)
+
+	before := e.dumpWithoutClock()
+	for _, cn := range []int64{5, 3} {
+		require.Nil(t, g.write(e, testFp, testLongRetention, 5, ent{"n", cn, true, `{"status":"ARCHIVED"}`}))
+		assertPurged(t, e, g, "n", 5)
+		assert.Equal(t, before, e.dumpWithoutClock(), "a replayed archived entity changes no key, only the meta clock moves")
+	}
+}
+
+// dumpWithoutClock is dump without the meta updatedAtMs, the one field every write refreshes
+func (e *scriptEnv) dumpWithoutClock() map[string]dumped {
+	e.t.Helper()
+	out := e.dump()
+	if m, ok := out[e.keys.Meta()]; ok {
+		delete(m.Fields, "updatedAtMs")
+	}
+	return out
+}
+
+func TestScriptInlineExpiryStoresWatermarkAndBlocksArchivedReplay(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e := newScriptEnv(t)
+			require.Nil(t, g.write(e, testFp, testLongRetention, 5, ent{"old", 5, true, `{"status":"ARCHIVED"}`}))
+			require.Nil(t, g.write(e, testFp, 0, 6, ent{"fresh", 6, false, `{"status":"ACTIVE"}`}))
+			assertPurged(t, e, g, "old", 5)
+
+			require.Nil(t, g.write(e, testFp, testLongRetention, 6, ent{"old", 5, true, `{"status":"ARCHIVED"}`}))
+			assertPurged(t, e, g, "old", 5)
+		})
+	}
+}
+
+func TestPurgedWatermarkAdmitsOnlyNewerChanges(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e := newScriptEnv(t)
+			for _, name := range []string{"at", "below", "newer", "active"} {
+				seedPurged(t, e, g, name, 10)
+			}
+			require.Nil(t, g.write(e, testFp, testLongRetention, 20,
+				ent{"at", 10, true, `{}`}, ent{"below", 9, true, `{}`},
+				ent{"newer", 11, true, `{"v":11}`}, ent{"active", 11, false, `{"v":11}`}))
+			k := g.keys(e)
+			d := e.dump()
+			assert.NotContains(t, d[k[2]].Scores, "at")
+			assert.NotContains(t, d[k[2]].Scores, "below")
+			assert.Equal(t, float64(11), d[k[2]].Scores["newer"])
+			assert.Contains(t, d[k[3]].Scores, "newer", "a newer archived write gets a fresh removal clock")
+			assert.Equal(t, float64(11), d[k[2]].Scores["active"])
+			assert.NotContains(t, d[k[3]].Scores, "active")
+		})
+	}
+}
+
+func TestActiveReaddAfterPurgeClearsWatermark(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e := newScriptEnv(t)
+			seedPurged(t, e, g, "a", 10)
+			seedPurged(t, e, g, "b", 20)
+
+			// an active write at or below the watermark is applied (the index entry is gone) and clears only its name
+			require.Nil(t, g.write(e, testFp, testLongRetention, 20, ent{"a", 7, false, `{"v":7}`}))
+			k := g.keys(e)
+			d := e.dump()
+			assert.NotContains(t, d[k[4]].Scores, "a")
+			assert.Equal(t, float64(20), d[k[4]].Scores["b"])
+
+			// the source then catches up and sends the archived row at the old watermark CN: it is accepted, not skipped
+			require.Nil(t, g.write(e, testFp, testLongRetention, 20, ent{"a", 10, true, `{"v":10}`}))
+			d = e.dump()
+			assert.Equal(t, float64(10), d[k[2]].Scores["a"])
+			assert.Contains(t, d[k[3]].Scores, "a")
+		})
+	}
+}
+
+func TestPurgeWatermarkNeverRegresses(t *testing.T) {
+	e := newScriptEnv(t)
+	g := entityGroups[0]
+	k := g.keys(e)
+	e.zadd(k[4], 20, "n")
+	require.Nil(t, g.write(e, testFp, testLongRetention, 5, ent{"n", 5, false, `{}`}))
+	// the active write cleared the watermark; seed it again together with a lower-CN removal row
+	e.zadd(k[4], 20, "n")
+	e.zadd(k[3], testNow, "n")
+	require.Nil(t, e.purgeEntities(k, 0, false))
+	assert.Equal(t, float64(20), e.dump()[k[4]].Scores["n"], "the watermark must not be lowered by a lower CN row")
+}
+
+func TestPurgeWatermarkDoesNotSuppressRetainedTombstones(t *testing.T) {
+	e := newScriptEnv(t)
+	g := entityGroups[0]
+	seedPurged(t, e, g, "purged", 3)
+	require.Nil(t, g.write(e, testFp, testLongRetention, 50,
+		ent{"hi", 50, true, `{}`}, ent{"lo", 2, true, `{}`}))
+	k := g.keys(e)
+	before := e.dump()[k[3]].Scores
+	require.Contains(t, before, "hi", "the retained tombstone exists before the replay")
+	require.Contains(t, before, "lo", "the retained tombstone exists before the replay")
+	require.NotZero(t, before["hi"])
+	require.NotZero(t, before["lo"])
+
+	require.Nil(t, g.write(e, testFp, testLongRetention, 50, ent{"hi", 50, true, `{}`}, ent{"lo", 2, true, `{}`}))
+	after := e.dump()
+	assert.Equal(t, before["hi"], after[k[3]].Scores["hi"])
+	assert.Equal(t, before["lo"], after[k[3]].Scores["lo"])
+	assert.Equal(t, float64(3), after[k[4]].Scores["purged"])
+
+	// a never-seen name below another name's watermark is not suppressed: the watermark is per name
+	require.Nil(t, g.write(e, testFp, testLongRetention, 50, ent{"fresh", 2, true, `{}`}))
+	fresh := e.dump()
+	assert.Contains(t, fresh[k[3]].Scores, "fresh", "a name without its own watermark must be tombstoned")
+	assert.Equal(t, float64(2), fresh[k[2]].Scores["fresh"])
+}
+
+func TestPurgeWrongTypeWritesNothing(t *testing.T) {
+	for _, g := range entityGroups {
+		for idx, label := range map[int]string{1: "data", 2: "index", 3: "removed", 4: "purged"} {
+			t.Run(g.name+" "+label, func(t *testing.T) {
+				e := newScriptEnv(t)
+				seedPurged(t, e, g, "n", 4)
+				require.Nil(t, g.write(e, testFp, testLongRetention, 9, ent{"m", 9, true, `{}`}))
+				k := g.keys(e)
+				require.Nil(t, e.client.Eval(`redis.call('DEL', KEYS[1]) redis.call('SET', KEYS[1], 'x') return 1`, []string{k[idx]}))
+				before := e.dumpAll()
+				err := e.purgeEntities(k, 0, true)
+				require.NotNil(t, err)
+				assert.True(t, ErrorHasMarker(err, DataWrongTypeMarker), err.Error())
+				assert.Equal(t, before, e.dumpAll(), "a refused purge writes nothing")
+			})
+		}
+	}
+}
+
+func TestPurgeMissingChangeNumberWritesNothing(t *testing.T) {
+	for _, g := range entityGroups {
+		for label, setup := range map[string]func(e *scriptEnv, k []string){
+			"no index entry": func(e *scriptEnv, k []string) {
+				require.Nil(e.t, e.client.Eval(`redis.call('ZREM', KEYS[1], 'bad') return 1`, []string{k[2]}))
+			},
+			"nonnumeric cn": func(e *scriptEnv, k []string) {
+				require.Nil(e.t, e.client.Eval(`redis.call('ZADD', KEYS[1], '1.5', 'bad') return 1`, []string{k[2]}))
+			},
+		} {
+			for _, fingerprint := range []string{"present", "absent"} {
+				t.Run(g.name+" "+label+" fingerprint "+fingerprint, func(t *testing.T) {
+					e := newScriptEnv(t)
+					k := g.keys(e)
+					require.Nil(t, g.write(e, testFp, testLongRetention, 9, ent{"good", 8, true, `{}`}, ent{"bad", 9, true, `{}`}))
+					setup(e, k)
+					if fingerprint == "absent" {
+						// a refused purge must not claim the environment by writing the fingerprint
+						require.Nil(t, e.client.Eval(`redis.call('HDEL', KEYS[1], 'fingerprint') return 1`, []string{k[0]}))
+					}
+					before := e.dumpAll()
+					err := e.purgeEntities(k, 0, true)
+					require.NotNil(t, err)
+					assert.True(t, ErrorHasMarker(err, PurgeInvalidMarker), err.Error())
+					assert.Equal(t, before, e.dumpAll(), "no fingerprint, watermark, delete or count write")
+				})
+			}
+		}
+	}
+}
+
+func TestInlinePurgeMissingChangeNumberWritesNothing(t *testing.T) {
+	for _, g := range entityGroups {
+		for label, setup := range map[string]func(e *scriptEnv, k []string){
+			"no index entry": func(e *scriptEnv, k []string) {
+				require.Nil(e.t, e.client.Eval(`redis.call('ZREM', KEYS[1], 'bad') return 1`, []string{k[2]}))
+			},
+			"nonnumeric cn": func(e *scriptEnv, k []string) {
+				require.Nil(e.t, e.client.Eval(`redis.call('ZADD', KEYS[1], '1.5', 'bad') return 1`, []string{k[2]}))
+			},
+		} {
+			t.Run(g.name+" "+label, func(t *testing.T) {
+				e := newScriptEnv(t)
+				k := g.keys(e)
+				require.Nil(t, g.write(e, testFp, testLongRetention, 9, ent{"good", 8, true, `{}`}, ent{"bad", 9, true, `{}`}))
+				setup(e, k)
+
+				require.Nil(t, g.write(e, testFp, 0, 12, ent{"new", 12, false, `{"v":12}`}))
+				d := e.dump()
+				assert.Equal(t, float64(12), d[k[2]].Scores["new"], "the entity write still applies")
+				assert.Contains(t, d[k[3]].Scores, "bad", "the invalid row is left untouched")
+				assert.Contains(t, d[k[1]].Fields, "bad")
+				assert.NotContains(t, d[k[4]].Scores, "bad")
+				assert.Equal(t, float64(8), d[k[4]].Scores["good"], "later rows still expire")
+			})
+		}
+	}
+}
+
+func TestInlineExpiryPagesPastInvalidPrefix(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e := newScriptEnv(t)
+			k := g.keys(e)
+			require.Nil(t, g.write(e, testFp, testLongRetention, 8, ent{"good", 8, true, `{}`}))
+			require.Nil(t, e.client.Eval(`
+				redis.call('ZADD', KEYS[1], 2, 'good')
+				for i = 1, 100 do redis.call('ZADD', KEYS[1], 1, string.format('bad%03d', i)) end
+				return 1`, []string{k[3]}))
+
+			require.Nil(t, g.write(e, testFp, 0, 12, ent{"new", 12, false, `{"v":12}`}))
+			d := e.dump()
+			assert.Equal(t, float64(12), d[k[2]].Scores["new"], "the entity write still applies")
+			assert.Equal(t, float64(8), d[k[4]].Scores["good"], "the valid row behind 100 invalid rows is watermarked")
+			assert.NotContains(t, d[k[3]].Scores, "good", "and removed from the removal clock")
+			assert.NotContains(t, d[k[1]].Fields, "good")
+			assert.NotContains(t, d[k[2]].Scores, "good")
+			assert.Len(t, d[k[3]].Scores, 100, "every invalid row is left untouched")
+		})
+	}
+
+	for _, g := range entityGroups {
+		for _, tc := range []struct {
+			name        string
+			invalidRows int
+			wantPurged  bool
+		}{
+			{name: "valid row at the 1000-row cap", invalidRows: 999, wantPurged: true},
+			{name: "valid row beyond the 1000-row cap", invalidRows: 1000, wantPurged: false},
+		} {
+			t.Run(g.name+" "+tc.name, func(t *testing.T) {
+				e := newScriptEnv(t)
+				k := g.keys(e)
+				require.Nil(t, g.write(e, testFp, testLongRetention, 8, ent{"good", 8, true, `{}`}))
+				require.Nil(t, e.client.Eval(`
+					redis.call('ZADD', KEYS[1], 2, 'good')
+					for i = 1, tonumber(ARGV[1]) do redis.call('ZADD', KEYS[1], 1, string.format('bad%04d', i)) end
+					return 1`, []string{k[3]}, tc.invalidRows))
+				want := e.dumpWithoutClock()
+
+				require.Nil(t, g.write(e, testFp, 0, 8, ent{"new", 12, false, `{"v":12}`}))
+
+				want[k[1]].Fields["new"] = `{"v":12}`
+				want[k[2]].Scores["new"] = 12
+				if tc.wantPurged {
+					delete(want[k[1]].Fields, "good")
+					delete(want[k[2]].Scores, "good")
+					delete(want[k[3]].Scores, "good")
+					want[k[4]] = dumped{Type: "zset", Scores: map[string]float64{"good": 8}}
+				}
+				assert.Equal(t, want, e.dumpWithoutClock(), "only the entity write and expected in-cap valid-row purge mutate state")
+
+				d := e.dump()
+				remaining := tc.invalidRows
+				if !tc.wantPurged {
+					remaining++
+					assert.Contains(t, d[k[1]].Fields, "good", "the valid row beyond the cap keeps its data")
+					assert.Equal(t, float64(8), d[k[2]].Scores["good"], "and its index entry")
+					assert.Contains(t, d[k[3]].Scores, "good", "and its removal entry")
+					assert.NotContains(t, d[k[4]].Scores, "good", "and has no watermark")
+				}
+				assert.Len(t, d[k[3]].Scores, remaining, "every invalid row and any beyond-cap valid row remain")
+			})
+		}
+	}
+}
+
+func TestPurgeEntityModeKeyLayouts(t *testing.T) {
+	e := newScriptEnv(t)
+	g := entityGroups[0]
+	k := g.keys(e)
+
+	seed := func(name string) {
+		require.Nil(t, g.write(e, testFp, testLongRetention, 5, ent{name, 5, true, `{}`}))
+	}
+	seed("n")
+	require.Nil(t, e.purgeEntities(k, 0, false))
+	d := e.dump()
+	assert.Equal(t, "zset", d[k[4]].Type, "the purged key stays a sorted set without a count key")
+	assert.Equal(t, float64(5), d[k[4]].Scores["n"])
+	assert.NotContains(t, d, e.keys.PurgeLast())
+	assertPurged(t, e, g, "n", 5)
+
+	seed("m")
+	require.Nil(t, e.purgeEntities(k, 0, true))
+	assert.Equal(t, "1", e.dump()[e.keys.PurgeLast()].Str, "the count goes to KEYS[6] with a count key")
+	assertPurged(t, e, g, "m", 5)
+
+	before := e.dumpAll()
+	for _, bad := range [][]string{k[:4], append(slices.Clone(k), "x", "y")} {
+		err := e.client.Eval(PurgeScript, e.fenceKeys(bad), fenceArgs([]interface{}{testFp, int64(0), int64(100), int64(1)}))
+		require.NotNil(t, err)
+		assert.True(t, ErrorHasMarker(err, BadArgsMarker), err.Error())
+	}
+	assert.Equal(t, before, e.dumpAll())
+}
+
+func TestPurgeSegmentModeKeyLayouts(t *testing.T) {
+	for _, withCount := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with count %t", withCount), func(t *testing.T) {
+			e := newScriptEnv(t)
+			k := e.keys.SegmentKeys("s")
+			require.Nil(t, e.segmentWithRetention(testFp, testLongRetention, "s", 5,
+				[]segKey{{"stay", 1}}, []segKey{{"old", 2}, {"retained", 3}}))
+			e.zadd(k[3], 1, "old")
+			e.zadd(k[3], int64(e.redisNowMs()+60000), "retained")
+			want := e.dumpWithoutClock()
+
+			keys := slices.Clone(k)
+			if withCount {
+				keys = append(keys, e.keys.PurgeLast())
+			}
+			require.Nil(t, e.client.Eval(PurgeScript, e.fenceKeys(keys),
+				fenceArgs([]interface{}{testFp, int64(0), int64(100), int64(0)})))
+
+			delete(want[k[2]].Scores, "old")
+			delete(want[k[3]].Scores, "old")
+			if withCount {
+				want[e.keys.PurgeLast()] = dumped{Type: "string", Str: "1"}
+			}
+			after := e.dumpWithoutClock()
+			assert.Equal(t, want, after, "segment purge removes only the expired tombstone and optional count")
+			assert.Equal(t, map[string]float64{"stay": 1}, after[k[1]].Scores, "active segment keys are untouched")
+			assert.Equal(t, map[string]float64{"retained": 3}, after[k[2]].Scores)
+			assert.NotContains(t, after, e.keys.FlagPurged(), "segment mode introduces no entity watermark")
+		})
+	}
+}
+
+// redisNowMs returns the Redis server clock in milliseconds, the clock every script stamps removals with
+func (e *scriptEnv) redisNowMs() float64 {
+	e.t.Helper()
+	err := e.client.Eval(`local t = redis.call('TIME') return redis.error_reply(string.format('%d', t[1] * 1000 + math.floor(t[2] / 1000)))`, nil)
+	require.NotNil(e.t, err)
+	v, perr := strconv.ParseFloat(payload(err), 64)
+	require.Nil(e.t, perr, payload(err))
+	return v
 }
