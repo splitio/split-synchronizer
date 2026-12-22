@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -71,9 +70,6 @@ func (c *ProxyObservabilityController) observability(ctx *gin.Context) {
 	if c.redisState != nil {
 		snapshot := c.redisState.Snapshot()
 		code := snapshot.ErrorCode
-		if code == "" && snapshot.Status.LastError != "" {
-			code = inferRedisErrorCode(snapshot.Status.LastError)
-		}
 		status := snapshot.Status
 		status.LastError = redisErrorText(code)
 		if status.MaxmemoryPolicyState == "" {
@@ -115,23 +111,6 @@ var redisErrorTexts = map[string]string{
 
 func redisErrorText(code string) string {
 	return redisErrorTexts[code]
-}
-
-// inferRedisErrorCode is only a compatibility boundary for older reporter implementations. It never exposes raw text.
-func inferRedisErrorCode(raw string) string {
-	lower := strings.ToLower(raw)
-	switch {
-	case strings.Contains(lower, "dial "), strings.Contains(lower, "connection refused"), strings.Contains(lower, "timeout"), strings.Contains(lower, "eof"):
-		return "redis_unavailable"
-	case strings.Contains(lower, "readonly"):
-		return "redis_read_only"
-	case strings.Contains(lower, "foreign fingerprint"), strings.Contains(lower, "environment"):
-		return "environment_mismatch"
-	case strings.Contains(lower, "starting the writer"), strings.Contains(lower, "creating the redis state writer"):
-		return "writer_start_failed"
-	default:
-		return "writer_unhealthy"
-	}
 }
 
 // NewObservabilityController constructs and returns the appropriate struct dependeing on whether the app is split-proxy or split-sync

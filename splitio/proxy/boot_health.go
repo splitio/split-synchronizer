@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -12,8 +13,9 @@ import (
 
 // proxyHealth is the proxy-only deployment probe state. Stopping is sticky and wins over every late completion.
 type proxyHealth struct {
-	ready    atomic.Bool
-	stopping atomic.Bool
+	ready     atomic.Bool
+	stopping  atomic.Bool
+	lifecycle sync.Mutex
 }
 
 func (h *proxyHealth) Ready() bool {
@@ -28,6 +30,8 @@ func (h *proxyHealth) setReady() {
 
 func (h *proxyHealth) stop() {
 	if h != nil {
+		h.lifecycle.Lock()
+		defer h.lifecycle.Unlock()
 		h.stopping.Store(true)
 		h.ready.Store(false)
 	}
@@ -35,6 +39,20 @@ func (h *proxyHealth) stop() {
 
 func (h *proxyHealth) canCompleteInitialSync() bool {
 	return h != nil && !h.stopping.Load()
+}
+
+// completeInitialSync makes the callback's gate and monitor transitions atomic with respect to shutdown.
+func (h *proxyHealth) completeInitialSync(complete func()) bool {
+	if h == nil {
+		return false
+	}
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if h.stopping.Load() {
+		return false
+	}
+	complete()
+	return true
 }
 
 // sdkAcceptListener publishes readiness only when net/http has entered its accept loop.

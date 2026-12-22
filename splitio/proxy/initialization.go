@@ -365,34 +365,33 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	before := time.Now()
 	var initialRetry *initialSyncRetry
 	err, initialRetry = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
-		if !bootAdminServer.health.canCompleteInitialSync() {
-			return
-		}
-		bootReport.MarkInitialSyncComplete()
-		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
-		logger.Info("Synchronizer tasks started")
-		// Opens the writer gate. In lease mode the writer's own Start resync runs against the populated source, because the
-		// gate opens before any acquire, so no second resync is scheduled (D11).
-		redisGate.open()
-		appMonitor.Start()
-		servicesMonitor.Start()
-		flagSetsAfterSanitize, _ := flagsets.SanitizeMany(cfg.FlagSetsFilter)
-		workers.TelemetryRecorder.SynchronizeConfig(
-			telemetry.InitConfig{
-				AdvancedConfig: *advanced,
-				TaskPeriods: conf.TaskPeriods{
-					SplitSync:     int(cfg.Sync.SplitRefreshRateMs / 1000),
-					SegmentSync:   int(cfg.Sync.SegmentRefreshRateMs / 1000),
-					TelemetrySync: int(cfg.Sync.Advanced.InternalMetricsRateMs / 1000),
+		bootAdminServer.health.completeInitialSync(func() {
+			bootReport.MarkInitialSyncComplete()
+			liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
+			logger.Info("Synchronizer tasks started")
+			// Opens the writer gate. In lease mode the writer's own Start resync runs against the populated source, because the
+			// gate opens before any acquire, so no second resync is scheduled (D11).
+			redisGate.open()
+			appMonitor.Start()
+			servicesMonitor.Start()
+			flagSetsAfterSanitize, _ := flagsets.SanitizeMany(cfg.FlagSetsFilter)
+			workers.TelemetryRecorder.SynchronizeConfig(
+				telemetry.InitConfig{
+					AdvancedConfig: *advanced,
+					TaskPeriods: conf.TaskPeriods{
+						SplitSync:     int(cfg.Sync.SplitRefreshRateMs / 1000),
+						SegmentSync:   int(cfg.Sync.SegmentRefreshRateMs / 1000),
+						TelemetrySync: int(cfg.Sync.Advanced.InternalMetricsRateMs / 1000),
+					},
+					ListenerEnabled: cfg.Integrations.ImpressionListener.Endpoint != "",
+					FlagSetsTotal:   int64(len(cfg.FlagSetsFilter)),
+					FlagSetsInvalid: int64(len(cfg.FlagSetsFilter) - len(flagSetsAfterSanitize)),
 				},
-				ListenerEnabled: cfg.Integrations.ImpressionListener.Endpoint != "",
-				FlagSetsTotal:   int64(len(cfg.FlagSetsFilter)),
-				FlagSetsInvalid: int64(len(cfg.FlagSetsFilter) - len(flagSetsAfterSanitize)),
-			},
-			time.Since(before).Milliseconds(),
-			map[string]int64{cfg.Apikey: 1},
-			nil,
-		)
+				time.Since(before).Milliseconds(),
+				map[string]int64{cfg.Apikey: 1},
+				nil,
+			)
+		})
 	})
 	switch err {
 	case errRetrying:
@@ -491,23 +490,24 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 
 	proxyAPI := New(proxyOptions)
-	sdkServeResult, err := serveProxySDK(proxyAPI, bootAdminServer.health, func() { bootAdminServer.promote(adminServer.Handler()) })
+	sdkServeResult, err := serveProxySDK(proxyAPI, bootAdminServer.health, func() {
+		if initialRetry != nil {
+			rtm.SetShutdownHook(func() {
+				bootAdminServer.health.stop()
+				initialRetry.Stop()
+			})
+		} else {
+			rtm.SetShutdownHook(bootAdminServer.health.stop)
+		}
+		rtm.RegisterShutdownHandler()
+		bootAdminServer.promote(adminServer.Handler())
+	})
 	if err != nil {
 		return err
 	}
-	if initialRetry != nil {
-		rtm.SetShutdownHook(func() {
-			bootAdminServer.health.stop()
-			initialRetry.Stop()
-		})
-		if bootAdminServer.health.canCompleteInitialSync() {
-			initialRetry.Start()
-		}
-	} else {
-		rtm.SetShutdownHook(bootAdminServer.health.stop)
+	if initialRetry != nil && bootAdminServer.health.canCompleteInitialSync() {
+		initialRetry.Start()
 	}
-
-	rtm.RegisterShutdownHandler()
 	// Past this point the process serves until shutdown, so the restored boot DB is kept.
 	keepBootDB = true
 	shutdownDone := make(chan struct{})

@@ -43,6 +43,8 @@ type RuntimeImpl struct {
 	appMonitor         application.MonitorIterface
 	servicesMonitor    services.MonitorIterface
 	shutdownHook       func()
+	shutdownHookMtx    stdsync.Mutex
+	shutdownStarted    bool
 	shutdownTransition stdsync.Once
 	shutdownOnce       stdsync.Once
 }
@@ -76,17 +78,24 @@ func NewRuntime(
 
 // SetShutdownHook installs the proxy's first shutdown action without changing the Runtime interface.
 func (r *RuntimeImpl) SetShutdownHook(hook func()) {
-	if r.proxy {
-		r.shutdownHook = hook
+	if !r.proxy {
+		return
+	}
+	r.shutdownHookMtx.Lock()
+	defer r.shutdownHookMtx.Unlock()
+	r.shutdownHook = hook
+	if r.shutdownStarted && hook != nil {
+		r.shutdownTransition.Do(hook)
 	}
 }
 
 func (r *RuntimeImpl) beginShutdown() {
-	r.shutdownTransition.Do(func() {
-		if r.shutdownHook != nil {
-			r.shutdownHook()
-		}
-	})
+	r.shutdownHookMtx.Lock()
+	defer r.shutdownHookMtx.Unlock()
+	r.shutdownStarted = true
+	if r.shutdownHook != nil {
+		r.shutdownTransition.Do(r.shutdownHook)
+	}
 }
 
 // RegisterShutdownHandler installs a shutdown handler that will be triggered when a SIGTERM/SIGQUIT/SIGINT is received

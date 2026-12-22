@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-toolkit/v5/logging"
+	adminControllers "github.com/splitio/split-synchronizer/v5/splitio/admin/controllers"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,6 +69,111 @@ func TestProxyHealthStopIsSticky(t *testing.T) {
 	assert.False(t, health.Ready())
 	health.setReady()
 	assert.False(t, health.Ready(), "a late sync or accept cannot resurrect readiness")
+}
+
+func TestProxyGracefulShutdownDuringHookInstallationClearsReadiness(t *testing.T) {
+	for _, mode := range []string{"online", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			manager := &blockingSyncManager{entered: make(chan struct{}), release: make(chan struct{})}
+			runtime := common.NewRuntime(true, manager, logging.NewLogger(nil), "test", nil, nil, newStaticAppMonitor(), newStaticServicesMonitor())
+			health := &proxyHealth{}
+			health.setReady()
+			router := gin.New()
+			adminControllers.NewShutdownController(runtime).Register(router.Group("/shutdown"))
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/shutdown/stop/graceful", nil)
+			responseDone := make(chan struct{})
+			go func() {
+				router.ServeHTTP(response, request)
+				close(responseDone)
+			}()
+
+			select {
+			case <-manager.entered:
+			case <-time.After(time.Second):
+				t.Fatal("graceful shutdown did not reach manager cleanup")
+			}
+			// The old startup order promoted this handler before installing the hook. Installing during an early
+			// graceful stop must still clear readiness and must synchronize access to the hook.
+			runtime.SetShutdownHook(health.stop)
+			assert.False(t, health.Ready(), "the early graceful stop must not miss readiness clearing")
+			close(manager.release)
+			select {
+			case <-responseDone:
+			case <-time.After(time.Second):
+				t.Fatal("graceful shutdown response did not finish")
+			}
+			assert.Equal(t, http.StatusOK, response.Code)
+		})
+	}
+}
+
+type initialSyncCompleter interface {
+	completeInitialSync(func()) bool
+}
+
+// runInitialSyncCallback keeps the regression runnable against the original head, which used a separate check.
+func runInitialSyncCallback(health *proxyHealth, callback func()) bool {
+	if completer, ok := interface{}(health).(initialSyncCompleter); ok {
+		return completer.completeInitialSync(callback)
+	}
+	if !health.canCompleteInitialSync() {
+		return false
+	}
+	callback()
+	return true
+}
+
+func TestProxyInitialSyncCompletionIsAtomicWithStop(t *testing.T) {
+	health := &proxyHealth{}
+	gate := newSourceGate(false)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	completed := make(chan bool, 1)
+	var monitorStarts atomic.Int64
+	go func() {
+		completed <- runInitialSyncCallback(health, func() {
+			close(entered)
+			<-release
+			gate.open()
+			monitorStarts.Add(1)
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("initial sync callback did not start")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		health.stop()
+		close(stopDone)
+	}()
+	stopReturnedBeforeCallback := false
+	select {
+	case <-stopDone:
+		stopReturnedBeforeCallback = true
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	assert.True(t, <-completed)
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the initial sync callback")
+	}
+	assert.False(t, stopReturnedBeforeCallback, "shutdown must wait for an in-flight gate and monitor transition")
+	assert.True(t, gate.isOpen())
+	assert.Equal(t, int64(1), monitorStarts.Load())
+
+	lateGate := newSourceGate(false)
+	assert.False(t, runInitialSyncCallback(health, func() {
+		lateGate.open()
+		monitorStarts.Add(1)
+	}), "a callback after stop must be rejected")
+	assert.False(t, lateGate.isOpen(), "a late callback must not open the writer gate")
+	assert.Equal(t, int64(1), monitorStarts.Load(), "a late callback must not restart monitors")
 }
 
 func TestProxySDKServeExitClearsReadiness(t *testing.T) {

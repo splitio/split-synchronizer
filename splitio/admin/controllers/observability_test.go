@@ -333,8 +333,8 @@ func TestProxyObservabilityIncludesRedisState(t *testing.T) {
 	if state["lagMs"] != float64(42) {
 		t.Errorf("redisState.lagMs should be 42. Actual %v", state["lagMs"])
 	}
-	if state["errorCode"] != "redis_unavailable" || state["lastError"] != "Redis is unavailable" {
-		t.Errorf("redisState error must use the safe fixed mapping. Actual %v", state)
+	if state["errorCode"] != nil || state["lastError"] != "" {
+		t.Errorf("informational lastError must not fabricate an error code. Actual %v", state)
 	}
 	if _, ok := state["role"]; !ok {
 		t.Errorf("redisState.role is missing. Actual %v", state)
@@ -453,6 +453,39 @@ type fixedErrorReporter struct{ code string }
 func (f *fixedErrorReporter) Status() redisstate.Status { return redisstate.Status{} }
 func (f *fixedErrorReporter) Snapshot() redisstate.StateSnapshot {
 	return redisstate.StateSnapshot{Status: redisstate.Status{LastError: "raw hostname pid 192.0.2.10:6379"}, Role: "fault", ErrorCode: f.code}
+}
+
+type wireRedisStateReporter struct{ snapshot redisstate.StateSnapshot }
+
+func (r *wireRedisStateReporter) Status() redisstate.Status { return r.snapshot.Status }
+func (r *wireRedisStateReporter) Snapshot() redisstate.StateSnapshot {
+	return r.snapshot
+}
+
+func TestProxyObservabilityEmptyErrorCodeIgnoresInformationalLastError(t *testing.T) {
+	for _, tc := range []struct {
+		role      string
+		lastError string
+	}{
+		{role: "waiting", lastError: "not writer: waiting for the initial sync"},
+		{role: "standby", lastError: "not writer: another proxy holds the lease"},
+		{role: "stopped", lastError: "the redis writer stopped normally"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			reporter := &wireRedisStateReporter{snapshot: redisstate.StateSnapshot{
+				Role:      tc.role,
+				ErrorCode: "",
+				Status:    redisstate.Status{Healthy: true, LastError: tc.lastError},
+			}}
+			state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
+			if state["role"] != tc.role {
+				t.Errorf("role = %v, want %s", state["role"], tc.role)
+			}
+			if state["errorCode"] != nil || state["lastError"] != "" {
+				t.Errorf("empty explicit error code must produce null code and empty text. Actual %v", state)
+			}
+		})
+	}
 }
 
 func TestProxyObservabilityWithoutBootReportUnchanged(t *testing.T) {

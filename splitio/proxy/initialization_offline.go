@@ -335,12 +335,14 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		Overrides:                   flagOverrides,
 		OverridesStamp:              overridesStamp,
 	})
-	sdkServeResult, err := serveProxySDK(proxyAPI, bootAdminServer.health, func() { bootAdminServer.promote(adminServer.Handler()) })
+	sdkServeResult, err := serveProxySDK(proxyAPI, bootAdminServer.health, func() {
+		rtm.SetShutdownHook(bootAdminServer.health.stop)
+		rtm.RegisterShutdownHandler()
+		bootAdminServer.promote(adminServer.Handler())
+	})
 	if err != nil {
 		return err
 	}
-	rtm.SetShutdownHook(bootAdminServer.health.stop)
-	rtm.RegisterShutdownHandler()
 	keepBootDB = true
 	shutdownDone := make(chan struct{})
 	go func() {
