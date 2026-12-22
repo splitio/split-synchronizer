@@ -279,7 +279,7 @@ func TestBeaconLogging(t *testing.T) {
 		}
 	})
 
-	t.Run("strict pin release failure logs one bounded internal cause", func(t *testing.T) {
+	t.Run("strict pin release failure logs one concrete error type", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 		pinReleaseErr := errors.New("pin release sentinel" + strings.Repeat("x", 2048))
 		fixture.runtime.pin.err = pinReleaseErr
@@ -295,15 +295,9 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 		logs := fixture.logs.String()
 		const stagingLogPrefix = "Error staging attributed beacon payload: "
-		require.Contains(t, logs, stagingLogPrefix)
-		_, loggedError, _ := strings.Cut(logs, stagingLogPrefix)
-		loggedError = strings.TrimSpace(loggedError)
-		stagingLine := stagingLogPrefix + loggedError
-		assert.LessOrEqual(t, len(stagingLine), len(stagingLogPrefix)+maxBeaconStageErrorLogRunes)
-		assert.Less(t, len(loggedError), len(pinReleaseErr.Error()))
-		assert.Contains(t, logs, "releasing attributed generation pin")
-		assert.Contains(t, logs, "pin release sentinel")
-		for _, marker := range []string{"secret", "sdk-metadata-marker", "entries-marker", "payload-marker", `{"token"`} {
+		assert.Equal(t, 1, strings.Count(logs, stagingLogPrefix))
+		assert.Contains(t, logs, stagingLogPrefix+"error_type=*fmt.wrapError")
+		for _, marker := range []string{"pin release sentinel", "releasing attributed generation pin", "secret", "sdk-metadata-marker", "entries-marker", "payload-marker", `{"token"`} {
 			assert.NotContains(t, logs, marker)
 		}
 	})

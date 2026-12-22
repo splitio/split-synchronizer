@@ -31,6 +31,7 @@ var (
 const (
 	attributedDiagnosticIdentifierBytes = 128
 	attributedDiagnosticBytes           = 1024
+	attributedRejectionSummaryInterval  = 100
 	attributedPanicStackBytes           = 4096
 	attributedPanicDiagnosticBytes      = attributedDiagnosticBytes + 1 + attributedPanicStackBytes
 )
@@ -188,13 +189,22 @@ type attributedQueueItem struct {
 	reservation *processQueueReservation
 }
 
+type attributedRejectionIdentity struct {
+	cellReference string
+	kind          AttributedKind
+	path          string
+	errorType     string
+}
+
 type attributedCellQueue struct {
-	recorder     AttributedRecorder
-	queue        chan attributedQueueItem
-	done         chan struct{}
-	active       AttributedCount
-	accounting   AttributedAccounting
-	reservations map[*processQueueReservation]struct{}
+	recorder             AttributedRecorder
+	queue                chan attributedQueueItem
+	done                 chan struct{}
+	active               AttributedCount
+	accounting           AttributedAccounting
+	reservations         map[*processQueueReservation]struct{}
+	lastRejection        *attributedRejectionIdentity
+	suppressedRejections int
 }
 
 // AttributedQueue owns one delivery goroutine and one bounded queue per configured cell.
@@ -321,6 +331,16 @@ func boundedAttributedDiagnostic(value string, maxBytes int) string {
 }
 
 func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue, item attributedQueueItem, err error) {
+	identity := attributedRejectionIdentity{}
+	if err != nil {
+		identity = attributedRejectionIdentity{
+			cellReference: boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
+			kind:          item.payload.Kind(),
+			path:          boundedAttributedDiagnostic(item.payload.Path(), attributedDiagnosticIdentifierBytes),
+			errorType:     fmt.Sprintf("%T", err),
+		}
+	}
+
 	q.mu.Lock()
 	if q.final {
 		q.mu.Unlock()
@@ -334,23 +354,38 @@ func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue
 	}
 	cell.active.Items--
 	cell.active.Bytes -= item.payload.Bytes()
+	suppressed := 0
 	if err != nil {
 		cell.accounting.Rejected.Items++
 		cell.accounting.Rejected.Bytes += item.payload.Bytes()
+		if cell.lastRejection != nil && *cell.lastRejection == identity {
+			cell.suppressedRejections++
+		} else {
+			cell.lastRejection = &identity
+			cell.suppressedRejections = 0
+		}
+		suppressed = cell.suppressedRejections
 	} else {
 		cell.accounting.Forwarded.Items++
 		cell.accounting.Forwarded.Bytes += item.payload.Bytes()
+		cell.lastRejection = nil
+		cell.suppressedRejections = 0
 	}
 	item.reservation.release()
 	delete(cell.reservations, item.reservation)
 	q.mu.Unlock()
-	if err != nil {
+	if err != nil && (suppressed == 0 || suppressed%attributedRejectionSummaryInterval == 0) {
+		summary := ""
+		if suppressed > 0 {
+			summary = fmt.Sprintf("suppressed=%d ", suppressed)
+		}
 		message := fmt.Sprintf(
-			"attributed recorder rejection cell=%q kind=%s path=%q error_type=%T",
-			boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
-			item.payload.Kind().String(),
-			boundedAttributedDiagnostic(item.payload.Path(), attributedDiagnosticIdentifierBytes),
-			err,
+			"attributed recorder rejection %scell=%q kind=%s path=%q error_type=%s",
+			summary,
+			identity.cellReference,
+			identity.kind.String(),
+			identity.path,
+			identity.errorType,
 		)
 		q.logger.Warning(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
 	}

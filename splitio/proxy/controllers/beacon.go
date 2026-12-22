@@ -19,10 +19,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 )
 
-const (
-	maxBeaconJSONDepth          = 64
-	maxBeaconStageErrorLogRunes = 256
-)
+const maxBeaconJSONDepth = 64
 
 var (
 	// ErrInvalidAttributedBeaconConfig reports incomplete strict beacon bounds or adapters.
@@ -435,7 +432,7 @@ func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRe
 		return
 	}
 	if logger != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		logger.Error("Error staging attributed beacon payload: ", fmt.Sprintf("%.*s", maxBeaconStageErrorLogRunes, err))
+		logger.Error(fmt.Sprintf("Error staging attributed beacon payload: error_type=%T", err))
 	}
 	ctx.AbortWithStatusJSON(http.StatusInternalServerError, unknownStageMessage)
 }

@@ -720,6 +720,117 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 	})
 }
 
+func TestAttributedQueueRejectionWarningSuppression(t *testing.T) {
+	logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+	rejectionCell := "cell-rejection-" + string([]byte{0xff}) + "\nforged-cell=true-" + strings.Repeat("c", 256)
+	path := "/events/bulk/" + string([]byte{0xff}) + "\nforged-path=true-" + strings.Repeat("p", 512)
+	rejectionErr := &attributedTestRejectionError{message: "rejection-secret-marker " + string([]byte{0xff}) + strings.Repeat("x", 4096)}
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits: AttributedQueueLimits{Items: 256, Bytes: 8192},
+		Recorders: map[string]AttributedRecorder{
+			rejectionCell: AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				return rejectionErr
+			}),
+		},
+		Logger: logs,
+	})
+	require.NoError(t, err)
+	queue.Start()
+	body := []byte("payload-body-marker")
+	for i := 0; i < 201; i++ {
+		payload, err := NewAttributedPayload(rejectionCell, AttributedEvents, path, dtos.Metadata{}, body, nil)
+		require.NoError(t, err)
+		require.NoError(t, queue.Stage(context.Background(), payload))
+	}
+	drainAttributedQueue(t, queue)
+
+	warnings := logs.WarningEntries()
+	require.Len(t, warnings, 3)
+	assert.NotContains(t, warnings[0], "suppressed=")
+	assert.Contains(t, warnings[1], "suppressed=100")
+	assert.Contains(t, warnings[2], "suppressed=200")
+	for _, warning := range warnings {
+		assert.LessOrEqual(t, len(warning), attributedDiagnosticBytes)
+		assert.True(t, utf8.ValidString(warning))
+		assert.Contains(t, warning, "kind=events")
+		assert.Contains(t, warning, "error_type=*tasks.attributedTestRejectionError")
+		assert.NotContains(t, warning, "\nforged-", "quoted identifiers cannot forge log lines")
+	}
+	for _, marker := range []string{"rejection-secret-marker", "payload-body-marker", string([]byte{0xff})} {
+		assert.NotContains(t, logs.String(), marker)
+	}
+	rejectedBytes := int64(201 * len(body))
+	assert.Equal(t, AttributedAccounting{
+		Accepted: AttributedCount{Items: 201, Bytes: rejectedBytes},
+		Rejected: AttributedCount{Items: 201, Bytes: rejectedBytes},
+	}, queue.Accounting(rejectionCell))
+}
+
+func TestAttributedQueueChangedRejectionTypeLogsImmediately(t *testing.T) {
+	logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
+		Recorders: map[string]AttributedRecorder{
+			"cell-a": AttributedRecorderFunc(func(_ context.Context, payload AttributedPayload) error {
+				if string(payload.Body()) == "a" {
+					return &attributedTestRejectionError{message: "initial-secret-marker"}
+				}
+				return errors.New("changed-type-secret-marker")
+			}),
+		},
+		Logger: logs,
+	})
+	require.NoError(t, err)
+	queue.Start()
+	require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("a"), nil)))
+	require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("b"), nil)))
+	drainAttributedQueue(t, queue)
+
+	warnings := logs.WarningEntries()
+	require.Len(t, warnings, 2)
+	assert.Contains(t, warnings[0], "error_type=*tasks.attributedTestRejectionError")
+	assert.Contains(t, warnings[1], "error_type=*errors.errorString")
+	assert.NotContains(t, warnings[1], "suppressed=")
+	assert.NotContains(t, logs.String(), "initial-secret-marker")
+	assert.NotContains(t, logs.String(), "changed-type-secret-marker")
+	assert.Equal(t, AttributedCount{Items: 2, Bytes: 2}, queue.Accounting("cell-a").Rejected)
+}
+
+func TestAttributedQueueSuccessfulDeliveryRearmsRejectionWarning(t *testing.T) {
+	logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+	rejectionErr := &attributedTestRejectionError{message: "rejection-secret-marker"}
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits: AttributedQueueLimits{Items: 4, Bytes: 16},
+		Recorders: map[string]AttributedRecorder{
+			"cell-a": AttributedRecorderFunc(func(_ context.Context, payload AttributedPayload) error {
+				if string(payload.Body()) == "ok" {
+					return nil
+				}
+				return rejectionErr
+			}),
+		},
+		Logger: logs,
+	})
+	require.NoError(t, err)
+	queue.Start()
+	for _, body := range []string{"a", "b", "ok", "c"} {
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte(body), nil)))
+	}
+	drainAttributedQueue(t, queue)
+
+	warnings := logs.WarningEntries()
+	require.Len(t, warnings, 2)
+	assert.Contains(t, warnings[0], "error_type=*tasks.attributedTestRejectionError")
+	assert.Contains(t, warnings[1], "error_type=*tasks.attributedTestRejectionError")
+	assert.NotContains(t, warnings[1], "suppressed=")
+	assert.NotContains(t, logs.String(), "rejection-secret-marker")
+	assert.Equal(t, AttributedAccounting{
+		Accepted:  AttributedCount{Items: 4, Bytes: 5},
+		Forwarded: AttributedCount{Items: 1, Bytes: 2},
+		Rejected:  AttributedCount{Items: 3, Bytes: 3},
+	}, queue.Accounting("cell-a"))
+}
+
 func TestAttributedTestLoggerCapturesEveryLevel(t *testing.T) {
 	logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
 	levels := []struct {
