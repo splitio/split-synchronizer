@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -17,13 +19,17 @@ const (
 	maxGenerationManifestBytes = 16 << 20
 )
 
-// ErrLargeSegmentsRebuildRequired reports a manifest or commit that carries large segment cursors. Large segments have
-// no durable representation, so a generation that serves them must be rebuilt rather than restored.
+// ErrLargeSegmentsRebuildRequired reports a manifest or commit that carries large segment cursors before membership
+// rebuild. A rebuild-only cursor cannot replace durable generation identity.
 var ErrLargeSegmentsRebuildRequired = errors.New("large segments require a rebuild and cannot be persisted")
 
 // ErrGenerationManifestMissing reports that the database holds no generation manifest at all, as opposed to one that
 // is present but corrupt, unsupported or incomplete.
 var ErrGenerationManifestMissing = errors.New("generation manifest is missing")
+
+// ErrGenerationManifestDivergence reports an incomplete state-comparison input or a complete generation whose identity,
+// cursors or history differ from the expected durable state.
+var ErrGenerationManifestDivergence = errors.New("generation manifest state diverges")
 
 var (
 	generationManifestBucket = []byte("generation_manifest")
@@ -160,4 +166,94 @@ func ValidateGenerationManifestIdentity(manifest GenerationManifest, cellID, env
 		return errors.New("generation manifest flag sets do not match")
 	}
 	return nil
+}
+
+// ValidateGenerationManifestState verifies complete cell/environment/incarnation/generation identity, scoped cursors,
+// history, spec and completion. Flag-set order remains insignificant, matching ValidateGenerationManifestIdentity.
+func ValidateGenerationManifestState(manifest, expected GenerationManifest) error {
+	if !manifest.Complete || !expected.Complete {
+		return fmt.Errorf("%w: state comparison requires two complete manifests", ErrGenerationManifestDivergence)
+	}
+	matches := manifest.Schema == expected.Schema &&
+		manifest.CellID == expected.CellID &&
+		manifest.EnvironmentID == expected.EnvironmentID &&
+		manifest.EnvironmentHash == expected.EnvironmentHash &&
+		manifest.SpecVersion == expected.SpecVersion &&
+		sameFlagSets(manifest.FlagSets, expected.FlagSets) &&
+		manifest.Generation == expected.Generation &&
+		manifest.Incarnation == expected.Incarnation &&
+		manifest.HistoryFloor == expected.HistoryFloor &&
+		manifest.Cursors.Splits == expected.Cursors.Splits &&
+		manifest.Cursors.RuleBasedSegments == expected.Cursors.RuleBasedSegments &&
+		maps.Equal(manifest.Cursors.Segments, expected.Cursors.Segments) &&
+		maps.Equal(manifest.Cursors.LargeSegments, expected.Cursors.LargeSegments) &&
+		manifest.Complete == expected.Complete
+	if !matches {
+		return ErrGenerationManifestDivergence
+	}
+	return nil
+}
+
+// GenerationManifestEnvelope describes the complete enclosing byte allowance for a manifest write.
+type GenerationManifestEnvelope struct {
+	// MaxBytes is the complete enclosing byte allowance.
+	MaxBytes int64
+	// OtherBytes is the enclosing ownership outside the manifest and its cursor maps.
+	OtherBytes int64
+}
+
+// GenerationManifestRequiredBytes includes the serialized manifest, conservative cursor-map ownership and all other
+// enclosing bytes on the same explicit-byte basis.
+func GenerationManifestRequiredBytes(manifest GenerationManifest, otherBytes int64) (int64, error) {
+	if err := validateGenerationManifest(manifest); err != nil {
+		return 0, err
+	}
+	if otherBytes < 0 {
+		return 0, errors.New("generation manifest other enclosing bytes must not be negative")
+	}
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		return 0, fmt.Errorf("encoding generation manifest: %w", err)
+	}
+	required := int64(len(encoded))
+	if err := addManifestOwnershipBytes(&required, otherBytes); err != nil {
+		return 0, err
+	}
+	if err := addManifestOwnershipBytes(&required, 64); err != nil {
+		return 0, err
+	}
+	for name := range manifest.Cursors.Segments {
+		if err := addManifestOwnershipBytes(&required, int64(40+len(name))); err != nil {
+			return 0, err
+		}
+	}
+	for name := range manifest.Cursors.LargeSegments {
+		if err := addManifestOwnershipBytes(&required, int64(40+len(name))); err != nil {
+			return 0, err
+		}
+	}
+	return required, nil
+}
+
+func addManifestOwnershipBytes(total *int64, bytes int64) error {
+	if bytes < 0 || *total > math.MaxInt64-bytes {
+		return errors.New("generation manifest enclosing bytes overflow int64")
+	}
+	*total += bytes
+	return nil
+}
+
+// WriteGenerationManifestWithinEnvelope rejects infeasible state before creating a bucket or mutating durable data.
+func WriteGenerationManifestWithinEnvelope(tx *bolt.Tx, manifest GenerationManifest, envelope GenerationManifestEnvelope) error {
+	required, err := GenerationManifestRequiredBytes(manifest, envelope.OtherBytes)
+	if err != nil {
+		return err
+	}
+	if envelope.MaxBytes <= 0 {
+		return errors.New("generation manifest envelope must be positive")
+	}
+	if required > envelope.MaxBytes {
+		return fmt.Errorf("generation manifest enclosing requirement %d exceeds the %d byte limit", required, envelope.MaxBytes)
+	}
+	return WriteGenerationManifest(tx, manifest)
 }

@@ -150,6 +150,13 @@ func TestHistoryTombstoneAndRollbackReplay(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, previous, durable, "a rebuild-only large segment cursor must not replace durable identity")
 		require.NoError(t, db.Discard())
+
+		db, err = persistent.NewBoltWrapper(path, nil)
+		require.NoError(t, err)
+		durable, err = ReadGenerationManifest(db)
+		require.NoError(t, err)
+		assert.Equal(t, previous, durable, "rejected cursor must not replace durable identity after reopen")
+		require.NoError(t, db.Discard())
 	})
 
 }

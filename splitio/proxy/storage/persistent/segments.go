@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	bolt "go.etcd.io/bbolt"
@@ -530,6 +531,22 @@ func (c *SegmentChangesCollectionImpl) Names() []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+// NoChange returns an empty response without Bolt fetch or decode only when since equals the complete durable cursor.
+// The history floor, served-till cap and empty key semantics are evaluated from cursor metadata under the map lock.
+func (c *SegmentChangesCollectionImpl) NoChange(name string, since, historyFloor int64) (*dtos.SegmentChangesDTO, bool) {
+	if since < 0 || (historyFloor >= 0 && since < historyFloor) {
+		return nil, false
+	}
+	c.mutex.RLock()
+	cursor, exists := c.segmentsTill[name]
+	_, hasCap := c.servedTillCaps[name]
+	c.mutex.RUnlock()
+	if !exists || hasCap || since != cursor {
+		return nil, false
+	}
+	return &dtos.SegmentChangesDTO{Name: name, Since: since, Till: cursor, Added: []string{}, Removed: []string{}}, true
 }
 
 var _ SegmentChangesCollection = (*SegmentChangesCollectionImpl)(nil)

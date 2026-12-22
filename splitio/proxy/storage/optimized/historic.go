@@ -1,6 +1,7 @@
 package optimized
 
 import (
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -88,6 +89,79 @@ func cloneViews(views []FeatureView) []FeatureView {
 		cloned[idx] = views[idx].clone()
 	}
 	return cloned
+}
+
+// ErrHistoryTooOld reports a request below the retained history floor.
+var ErrHistoryTooOld = errors.New("requested cursor is below the history floor")
+
+// HistoryCursor records the complete upper cursor, retained floor and optional served-till cap of an immutable view.
+type HistoryCursor struct {
+	// Cursor is the complete upper cursor for the immutable view.
+	Cursor int64
+	// HistoryFloor is the oldest cursor retained by the view.
+	HistoryFloor int64
+	// ServedTillCap is the optional upper bound served to capped clients.
+	ServedTillCap int64
+	// HasServedTillCap reports whether ServedTillCap is active.
+	HasServedTillCap bool
+}
+
+// HistoryRead is a detached immutable history result.
+type HistoryRead struct {
+	// Views contains the detached feature changes visible to the reader.
+	Views []FeatureView
+	// Cursor is the immutable history's complete upper cursor.
+	Cursor int64
+	// Till is the exact upper cursor served by this read.
+	Till int64
+	// NoChange reports an eligible read with no changes after the requested cursor.
+	NoChange bool
+}
+
+// ImmutableHistory owns detached views and cursor metadata. It is safe for concurrent readers and has no mutators.
+type ImmutableHistory struct {
+	views  []FeatureView
+	cursor HistoryCursor
+}
+
+// NewImmutableHistory constructs an independent immutable history view.
+func NewImmutableHistory(views []FeatureView, cursor HistoryCursor) *ImmutableHistory {
+	cloned := cloneViews(views)
+	for idx := range cloned {
+		sort.Slice(cloned[idx].FlagSets, func(i, j int) bool { return cloned[idx].FlagSets[i].Name < cloned[idx].FlagSets[j].Name })
+	}
+	sort.Slice(cloned, func(i, j int) bool { return cloned[i].LastUpdated < cloned[j].LastUpdated })
+	return &ImmutableHistory{views: cloned, cursor: cursor}
+}
+
+// Read returns a detached history result. A poll at the exact upper cursor short-circuits before view filtering.
+// A lower served-till cap never suppresses changes between the requested cursor and the complete upper cursor.
+func (h *ImmutableHistory) Read(since int64, flagSets []string) (HistoryRead, error) {
+	if since < -1 {
+		return HistoryRead{}, errors.New("history cursor must be at least -1")
+	}
+	if since >= 0 && since < h.cursor.HistoryFloor {
+		return HistoryRead{}, ErrHistoryTooOld
+	}
+	if since >= 0 && since == h.cursor.Cursor {
+		return HistoryRead{Views: []FeatureView{}, Cursor: h.cursor.Cursor, Till: h.till(since, h.cursor.Cursor), NoChange: true}, nil
+	}
+	sets := slices.Clone(flagSets)
+	slices.Sort(sets)
+	start := sort.Search(len(h.views), func(i int) bool { return h.views[i].LastUpdated > since })
+	views := copyAndFilter(h.views[start:], sets, since)
+	till := max(since, h.cursor.Cursor)
+	for idx := range views {
+		till = max(till, views[idx].LastUpdated)
+	}
+	return HistoryRead{Views: views, Cursor: h.cursor.Cursor, Till: h.till(since, till)}, nil
+}
+
+func (h *ImmutableHistory) till(since, till int64) int64 {
+	if h.cursor.HasServedTillCap && till > h.cursor.ServedTillCap {
+		return max(since, h.cursor.ServedTillCap)
+	}
+	return till
 }
 
 // public interface ends here

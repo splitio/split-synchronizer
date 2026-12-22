@@ -1,13 +1,20 @@
 package optimized
 
 import (
+	"errors"
 	"math/rand"
+	"path/filepath"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-toolkit/v5/logging"
+	bolt "go.etcd.io/bbolt"
 
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -251,6 +258,124 @@ func TestHistoricReplaceHistorySortsAndDetachesViews(t *testing.T) {
 	withLongerName[0].Name += "-with-additional-name-data"
 	historic.ReplaceHistory(withLongerName)
 	assert.Greater(t, historic.SizeBytes(), initialSize)
+}
+
+type historyReadCountingDB struct {
+	persistent.DBWrapper
+	views atomic.Int64
+}
+
+func (d *historyReadCountingDB) View(fn func(*bolt.Tx) error) error {
+	d.views.Add(1)
+	return d.DBWrapper.View(fn)
+}
+
+func TestImmutableHistoryReadAndNoChangeShortCircuit(t *testing.T) {
+	views := []FeatureView{
+		{Name: "flag", Active: true, LastUpdated: 20, TrafficTypeName: "user", FlagSets: []FlagSetView{{Name: "set-z", Active: true, LastUpdated: 20}, {Name: "set-a", Active: true, LastUpdated: 20}}},
+		{Name: "older", Active: true, LastUpdated: 12, TrafficTypeName: "user", FlagSets: []FlagSetView{{Name: "set-b", Active: true, LastUpdated: 12}}},
+	}
+	history := NewImmutableHistory(views, HistoryCursor{Cursor: 20, HistoryFloor: 10, ServedTillCap: 15, HasServedTillCap: true})
+	legacy := NewHistoricSplitChanges(2)
+	legacy.ReplaceHistory(history.views)
+	views[0].FlagSets[0].Name = "mutated-source"
+
+	sets := []string{"set-b", "set-a"}
+	unchanged, err := history.Read(20, sets)
+	if err != nil {
+		t.Fatalf("reading unchanged history: %v", err)
+	}
+	if !unchanged.NoChange || unchanged.Till != 20 || unchanged.Cursor != 20 || len(unchanged.Views) != 0 {
+		t.Fatalf("unexpected unchanged result: %+v", unchanged)
+	}
+	if sets[0] != "set-b" || sets[1] != "set-a" {
+		t.Fatalf("read mutated caller flag sets: %v", sets)
+	}
+	if _, err := history.Read(9, nil); !errors.Is(err, ErrHistoryTooOld) {
+		t.Fatalf("old history error = %v, want ErrHistoryTooOld", err)
+	}
+	parity, err := history.Read(12, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, legacy.GetUpdatedSince(12, nil), parity.Views, "immutable history must exclude entries at the requested cursor")
+	capped, err := history.Read(15, []string{"set-a", "set-z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capped.NoChange || capped.Till != 15 || len(capped.Views) != 1 || capped.Views[0].Name != "flag" {
+		t.Fatalf("capped read skipped required changes: %+v", capped)
+	}
+	capped.Views[0].FlagSets[0].Name = "escaped"
+	again, err := history.Read(15, []string{"set-a", "set-z"})
+	if err != nil || again.Views[0].FlagSets[0].Name != "set-a" {
+		t.Fatalf("history returned mutable views: %+v, %v", again, err)
+	}
+
+	base, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "history.db"), &bolt.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = base.Discard() }()
+	counting := &historyReadCountingDB{DBWrapper: base}
+	segments := persistent.NewSegmentChangesCollection(counting, logging.NewLogger(nil))
+	if err := segments.Restore(persistent.SegmentChangesItem{
+		Name: "segment", ChangeNumber: 20,
+		Keys: map[string]persistent.SegmentKey{"key-a": {Name: "key-a", ChangeNumber: 20}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cap := int64(15)
+	if err := segments.Restore(persistent.SegmentChangesItem{
+		Name: "capped", ChangeNumber: 15, ServedTillCap: &cap, HasServedTillCap: true,
+		Keys: map[string]persistent.SegmentKey{"key-newer": {Name: "key-newer", ChangeNumber: 20}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	counting.views.Store(0)
+	if _, ok := segments.NoChange("capped", 15, 10); ok {
+		t.Fatal("cursor-equals-cap restore suppressed a newer key that requires legacy delivery")
+	}
+	if _, ok := segments.NoChange("segment", 9, 10); ok {
+		t.Fatal("cursor below history floor was accepted")
+	}
+	if _, ok := segments.NoChange("segment", -1, 10); ok {
+		t.Fatal("initial fetch was treated as no-change")
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				got, readErr := history.Read(20, []string{"set-a"})
+				if readErr != nil || !got.NoChange || got.Till != 20 {
+					t.Errorf("concurrent history read = %+v, %v", got, readErr)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				got, ok := segments.NoChange("segment", 20, 10)
+				if !ok || got.Till != 20 || got.Since != 20 || got.Name != "segment" || len(got.Added) != 0 || len(got.Removed) != 0 {
+					t.Errorf("concurrent segment no-change = %+v, %v", got, ok)
+					return
+				}
+				got.Added = append(got.Added, "local-mutation")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := counting.views.Load(); got != 0 {
+		t.Fatalf("eligible no-change polls performed %d Bolt reads", got)
+	}
+	item, err := segments.Fetch("segment")
+	if err != nil || len(item.Keys) != 1 {
+		t.Fatalf("no-change polls changed durable keys: %+v, %v", item, err)
+	}
 }
 
 // -- code below is for benchmarking random access using hashsets (map[string]struct{}) vs sorted slices + binary search
