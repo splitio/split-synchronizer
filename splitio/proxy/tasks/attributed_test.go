@@ -257,28 +257,6 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("test logger captures every level for hostile marker checks", func(t *testing.T) {
-		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
-		levels := []struct {
-			name string
-			log  func(...interface{})
-		}{
-			{name: "error", log: logs.Error},
-			{name: "warning", log: logs.Warning},
-			{name: "info", log: logs.Info},
-			{name: "debug", log: logs.Debug},
-			{name: "verbose", log: logs.Verbose},
-		}
-		for _, level := range levels {
-			level.log("hostile-" + level.name + "-marker")
-		}
-		output := logs.String()
-		for _, level := range levels {
-			assert.Contains(t, output, "hostile-"+level.name+"-marker")
-		}
-		assert.Len(t, logs.WarningEntries(), 1, "warnings remain separately addressable")
-	})
-
 	t.Run("definitive rejection logs bounded type-only diagnostics", func(t *testing.T) {
 		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
 		rejectionCell := "cell-rejection-\nforged-cell=true-" + strings.Repeat("c", 256)
@@ -740,6 +718,28 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 9},
 		}, queue.Accounting("cell-a"))
 	})
+}
+
+func TestAttributedTestLoggerCapturesEveryLevel(t *testing.T) {
+	logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+	levels := []struct {
+		name string
+		log  func(...interface{})
+	}{
+		{name: "error", log: logs.Error},
+		{name: "warning", log: logs.Warning},
+		{name: "info", log: logs.Info},
+		{name: "debug", log: logs.Debug},
+		{name: "verbose", log: logs.Verbose},
+	}
+	for _, level := range levels {
+		level.log("hostile-" + level.name + "-marker")
+	}
+	output := logs.String()
+	for _, level := range levels {
+		assert.Contains(t, output, "hostile-"+level.name+"-marker")
+	}
+	assert.Len(t, logs.WarningEntries(), 1, "warnings remain separately addressable")
 }
 
 func TestAttributedCoverageAccessorsAndConfiguration(t *testing.T) {

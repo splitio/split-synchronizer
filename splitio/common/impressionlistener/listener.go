@@ -302,10 +302,6 @@ func (l *ImpressionBulkListenerImpl) signalLocked() {
 	l.changedCh = make(chan struct{})
 }
 
-func (l *ImpressionBulkListenerImpl) post(imps impressionListenerPostBody) error {
-	return l.postWithContext(context.Background(), imps)
-}
-
 func (l *ImpressionBulkListenerImpl) postWithContext(ctx context.Context, imps impressionListenerPostBody) error {
 	data, err := json.Marshal(imps)
 	if err != nil {

@@ -1,6 +1,7 @@
 package impressionlistener
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -87,7 +88,7 @@ func TestLegacyImpressionListenerGoldenReplay(t *testing.T) {
 		listener, err := NewImpressionBulkListener(server.URL, 1, &http.Client{Timeout: 50 * time.Millisecond})
 		require.NoError(t, err)
 
-		err = listener.post(impressionListenerPostBody{Impressions: impressions})
+		err = listener.postWithContext(context.Background(), impressionListenerPostBody{Impressions: impressions})
 		require.Error(t, err)
 		var netErr net.Error
 		require.ErrorAs(t, err, &netErr)
@@ -102,7 +103,7 @@ func TestLegacyImpressionListenerGoldenReplay(t *testing.T) {
 		listener, err := NewImpressionBulkListener("http://legacy.invalid", 1, client)
 		require.NoError(t, err)
 
-		err = listener.post(impressionListenerPostBody{Impressions: impressions})
+		err = listener.postWithContext(context.Background(), impressionListenerPostBody{Impressions: impressions})
 		assert.ErrorIs(t, err, transportErr)
 	})
 
@@ -114,7 +115,7 @@ func TestLegacyImpressionListenerGoldenReplay(t *testing.T) {
 		listener, err := NewImpressionBulkListener(server.URL, 1, nil)
 		require.NoError(t, err)
 
-		assert.NoError(t, listener.post(impressionListenerPostBody{Impressions: impressions}), "legacy listener does not turn an HTTP error status into a post error")
+		assert.NoError(t, listener.postWithContext(context.Background(), impressionListenerPostBody{Impressions: impressions}), "legacy listener does not turn an HTTP error status into a post error")
 	})
 
 	t.Run("full queue returns the legacy error", func(t *testing.T) {

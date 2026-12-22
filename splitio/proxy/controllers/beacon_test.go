@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -358,6 +359,58 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 		assert.Empty(t, fixture.logs.String())
 	})
+}
+
+func TestEventsAttributedBeaconConcurrentConfiguration(t *testing.T) {
+	fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+	config := concurrentBeaconTestConfig(fixture)
+	require.NoError(t, fixture.controller.ConfigureAttributedBeacons(config))
+	runAttributedBeaconConfigurationRace(t, config, fixture.controller.ConfigureAttributedBeacons, fixture.controller.TestImpressionsBeacon)
+}
+
+func concurrentBeaconTestConfig(fixture *beaconFixture) AttributedBeaconConfig {
+	return AttributedBeaconConfig{
+		Limits:  defaultBeaconTestLimits(),
+		Process: fixture.process,
+		Queue:   fixture.queue,
+		Resolve: func(context.Context, string, string) (BeaconResolution, error) {
+			return BeaconResolution{}, middleware.ErrCellUninitialized
+		},
+	}
+}
+
+func runAttributedBeaconConfigurationRace(t *testing.T, config AttributedBeaconConfig, configure func(AttributedBeaconConfig) error, handle func(*gin.Context)) {
+	t.Helper()
+	const iterations = 100
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() {
+		defer workers.Done()
+		<-start
+		for i := 0; i < iterations; i++ {
+			if err := configure(config); err != nil {
+				t.Errorf("configure attributed beacons: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		<-start
+		for i := 0; i < iterations; i++ {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/api/beacon", strings.NewReader(`{"token":"secret","entries":[]}`))
+			handle(ctx)
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Errorf("beacon handler status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+				return
+			}
+		}
+	}()
+	close(start)
+	workers.Wait()
 }
 
 func defaultBeaconTestLimits() BeaconLimits {

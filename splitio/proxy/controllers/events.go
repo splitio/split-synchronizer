@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
@@ -23,7 +24,7 @@ type EventsServerController struct {
 	eventsSink          tasks.DeferredRecordingTask
 	listener            impressionlistener.ImpressionBulkListener
 	apikeyValidator     func(string) bool
-	beacon              *AttributedBeaconConfig
+	beacon              atomic.Pointer[AttributedBeaconConfig]
 }
 
 // NewEventsServerController returns a new events server controller
@@ -47,12 +48,12 @@ func NewEventsServerController(
 
 // ConfigureAttributedBeacons enables bounded exact-cell beacon submission for this controller.
 // It must be called before Register and before the server starts serving.
-// It is not safe for concurrent use with request handling.
+// Configuration is published atomically to request handlers.
 func (c *EventsServerController) ConfigureAttributedBeacons(config AttributedBeaconConfig) error {
 	if err := validateAttributedBeaconConfig(config); err != nil {
 		return err
 	}
-	c.beacon = &config
+	c.beacon.Store(&config)
 	return nil
 }
 
@@ -107,7 +108,7 @@ func (c *EventsServerController) TestImpressionsBulk(ctx *gin.Context) {
 func (c *EventsServerController) TestImpressionsBeacon(ctx *gin.Context) {
 	serveBeacon(
 		ctx,
-		c.beacon,
+		c.beacon.Load(),
 		c.apikeyValidator,
 		tasks.AttributedImpressions,
 		"/testImpressions/bulk",
@@ -149,7 +150,7 @@ func (c *EventsServerController) TestImpressionsCount(ctx *gin.Context) {
 func (c *EventsServerController) TestImpressionsCountBeacon(ctx *gin.Context) {
 	serveBeacon(
 		ctx,
-		c.beacon,
+		c.beacon.Load(),
 		c.apikeyValidator,
 		tasks.AttributedImpressions,
 		"/testImpressions/count",
@@ -189,7 +190,7 @@ func (c *EventsServerController) EventsBulk(ctx *gin.Context) {
 func (c *EventsServerController) EventsBulkBeacon(ctx *gin.Context) {
 	serveBeacon(
 		ctx,
-		c.beacon,
+		c.beacon.Load(),
 		c.apikeyValidator,
 		tasks.AttributedEvents,
 		"/events/bulk",

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
@@ -22,7 +23,7 @@ type TelemetryServerController struct {
 	keysClientSideSink tasks.DeferredRecordingTask
 	keysServerSideSink tasks.DeferredRecordingTask
 	apikeyValidator    func(string) bool
-	beacon             *AttributedBeaconConfig
+	beacon             atomic.Pointer[AttributedBeaconConfig]
 }
 
 // NewTelemetryServerController returns a new events server controller
@@ -46,12 +47,12 @@ func NewTelemetryServerController(
 
 // ConfigureAttributedBeacons enables bounded exact-cell beacon submission for this controller.
 // It must be called before Register and before the server starts serving.
-// It is not safe for concurrent use with request handling.
+// Configuration is published atomically to request handlers.
 func (c *TelemetryServerController) ConfigureAttributedBeacons(config AttributedBeaconConfig) error {
 	if err := validateAttributedBeaconConfig(config); err != nil {
 		return err
 	}
-	c.beacon = &config
+	c.beacon.Store(&config)
 	return nil
 }
 
@@ -120,7 +121,7 @@ func (c *TelemetryServerController) Usage(ctx *gin.Context) {
 func (c *TelemetryServerController) UsageBeacon(ctx *gin.Context) {
 	serveBeacon(
 		ctx,
-		c.beacon,
+		c.beacon.Load(),
 		c.apikeyValidator,
 		tasks.AttributedTelemetry,
 		"/metrics/usage",
@@ -159,7 +160,7 @@ func (c *TelemetryServerController) keysClientSide(ctx *gin.Context) {
 func (c *TelemetryServerController) keysClientSideBeacon(ctx *gin.Context) {
 	serveBeacon(
 		ctx,
-		c.beacon,
+		c.beacon.Load(),
 		c.apikeyValidator,
 		tasks.AttributedTelemetry,
 		"/keys/cs",

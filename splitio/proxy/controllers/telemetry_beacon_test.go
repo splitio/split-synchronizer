@@ -8,19 +8,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTelemetryAttributedBeaconConcurrentConfiguration(t *testing.T) {
+	fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+	sink := &beaconDeferredSink{}
+	controller := NewTelemetryServerController(logging.NewLogger(nil), sink, sink, sink, sink, func(string) bool { return true })
+	config := concurrentBeaconTestConfig(fixture)
+	require.NoError(t, controller.ConfigureAttributedBeacons(config))
+	runAttributedBeaconConfigurationRace(t, config, controller.ConfigureAttributedBeacons, controller.UsageBeacon)
+}
+
 func TestTelemetryConfigureAttributedBeaconsCoverage(t *testing.T) {
 	fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 	sink := &beaconDeferredSink{}
 	controller := NewTelemetryServerController(logging.NewLogger(nil), sink, sink, sink, sink, func(string) bool { return true })
 
 	require.ErrorIs(t, controller.ConfigureAttributedBeacons(AttributedBeaconConfig{}), ErrInvalidAttributedBeaconConfig)
-	assert.Nil(t, controller.beacon)
+	assert.Nil(t, controller.beacon.Load())
 
-	config := *fixture.controller.beacon
+	config := *fixture.controller.beacon.Load()
 	require.NoError(t, controller.ConfigureAttributedBeacons(config))
-	require.NotNil(t, controller.beacon)
-	assert.Equal(t, config.Limits, controller.beacon.Limits)
-	assert.Same(t, config.Process, controller.beacon.Process)
-	assert.Same(t, config.Queue, controller.beacon.Queue)
-	assert.NotNil(t, controller.beacon.Resolve)
+	beacon := controller.beacon.Load()
+	require.NotNil(t, beacon)
+	assert.Equal(t, config.Limits, beacon.Limits)
+	assert.Same(t, config.Process, beacon.Process)
+	assert.Same(t, config.Queue, beacon.Queue)
+	assert.NotNil(t, beacon.Resolve)
 }

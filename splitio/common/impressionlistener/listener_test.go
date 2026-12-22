@@ -7,6 +7,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,13 +198,14 @@ func TestListenerDrainStoppedContextBranch(t *testing.T) {
 	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	calls := 0
+	var firstDoneOnce, secondDoneOnce sync.Once
 	ctx := &listenerDrainContext{Context: baseCtx, onDone: func() {
 		calls++
 		switch calls {
 		case 1:
-			close(firstDone)
+			firstDoneOnce.Do(func() { close(firstDone) })
 		default:
-			close(secondDone)
+			secondDoneOnce.Do(func() { close(secondDone) })
 		}
 	}}
 	result := make(chan error, 1)
@@ -241,8 +243,9 @@ func TestListenerDrainDoneBranch(t *testing.T) {
 		changedCh:   make(chan struct{}),
 	}
 	ready := make(chan struct{})
+	var readyOnce sync.Once
 	ctx := &listenerDrainContext{Context: context.Background(), onDone: func() {
-		close(ready)
+		readyOnce.Do(func() { close(ready) })
 	}}
 	result := make(chan error, 1)
 	go func() { result <- listener.Drain(ctx) }()

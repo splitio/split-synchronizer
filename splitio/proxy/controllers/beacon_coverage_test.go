@@ -45,7 +45,7 @@ func TestBeaconMalformedBodyCoverage(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 			if test.legacy {
-				fixture.controller.beacon = nil
+				fixture.controller.beacon.Store(nil)
 			}
 			response := fixture.post(test.body, "")
 			assert.Equal(t, http.StatusBadRequest, response.Code)
@@ -60,7 +60,7 @@ func TestBeaconMalformedBodyCoverage(t *testing.T) {
 
 func TestBeaconLegacyNullCoverage(t *testing.T) {
 	fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
-	fixture.controller.beacon = nil
+	fixture.controller.beacon.Store(nil)
 	response := fixture.post(`null`, "")
 	assert.Equal(t, http.StatusNoContent, response.Code)
 	assert.Equal(t, int32(1), fixture.legacySink.stages.Load())
@@ -154,7 +154,7 @@ func TestBeaconCredentialRejectionCoverage(t *testing.T) {
 
 	t.Run("forbidden credential scope", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
-		fixture.controller.beacon.Resolve = func(context.Context, string, string) (BeaconResolution, error) {
+		fixture.controller.beacon.Load().Resolve = func(context.Context, string, string) (BeaconResolution, error) {
 			return BeaconResolution{}, middleware.ErrForbiddenScope
 		}
 		response := fixture.post(`{"token":"secret","entries":[]}`, "")
@@ -184,7 +184,7 @@ func TestBeaconNilBodyCoverage(t *testing.T) {
 func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
 	t.Run("cell is uninitialized", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
-		fixture.controller.beacon.Resolve = func(context.Context, string, string) (BeaconResolution, error) {
+		fixture.controller.beacon.Load().Resolve = func(context.Context, string, string) (BeaconResolution, error) {
 			return BeaconResolution{}, middleware.ErrCellUninitialized
 		}
 		response := fixture.post(`{"token":"secret","entries":[]}`, "")
@@ -197,7 +197,7 @@ func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
 
 	t.Run("runtime does not source generations", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
-		fixture.controller.beacon.Resolve = func(context.Context, string, string) (BeaconResolution, error) {
+		fixture.controller.beacon.Load().Resolve = func(context.Context, string, string) (BeaconResolution, error) {
 			return BeaconResolution{
 				Credential: middleware.CredentialResolution{CellReference: "cell-a"},
 				Runtime:    struct{}{},
@@ -214,7 +214,7 @@ func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
 	t.Run("generation pin failure", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 		runtime := &beaconPinErrorRuntime{}
-		fixture.controller.beacon.Resolve = func(context.Context, string, string) (BeaconResolution, error) {
+		fixture.controller.beacon.Load().Resolve = func(context.Context, string, string) (BeaconResolution, error) {
 			return BeaconResolution{
 				Credential: middleware.CredentialResolution{CellReference: "cell-a"},
 				Runtime:    runtime,
