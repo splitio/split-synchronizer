@@ -19,6 +19,11 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 )
 
+const (
+	maxBeaconJSONDepth          = 64
+	maxBeaconStageErrorLogRunes = 256
+)
+
 var (
 	// ErrInvalidAttributedBeaconConfig reports incomplete strict beacon bounds or adapters.
 	ErrInvalidAttributedBeaconConfig = errors.New("invalid attributed beacon configuration")
@@ -158,7 +163,7 @@ func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, rejectDuplicates
 			if err != nil {
 				return message, err
 			}
-			scannedItems, err := scanBeaconValue(decoder, true, rejectDuplicates, limits.MaxItems)
+			scannedItems, err := scanBeaconValue(decoder, true, rejectDuplicates, 0, limits.MaxItems)
 			if err != nil {
 				return message, err
 			}
@@ -170,7 +175,7 @@ func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, rejectDuplicates
 			items = scannedItems
 			expandedBytes = int64(len(message.Entries))
 		default:
-			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0); err != nil {
+			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0, 0); err != nil {
 				return message, err
 			}
 		}
@@ -221,7 +226,7 @@ func isJSONSpace(value byte) bool {
 	return value == ' ' || value == '\n' || value == '\r' || value == '\t'
 }
 
-func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, maxItems int) (int, error) {
+func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, depth, maxItems int) (int, error) {
 	token, err := decoder.Token()
 	if err != nil {
 		return 0, err
@@ -232,6 +237,10 @@ func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, max
 			return 1, nil
 		}
 		return 0, nil
+	}
+
+	if depth >= maxBeaconJSONDepth {
+		return 0, errors.New("beacon JSON nesting depth limit exceeded")
 	}
 
 	switch delimiter {
@@ -251,7 +260,7 @@ func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, max
 				return 0, fmt.Errorf("duplicate JSON field %q", canonical)
 			}
 			seen[canonical] = struct{}{}
-			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0); err != nil {
+			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, depth+1, 0); err != nil {
 				return 0, err
 			}
 		}
@@ -269,7 +278,7 @@ func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, max
 	case '[':
 		items := 0
 		for decoder.More() {
-			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0); err != nil {
+			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, depth+1, 0); err != nil {
 				return 0, err
 			}
 			items++
@@ -347,28 +356,25 @@ func serveBeacon(
 	}
 	body, err := decodeBeaconMessage(ctx, limits, strict)
 	if err != nil {
-		if logger != nil {
-			logger.Error("Error decoding beacon request body: ", err)
-		}
 		var readErr *beaconReadError
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) || !errors.As(err, &readErr) {
 			ctx.JSON(http.StatusBadRequest, nil)
-		} else {
-			ctx.JSON(http.StatusInternalServerError, nil)
+			return
 		}
+		if logger != nil {
+			logger.Error("Error decoding beacon request body: ", err)
+		}
+		ctx.JSON(http.StatusInternalServerError, nil)
 		return
 	}
 	metadata := dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}
 	if !strict {
 		if !validateCredential(body.Token) {
-			if logger != nil {
-				logger.Error("Unknown/invalid token when parsing beacon request")
-			}
 			ctx.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
-		writeBeaconStageResult(ctx, stageLegacy(metadata, body.Entries), false, queueFullMessage, unknownStageMessage)
+		writeBeaconStageResult(ctx, stageLegacy(metadata, body.Entries), false, queueFullMessage, unknownStageMessage, nil)
 		return
 	}
 
@@ -408,10 +414,10 @@ func serveBeacon(
 	if err == nil {
 		err = config.Queue.Stage(ctx.Request.Context(), payload)
 	}
-	writeBeaconStageResult(ctx, err, config.SupportedSDKQueueFullRetry, queueFullMessage, unknownStageMessage)
+	writeBeaconStageResult(ctx, err, config.SupportedSDKQueueFullRetry, queueFullMessage, unknownStageMessage, logger)
 }
 
-func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRetry bool, queueFullMessage, unknownStageMessage string) {
+func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRetry bool, queueFullMessage, unknownStageMessage string, logger logging.LoggerInterface) {
 	if err == nil {
 		ctx.JSON(http.StatusNoContent, nil)
 		return
@@ -427,6 +433,9 @@ func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRe
 			ctx.AbortWithStatusJSON(http.StatusInternalServerError, queueFullMessage)
 		}
 		return
+	}
+	if logger != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		logger.Error("Error staging attributed beacon payload: ", fmt.Sprintf("%.*s", maxBeaconStageErrorLogRunes, err))
 	}
 	ctx.AbortWithStatusJSON(http.StatusInternalServerError, unknownStageMessage)
 }

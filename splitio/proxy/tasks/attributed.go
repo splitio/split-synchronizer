@@ -26,6 +26,11 @@ var (
 	ErrInvalidAttributedQueueConfig = errors.New("invalid attributed queue configuration")
 )
 
+const (
+	attributedDiagnosticIdentifierBytes = 128
+	attributedDiagnosticBytes           = 1024
+)
+
 // AttributedKind identifies the submission class used for offline policy.
 type AttributedKind int
 
@@ -257,12 +262,12 @@ func (q *AttributedQueue) Start() {
 		return
 	}
 	q.started = true
-	for _, cell := range q.cells {
-		go q.run(cell)
+	for cellReference, cell := range q.cells {
+		go q.run(cellReference, cell)
 	}
 }
 
-func (q *AttributedQueue) run(cell *attributedCellQueue) {
+func (q *AttributedQueue) run(cellReference string, cell *attributedCellQueue) {
 	defer func() {
 		q.admission.Lock()
 		q.workersAccepting = false
@@ -271,7 +276,13 @@ func (q *AttributedQueue) run(cell *attributedCellQueue) {
 	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			q.logger.Error(fmt.Sprintf("attributed queue goroutine panic (%T)\n%s", recovered, debug.Stack()))
+			message := fmt.Sprintf(
+				"attributed queue goroutine panic cell=%s panic_type=%T\n%s",
+				boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
+				recovered,
+				debug.Stack(),
+			)
+			q.logger.Error(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
 			q.finalize(ErrAttributedWorkerPanic)
 		}
 	}()
@@ -284,18 +295,28 @@ func (q *AttributedQueue) run(cell *attributedCellQueue) {
 				return
 			}
 			err := cell.recorder.Record(q.ctx, item.payload)
-			q.finish(cell, item, err)
+			q.finish(cellReference, cell, item, err)
 		}
 	}
 }
 
-func (q *AttributedQueue) finish(cell *attributedCellQueue, item attributedQueueItem, err error) {
+func boundedAttributedDiagnostic(value string, maxBytes int) string {
+	if len(value) <= maxBytes {
+		return value
+	}
+	return value[:maxBytes]
+}
+
+func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue, item attributedQueueItem, err error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.final {
+		q.mu.Unlock()
 		return
 	}
 	if errors.Is(err, ErrReceiverOutcomeUnknown) || (q.ctx.Err() != nil && errors.Is(err, q.ctx.Err())) {
+		item.reservation.release()
+		delete(cell.reservations, item.reservation)
+		q.mu.Unlock()
 		return
 	}
 	cell.active.Items--
@@ -309,6 +330,17 @@ func (q *AttributedQueue) finish(cell *attributedCellQueue, item attributedQueue
 	}
 	item.reservation.release()
 	delete(cell.reservations, item.reservation)
+	q.mu.Unlock()
+	if err != nil {
+		message := fmt.Sprintf(
+			"attributed recorder rejection cell=%s kind=%s path=%s error_type=%T",
+			boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
+			item.payload.Kind().String(),
+			boundedAttributedDiagnostic(item.payload.Path(), attributedDiagnosticIdentifierBytes),
+			err,
+		)
+		q.logger.Warning(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
+	}
 }
 
 // Stage admits one immutable batch or accounts it once as dropped before acceptance.

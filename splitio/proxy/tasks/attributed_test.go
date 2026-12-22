@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,24 +182,132 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("recorder panic fences admission and stops the worker", func(t *testing.T) {
-		var records atomic.Int32
+	t.Run("unknown outcomes release process capacity without releasing cell bounds", func(t *testing.T) {
+		process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{Decode: 1, Staging: 1, QueueItems: 1, QueueBytes: 1})
+		require.NoError(t, err)
+		var recordsA atomic.Int32
+		deliveredB := make(chan AttributedPayload, 1)
 		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
-			Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
-			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
-				records.Add(1)
-				panic("recorder test panic")
-			})},
+			Limits:  AttributedQueueLimits{Items: 1, Bytes: 1},
+			Process: process,
+			Recorders: map[string]AttributedRecorder{
+				"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					recordsA.Add(1)
+					return fmt.Errorf("receiver acknowledgement: %w", ErrReceiverOutcomeUnknown)
+				}),
+				"cell-b": AttributedRecorderFunc(func(_ context.Context, payload AttributedPayload) error {
+					deliveredB <- payload
+					return nil
+				}),
+			},
 			Logger: logging.NewLogger(nil),
 		})
 		require.NoError(t, err)
 		queue.Start()
-		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("one"), nil)))
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("a"), nil)))
+		require.Eventually(t, func() bool {
+			items, bytes := process.QueueUsage()
+			return items == 0 && bytes == 0
+		}, 2*time.Second, time.Millisecond, "unknown outcome must release the process reservation")
+		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("b"), nil)), ErrQueueFull)
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-b", AttributedEvents, []byte("b"), nil)))
+		select {
+		case payload := <-deliveredB:
+			assert.Equal(t, "cell-b", payload.Cell())
+			assert.Equal(t, []byte("b"), payload.Body())
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell B was blocked by cell A's unknown outcome")
+		}
+		drainAttributedQueue(t, queue)
+		assert.Equal(t, int32(1), recordsA.Load(), "unknown outcomes must not be retried")
+		assert.Equal(t, AttributedAccounting{
+			Accepted:                AttributedCount{Items: 1, Bytes: 1},
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 1},
+			Undrained:               AttributedCount{Items: 1, Bytes: 1},
+		}, queue.Accounting("cell-a"))
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 1, Bytes: 1},
+			Forwarded: AttributedCount{Items: 1, Bytes: 1},
+		}, queue.Accounting("cell-b"))
+		items, bytes := process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+	})
+
+	t.Run("definitive rejection logs bounded type-only diagnostics", func(t *testing.T) {
+		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+		rejectionCell := "cell-rejection-" + strings.Repeat("c", 256)
+		path := "/events/bulk/" + strings.Repeat("p", 512)
+		rejectionErr := &attributedTestRejectionError{message: "rejection-secret-marker payload-body-marker " + strings.Repeat("x", 4096)}
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 1, Bytes: 1024},
+			Recorders: map[string]AttributedRecorder{
+				rejectionCell: AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					return rejectionErr
+				}),
+				"unknown": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					return fmt.Errorf("unknown-secret-marker: %w", ErrReceiverOutcomeUnknown)
+				}),
+			},
+			Logger: logs,
+		})
+		require.NoError(t, err)
+		queue.Start()
+		body := []byte("payload-body-marker")
+		payload, err := NewAttributedPayload(rejectionCell, AttributedEvents, path, dtos.Metadata{}, body, nil)
+		require.NoError(t, err)
+		require.NoError(t, queue.Stage(context.Background(), payload))
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "unknown", AttributedEvents, []byte("u"), nil)))
+		drainAttributedQueue(t, queue)
+
+		warnings := logs.WarningEntries()
+		require.Len(t, warnings, 1, "only the definitive rejection may emit a warning")
+		warning := warnings[0]
+		assert.LessOrEqual(t, len(warning), 1024)
+		assert.Contains(t, warning, "cell="+rejectionCell[:128])
+		assert.Contains(t, warning, "kind=events")
+		assert.Contains(t, warning, "path="+path[:128])
+		assert.Contains(t, warning, "error_type=*tasks.attributedTestRejectionError")
+		for _, marker := range []string{"rejection-secret-marker", "payload-body-marker", "unknown-secret-marker"} {
+			assert.NotContains(t, warning, marker)
+		}
+		rejectedBytes := int64(len(body))
+		assert.Equal(t, AttributedAccounting{
+			Accepted: AttributedCount{Items: 1, Bytes: rejectedBytes},
+			Rejected: AttributedCount{Items: 1, Bytes: rejectedBytes},
+		}, queue.Accounting(rejectionCell))
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 1, Bytes: 1},
+			Undrained: AttributedCount{Items: 1, Bytes: 1},
+		}, queue.Accounting("unknown"))
+	})
+
+	t.Run("recorder panic fences admission and stops the worker", func(t *testing.T) {
+		var records atomic.Int32
+		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				records.Add(1)
+				panic("panic-secret-marker" + strings.Repeat("x", 8192))
+			})},
+			Logger: logs,
+		})
+		require.NoError(t, err)
+		queue.Start()
+		payload, err := NewAttributedPayload("cell-a", AttributedEvents, "/events/bulk", dtos.Metadata{SDKVersion: "payload-sdk-marker"}, []byte("one"), nil)
+		require.NoError(t, err)
+		require.NoError(t, queue.Stage(context.Background(), payload))
 		select {
 		case <-queue.cells["cell-a"].done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("panicking cell worker did not exit")
 		}
+		output := logs.String()
+		assert.Contains(t, output, "cell=cell-a")
+		assert.LessOrEqual(t, len(output), 1024)
+		assert.NotContains(t, output, "panic-secret-marker")
+		assert.NotContains(t, output, "payload-sdk-marker")
 		assert.Equal(t, int32(1), records.Load())
 		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil)), ErrAttributedQueueClosed)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -213,11 +323,12 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 
 	t.Run("recorder panic freezes peer cancellation as undrained before drain", func(t *testing.T) {
 		cellBStarted := make(chan struct{})
+		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
 		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
 			Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
 			Recorders: map[string]AttributedRecorder{
 				"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
-					panic("recorder test panic")
+					panic("panic-secret-marker")
 				}),
 				"cell-b": AttributedRecorderFunc(func(ctx context.Context, _ AttributedPayload) error {
 					close(cellBStarted)
@@ -225,7 +336,7 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 					return ctx.Err()
 				}),
 			},
-			Logger: logging.NewLogger(nil),
+			Logger: logs,
 		})
 		require.NoError(t, err)
 		queue.Start()
@@ -244,6 +355,10 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 			}
 		}
 
+		output := logs.String()
+		assert.Contains(t, output, "cell=cell-a")
+		assert.LessOrEqual(t, len(output), 1024)
+		assert.NotContains(t, output, "panic-secret-marker")
 		beforeDrain := queue.Accounting("cell-b")
 		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Accepted)
 		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Undrained, "peer cancellation must be frozen before the recorder can return")
@@ -482,12 +597,15 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("cell worker did not exit after cancellation")
 		}
+		items, bytes := process.QueueUsage()
+		assert.Zero(t, items, "cancelled recorder must release its process reservation before drain")
+		assert.Zero(t, bytes, "cancelled recorder must release its process reservation before drain")
 		drainAttributedQueue(t, queue)
 		assert.Equal(t, AttributedAccounting{
 			Accepted:  AttributedCount{Items: 1, Bytes: 3},
 			Undrained: AttributedCount{Items: 1, Bytes: 3},
 		}, queue.Accounting("cell-a"))
-		items, bytes := process.QueueUsage()
+		items, bytes = process.QueueUsage()
 		assert.Zero(t, items)
 		assert.Zero(t, bytes)
 	})
@@ -609,4 +727,44 @@ func (p *attributedTestPin) Release() error {
 	p.released.Store(true)
 	p.releases.Add(1)
 	return p.err
+}
+
+type attributedTestRejectionError struct {
+	message string
+}
+
+func (e *attributedTestRejectionError) Error() string { return e.message }
+
+type attributedTestLogger struct {
+	logging.LoggerInterface
+	mu           sync.Mutex
+	errorEntries []string
+	warnings     []string
+}
+
+func (l *attributedTestLogger) Error(msg ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errorEntries = append(l.errorEntries, fmt.Sprint(msg...))
+}
+
+func (l *attributedTestLogger) Warning(msg ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprint(msg...))
+}
+
+func (l *attributedTestLogger) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entries := make([]string, 0, len(l.errorEntries)+len(l.warnings))
+	entries = append(entries, l.errorEntries...)
+	entries = append(entries, l.warnings...)
+	return strings.Join(entries, "\n")
+}
+
+func (l *attributedTestLogger) WarningEntries() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.warnings...)
 }

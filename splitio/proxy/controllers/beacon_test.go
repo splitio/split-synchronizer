@@ -1,12 +1,16 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -104,6 +108,34 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 	})
 
+	t.Run("JSON nesting is bounded before credential resolution", func(t *testing.T) {
+		for _, test := range []struct {
+			name            string
+			depth           int
+			wantStatus      int
+			wantResolutions int32
+		}{
+			{name: "64 nesting reaches credential resolution", depth: 64, wantStatus: http.StatusUnauthorized, wantResolutions: 1},
+			{name: "65 nesting rejects before credential resolution", depth: 65, wantStatus: http.StatusBadRequest},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				entries := strings.Repeat("[", test.depth) + "null" + strings.Repeat("]", test.depth)
+				body := `{"token":"unknown","entries":` + entries + `}`
+				fixture := newBeaconFixture(t, BeaconLimits{
+					MaxBodyBytes:     int64(len(body)),
+					MaxItems:         1,
+					MaxExpandedBytes: int64(len(body)),
+				}, false)
+				response := fixture.post(body, "")
+				assert.Equal(t, test.wantStatus, response.Code)
+				assert.Equal(t, test.wantResolutions, fixture.resolutions.Load())
+				assert.Zero(t, fixture.runtime.pins.Load())
+				assert.Zero(t, fixture.legacySink.stages.Load())
+				assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+			})
+		}
+	})
+
 	t.Run("process decode bound rejects without resolution", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 		release, err := fixture.process.AcquireDecode(context.Background())
@@ -187,6 +219,142 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 	})
 }
 
+func TestBeaconLogging(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("strict duplicate fields are quiet", func(t *testing.T) {
+		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+		body := `{"token":"credential-marker","sdk":"sdk-metadata-marker","entries":[{"entry-marker":"payload-marker"}],"MiXeD-Marker":1,"mixed-marker":2}`
+		response := fixture.post(body, "Bearer authorization-marker")
+		assert.Equal(t, http.StatusBadRequest, response.Code)
+		assert.Zero(t, fixture.resolutions.Load())
+		assert.Zero(t, fixture.runtime.pins.Load())
+		assert.Zero(t, fixture.legacySink.stages.Load())
+		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		logs := fixture.logs.String()
+		assert.Empty(t, logs)
+		for _, marker := range []string{"credential-marker", "authorization-marker", "sdk-metadata-marker", "entry-marker", "payload-marker", "mixed-marker"} {
+			assert.NotContains(t, logs, marker)
+		}
+	})
+
+	t.Run("body read failure retains its server error", func(t *testing.T) {
+		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/testImpressions/beacon", nil)
+		ctx.Request.Body = io.NopCloser(iotest.ErrReader(errors.New("body read sentinel")))
+		ctx.Request.Header.Set("Authorization", "Bearer authorization-marker")
+		fixture.controller.TestImpressionsBeacon(ctx)
+		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+		assert.NotContains(t, recorder.Body.String(), "body read sentinel")
+		assert.Zero(t, fixture.resolutions.Load())
+		assert.Zero(t, fixture.runtime.pins.Load())
+		assert.Zero(t, fixture.legacySink.stages.Load())
+		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		logs := fixture.logs.String()
+		assert.Contains(t, logs, "Error decoding beacon request body")
+		assert.Contains(t, logs, "body read sentinel")
+		assert.NotContains(t, logs, "authorization-marker")
+	})
+
+	t.Run("legacy invalid credential is quiet", func(t *testing.T) {
+		logs := &bytes.Buffer{}
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: logs})
+		sink := &beaconDeferredSink{}
+		controller := NewEventsServerController(logger, sink, sink, sink, nil, func(string) bool { return false })
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		body := `{"token":"legacy-credential-marker","sdk":"legacy-sdk-marker","entries":[{"entry-marker":"payload-marker"}]}`
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/events/beacon", strings.NewReader(body))
+		ctx.Request.Header.Set("Authorization", "Bearer authorization-marker")
+		controller.EventsBulkBeacon(ctx)
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+		assert.Empty(t, recorder.Body.String())
+		assert.Zero(t, sink.stages.Load())
+		assert.Empty(t, logs.String())
+		for _, marker := range []string{"legacy-credential-marker", "authorization-marker", "legacy-sdk-marker", "entry-marker", "payload-marker"} {
+			assert.NotContains(t, logs.String(), marker)
+		}
+	})
+
+	t.Run("strict pin release failure logs one bounded internal cause", func(t *testing.T) {
+		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+		fixture.runtime.pin.err = errors.New("pin release sentinel" + strings.Repeat("x", 2048))
+		body := `{"token":"secret","sdk":"sdk-metadata-marker","entries":[{"entries-marker":"payload-marker"}]}`
+		response := fixture.post(body, "Bearer secret")
+		assert.Equal(t, http.StatusInternalServerError, response.Code)
+		assert.Equal(t, `"Unknown error when trying to push impressions into the staging queue"`, strings.TrimSpace(response.Body.String()))
+		assert.NotContains(t, response.Body.String(), "pin release sentinel")
+		assert.Equal(t, int32(1), fixture.resolutions.Load())
+		assert.Equal(t, int32(1), fixture.runtime.pins.Load())
+		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
+		assert.Zero(t, fixture.legacySink.stages.Load())
+		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		logs := fixture.logs.String()
+		assert.Equal(t, 1, strings.Count(logs, "\n"))
+		assert.Contains(t, logs, "Error staging attributed beacon payload")
+		assert.Contains(t, logs, "releasing attributed generation pin")
+		assert.Contains(t, logs, "pin release sentinel")
+		assert.NotContains(t, logs, strings.Repeat("x", 512))
+		for _, marker := range []string{"secret", "sdk-metadata-marker", "entries-marker", "payload-marker", `{"token"`} {
+			assert.NotContains(t, logs, marker)
+		}
+	})
+
+	t.Run("strict queue full responses stay quiet", func(t *testing.T) {
+		for _, test := range []struct {
+			name       string
+			supported  bool
+			wantStatus int
+			wantBody   string
+		}{
+			{name: "supported SDK retry", supported: true, wantStatus: http.StatusServiceUnavailable},
+			{name: "legacy queue full contract", wantStatus: http.StatusInternalServerError, wantBody: `"Impressions queue is full, please retry later."`},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				fixture := newBeaconFixture(t, defaultBeaconTestLimits(), test.supported)
+				assert.Equal(t, http.StatusNoContent, fixture.post(`{"token":"secret","entries":[1]}`, "").Code)
+				response := fixture.post(`{"token":"secret","entries":[2]}`, "")
+				assert.Equal(t, test.wantStatus, response.Code)
+				assert.Equal(t, test.wantBody, strings.TrimSpace(response.Body.String()))
+				assert.Empty(t, fixture.logs.String())
+			})
+		}
+	})
+
+	t.Run("strict queue closed response stays quiet", func(t *testing.T) {
+		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		require.NoError(t, fixture.queue.Drain(drainCtx))
+		drainCancel()
+		response := fixture.post(`{"token":"secret","entries":[1]}`, "")
+		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+		assert.Equal(t, "1", response.Header().Get("Retry-After"))
+		assert.Empty(t, response.Body.String())
+		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
+		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Empty(t, fixture.logs.String())
+	})
+
+	t.Run("strict request cancellation stays quiet", func(t *testing.T) {
+		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
+		requestCtx, cancelRequest := context.WithCancel(context.Background())
+		fixture.runtime.pin.onRelease = cancelRequest
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		request := httptest.NewRequest(http.MethodPost, "/api/testImpressions/beacon", strings.NewReader(`{"token":"secret","entries":[1]}`))
+		ctx.Request = request.WithContext(requestCtx)
+		fixture.controller.TestImpressionsBeacon(ctx)
+		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+		assert.Equal(t, `"Unknown error when trying to push impressions into the staging queue"`, strings.TrimSpace(recorder.Body.String()))
+		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
+		assert.Equal(t, tasks.AttributedCount{Items: 1, Bytes: 3}, fixture.queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Empty(t, fixture.logs.String())
+	})
+}
+
 func defaultBeaconTestLimits() BeaconLimits {
 	return BeaconLimits{MaxBodyBytes: 1024, MaxItems: 8, MaxExpandedBytes: 1024}
 }
@@ -197,6 +365,7 @@ type beaconFixture struct {
 	process     *tasks.ProcessSubmissionAdmission
 	runtime     *beaconTestRuntime
 	legacySink  *beaconDeferredSink
+	logs        *bytes.Buffer
 	resolutions atomic.Int32
 }
 
@@ -238,8 +407,10 @@ func newBeaconFixtureWithProcessLimits(t *testing.T, limits BeaconLimits, suppor
 		return runtime, true
 	})
 	sink := &beaconDeferredSink{}
-	controller := NewEventsServerController(logging.NewLogger(nil), sink, sink, sink, nil, func(string) bool { return true })
-	fixture := &beaconFixture{controller: controller, queue: queue, process: process, runtime: runtime, legacySink: sink}
+	logs := &bytes.Buffer{}
+	logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: logs})
+	controller := NewEventsServerController(logger, sink, sink, sink, nil, func(string) bool { return true })
+	fixture := &beaconFixture{controller: controller, queue: queue, process: process, runtime: runtime, legacySink: sink, logs: logs}
 	require.NoError(t, controller.ConfigureAttributedBeacons(AttributedBeaconConfig{
 		Limits:  limits,
 		Process: process,
@@ -288,7 +459,9 @@ func (r *beaconTestRuntime) Pin(context.Context) (GenerationPin, error) {
 }
 
 type beaconTestPin struct {
-	releases atomic.Int32
+	releases  atomic.Int32
+	err       error
+	onRelease func()
 }
 
 func (*beaconTestPin) Identity() caching.GenerationIdentity { return caching.GenerationIdentity{} }
@@ -296,5 +469,8 @@ func (*beaconTestPin) UpperCursors() caching.CursorBounds   { return nil }
 func (*beaconTestPin) Insert(fn func() error) error         { return fn() }
 func (p *beaconTestPin) Release() error {
 	p.releases.Add(1)
-	return nil
+	if p.onRelease != nil {
+		p.onRelease()
+	}
+	return p.err
 }
