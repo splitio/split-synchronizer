@@ -1,14 +1,18 @@
 package impressionlistener
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestImpressionListener(t *testing.T) {
@@ -144,6 +148,132 @@ func TestImpressionListener(t *testing.T) {
 	}, &dtos.Metadata{SDKVersion: "go-1.1.1", MachineIP: "1.2.3.4", MachineName: "ip-1-2-3-4"})
 
 	<-reqsDone
+}
+
+func TestListenerPanicRecoveryStopsWorker(t *testing.T) {
+	listener, err := NewImpressionBulkListener("http://legacy.invalid", 1, &http.Client{
+		Transport: legacyRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic("listener transport panic")
+		}),
+	})
+	require.NoError(t, err)
+	require.NoError(t, listener.Start())
+	require.NoError(t, listener.Submit(nil, &dtos.Metadata{}))
+
+	select {
+	case <-listener.doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("panicking listener worker did not exit")
+	}
+	listener.mu.Lock()
+	running := listener.running
+	stopped := listener.stopped
+	listener.mu.Unlock()
+	require.False(t, running)
+	require.True(t, stopped)
+	require.Equal(t, ListenerLossCounters{Undrained: 1}, listener.LossCounters())
+	require.ErrorIs(t, listener.Start(), ErrAlreadyRunning)
+	require.ErrorIs(t, listener.Stop(false), ErrNotRunning)
+	require.ErrorIs(t, listener.Drain(context.Background()), ErrNotRunning)
+}
+
+func TestListenerRejectsInvalidRequestEndpoint(t *testing.T) {
+	listener, err := NewImpressionBulkListener("http://legacy.invalid/\n", 1, nil)
+	require.NoError(t, err)
+	err = listener.postWithContext(context.Background(), impressionListenerPostBody{})
+	require.ErrorContains(t, err, "creating impression listener request")
+}
+
+func TestListenerDrainStoppedContextBranch(t *testing.T) {
+	listener := &ImpressionBulkListenerImpl{
+		running:     true,
+		outstanding: 1,
+		drainErr:    context.DeadlineExceeded,
+		doneCh:      make(chan struct{}),
+		changedCh:   make(chan struct{}),
+	}
+	firstDone := make(chan struct{})
+	secondDone := make(chan struct{})
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	ctx := &listenerDrainContext{Context: baseCtx, onDone: func() {
+		calls++
+		switch calls {
+		case 1:
+			close(firstDone)
+		default:
+			close(secondDone)
+		}
+	}}
+	result := make(chan error, 1)
+	go func() { result <- listener.Drain(ctx) }()
+	select {
+	case <-firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not reach its first wait")
+	}
+	listener.mu.Lock()
+	listener.running = false
+	close(listener.changedCh)
+	listener.mu.Unlock()
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not reach its stopped wait")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not return its context error")
+	}
+}
+
+func TestListenerDrainDoneBranch(t *testing.T) {
+	terminalErr := errors.New("terminal drain failure")
+	listener := &ImpressionBulkListenerImpl{
+		running:     true,
+		outstanding: 1,
+		drainErr:    terminalErr,
+		doneCh:      make(chan struct{}),
+		changedCh:   make(chan struct{}),
+	}
+	ready := make(chan struct{})
+	ctx := &listenerDrainContext{Context: context.Background(), onDone: func() {
+		close(ready)
+	}}
+	result := make(chan error, 1)
+	go func() { result <- listener.Drain(ctx) }()
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not reach its worker wait")
+	}
+	close(listener.doneCh)
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, terminalErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not join the worker")
+	}
+}
+
+func TestListenerSignalWithoutLifecycleChannels(t *testing.T) {
+	listener := &ImpressionBulkListenerImpl{}
+	listener.signalLocked()
+	require.Nil(t, listener.changedCh)
+}
+
+type listenerDrainContext struct {
+	context.Context
+	onDone func()
+}
+
+func (c *listenerDrainContext) Done() <-chan struct{} {
+	c.onDone()
+	return c.Context.Done()
 }
 
 func TestImpressionListenerWithProperties(t *testing.T) {

@@ -23,3 +23,30 @@ func TestAcquireDecodeRejectsCancelledContext(t *testing.T) {
 	require.NoError(t, err, "cancelled acquisition must not consume a decode slot")
 	release()
 }
+
+func TestProcessSubmissionAdmissionStagingAndQueueBounds(t *testing.T) {
+	admission, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{
+		Decode: 1, Staging: 1, QueueItems: 1, QueueBytes: 2,
+	})
+	require.NoError(t, err)
+
+	release, err := admission.AcquireStaging(context.Background())
+	require.NoError(t, err)
+	_, err = admission.AcquireStaging(context.Background())
+	require.ErrorIs(t, err, ErrProcessSubmissionOverloaded)
+	release()
+	release()
+	release, err = admission.AcquireStaging(context.Background())
+	require.NoError(t, err, "release must be idempotent and return the staging slot")
+	release()
+
+	reservation, err := admission.reserveQueue(1, 2)
+	require.NoError(t, err)
+	_, err = admission.reserveQueue(1, 1)
+	require.ErrorIs(t, err, ErrQueueFull)
+	reservation.release()
+	reservation.release()
+	items, bytes := admission.QueueUsage()
+	require.Zero(t, items)
+	require.Zero(t, bytes)
+}

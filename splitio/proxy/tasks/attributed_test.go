@@ -742,6 +742,167 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 	})
 }
 
+func TestAttributedCoverageAccessorsAndConfiguration(t *testing.T) {
+	require.Equal(t, "unknown", AttributedKind(99).String())
+	require.Empty(t, boundedAttributedDiagnostic("diagnostic", 0))
+
+	metadata := dtos.Metadata{SDKVersion: "go-1.2.3", MachineIP: "1.2.3.4", MachineName: "machine"}
+	payload, err := NewAttributedPayload("cell-a", AttributedEvents, "/events/bulk", metadata, []byte("x"), nil)
+	require.NoError(t, err)
+	require.Equal(t, metadata, payload.Metadata())
+
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits:    AttributedQueueLimits{Items: 1, Bytes: 1},
+		Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, queue.logger, "a nil logger must use the default implementation")
+	queue.Start()
+	queue.Start()
+	drainAttributedQueue(t, queue)
+	queue.Start()
+	require.NoError(t, queue.Drain(context.Background()), "a terminal queue drain must return its stored result")
+
+	_, err = NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits:    AttributedQueueLimits{Items: 1, Bytes: 1},
+		Recorders: map[string]AttributedRecorder{"": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+	})
+	require.ErrorIs(t, err, ErrInvalidAttributedQueueConfig)
+}
+
+func TestAttributedQueueStageRejectionCoverage(t *testing.T) {
+	process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{
+		Decode: 1, Staging: 1, QueueItems: 1, QueueBytes: 1,
+	})
+	require.NoError(t, err)
+	reservation, err := process.reserveQueue(1, 1)
+	require.NoError(t, err)
+	defer reservation.release()
+
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits:    AttributedQueueLimits{Items: 1, Bytes: 16},
+		Process:   process,
+		Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+		Logger:    logging.NewLogger(nil),
+	})
+	require.NoError(t, err)
+
+	invalid := attributedTestPayload(t, "cell-a", AttributedEvents, []byte("bad"), nil)
+	invalid.path = ""
+	require.ErrorIs(t, queue.Stage(context.Background(), invalid), ErrInvalidAttributedPayload)
+	require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)), ErrQueueFull)
+	require.Equal(t, AttributedCount{Items: 2, Bytes: 4}, queue.Accounting("cell-a").DroppedBeforeAcceptance)
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	cancelledQueue, err := NewAttributedQueue(parent, AttributedQueueConfig{
+		Limits:    AttributedQueueLimits{Items: 1, Bytes: 16},
+		Process:   process,
+		Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+		Logger:    logging.NewLogger(nil),
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, cancelledQueue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)), context.Canceled)
+	items, bytes := process.QueueUsage()
+	require.Equal(t, int64(1), items)
+	require.Equal(t, int64(1), bytes, "a failed process reservation must not change usage")
+
+	drainAttributedQueue(t, queue)
+	require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil)), ErrAttributedQueueClosed)
+	drainAttributedQueue(t, cancelledQueue)
+}
+
+func TestAttributedQueueConcurrentDrainJoin(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits: AttributedQueueLimits{Items: 1, Bytes: 1},
+		Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+			close(started)
+			<-release
+			return nil
+		})},
+		Logger: logging.NewLogger(nil),
+	})
+	require.NoError(t, err)
+	queue.Start()
+	require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recorder did not start")
+	}
+
+	firstDrain := make(chan error, 1)
+	go func() { firstDrain <- queue.Drain(context.Background()) }()
+	require.Eventually(t, func() bool {
+		queue.mu.Lock()
+		defer queue.mu.Unlock()
+		return queue.draining
+	}, 2*time.Second, time.Millisecond)
+	secondDrain := make(chan error, 1)
+	secondCtx := &attributedDrainReadyContext{Context: context.Background(), ready: make(chan struct{})}
+	go func() { secondDrain <- queue.Drain(secondCtx) }()
+	select {
+	case <-secondCtx.ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second drain did not reach its join wait")
+	}
+	close(release)
+	require.NoError(t, <-firstDrain)
+	require.NoError(t, <-secondDrain, "a concurrent drain must return the terminal result after joining")
+}
+
+func TestAttributedQueueWorkerAndChannelFences(t *testing.T) {
+	t.Run("worker admission fence closes staging", func(t *testing.T) {
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits:    AttributedQueueLimits{Items: 1, Bytes: 1},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+			Logger:    logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.admission.Lock()
+		queue.workersAccepting = false
+		queue.admission.Unlock()
+		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)), ErrAttributedQueueClosed)
+		require.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		drainAttributedQueue(t, queue)
+	})
+
+	t.Run("unavailable channel releases process reservation", func(t *testing.T) {
+		process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{
+			Decode: 1, Staging: 1, QueueItems: 1, QueueBytes: 1,
+		})
+		require.NoError(t, err)
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits:    AttributedQueueLimits{Items: 1, Bytes: 1},
+			Process:   process,
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+			Logger:    logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.cells["cell-a"].queue = nil
+		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)), ErrQueueFull)
+		items, bytes := process.QueueUsage()
+		require.Zero(t, items)
+		require.Zero(t, bytes)
+		require.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		drainAttributedQueue(t, queue)
+	})
+}
+
+func TestAttributedQueueFinalizeIsIdempotent(t *testing.T) {
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits:    AttributedQueueLimits{Items: 1, Bytes: 1},
+		Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+		Logger:    logging.NewLogger(nil),
+	})
+	require.NoError(t, err)
+	drainAttributedQueue(t, queue)
+	queue.finalize(errors.New("late terminal error"))
+	require.NoError(t, queue.Drain(context.Background()), "a repeated finalize must preserve the original terminal result")
+}
+
 func attributedTestPayload(t *testing.T, cell string, kind AttributedKind, body []byte, pin AttributedPin) AttributedPayload {
 	t.Helper()
 	payload, err := NewAttributedPayload(cell, kind, "/events/bulk", dtos.Metadata{}, body, pin)
@@ -754,6 +915,17 @@ func drainAttributedQueue(t *testing.T, queue *AttributedQueue) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	require.NoError(t, queue.Drain(ctx))
+}
+
+type attributedDrainReadyContext struct {
+	context.Context
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (c *attributedDrainReadyContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.ready) })
+	return c.Context.Done()
 }
 
 type attributedStageGateContext struct {
