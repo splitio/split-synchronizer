@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -29,6 +31,8 @@ var (
 const (
 	attributedDiagnosticIdentifierBytes = 128
 	attributedDiagnosticBytes           = 1024
+	attributedPanicStackBytes           = 4096
+	attributedPanicDiagnosticBytes      = attributedDiagnosticBytes + 1 + attributedPanicStackBytes
 )
 
 // AttributedKind identifies the submission class used for offline policy.
@@ -276,13 +280,14 @@ func (q *AttributedQueue) run(cellReference string, cell *attributedCellQueue) {
 	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			message := fmt.Sprintf(
-				"attributed queue goroutine panic cell=%s panic_type=%T\n%s",
+			header := boundedAttributedDiagnostic(fmt.Sprintf(
+				"attributed queue goroutine panic cell=%q panic_type=%T",
 				boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
 				recovered,
-				debug.Stack(),
-			)
-			q.logger.Error(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
+			), attributedDiagnosticBytes)
+			stack := boundedAttributedDiagnostic(string(debug.Stack()), attributedPanicStackBytes)
+			message := boundedAttributedDiagnostic(header+"\n"+stack, attributedPanicDiagnosticBytes)
+			q.logger.Error(message)
 			q.finalize(ErrAttributedWorkerPanic)
 		}
 	}()
@@ -301,10 +306,18 @@ func (q *AttributedQueue) run(cellReference string, cell *attributedCellQueue) {
 }
 
 func boundedAttributedDiagnostic(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	value = strings.ToValidUTF8(value, "\uFFFD")
 	if len(value) <= maxBytes {
 		return value
 	}
-	return value[:maxBytes]
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
 }
 
 func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue, item attributedQueueItem, err error) {
@@ -333,7 +346,7 @@ func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue
 	q.mu.Unlock()
 	if err != nil {
 		message := fmt.Sprintf(
-			"attributed recorder rejection cell=%s kind=%s path=%s error_type=%T",
+			"attributed recorder rejection cell=%q kind=%s path=%q error_type=%T",
 			boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
 			item.payload.Kind().String(),
 			boundedAttributedDiagnostic(item.payload.Path(), attributedDiagnosticIdentifierBytes),

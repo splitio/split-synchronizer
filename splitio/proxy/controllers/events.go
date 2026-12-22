@@ -46,6 +46,8 @@ func NewEventsServerController(
 }
 
 // ConfigureAttributedBeacons enables bounded exact-cell beacon submission for this controller.
+// It must be called before Register and before the server starts serving.
+// It is not safe for concurrent use with request handling.
 func (c *EventsServerController) ConfigureAttributedBeacons(config AttributedBeaconConfig) error {
 	if err := validateAttributedBeaconConfig(config); err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -234,10 +235,54 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		assert.Zero(t, bytes)
 	})
 
+	t.Run("diagnostic truncation preserves UTF-8 within byte caps", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			value    string
+			maxBytes int
+			want     string
+		}{
+			{name: "split rune", value: "abc界def", maxBytes: 4, want: "abc"},
+			{name: "exact rune boundary", value: "abc界def", maxBytes: 6, want: "abc界"},
+			{name: "invalid input", value: string([]byte{'a', 0xff, 'b'}), maxBytes: 16, want: "a\uFFFDb"},
+			{name: "invalid input at cap", value: string([]byte{'a', 0xff, 'b'}), maxBytes: 2, want: "a"},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				got := boundedAttributedDiagnostic(test.value, test.maxBytes)
+				require.True(t, utf8.ValidString(got))
+				assert.Equal(t, test.want, got)
+				assert.LessOrEqual(t, len(got), test.maxBytes)
+			})
+		}
+	})
+
+	t.Run("test logger captures every level for hostile marker checks", func(t *testing.T) {
+		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+		levels := []struct {
+			name string
+			log  func(...interface{})
+		}{
+			{name: "error", log: logs.Error},
+			{name: "warning", log: logs.Warning},
+			{name: "info", log: logs.Info},
+			{name: "debug", log: logs.Debug},
+			{name: "verbose", log: logs.Verbose},
+		}
+		for _, level := range levels {
+			level.log("hostile-" + level.name + "-marker")
+		}
+		output := logs.String()
+		for _, level := range levels {
+			assert.Contains(t, output, "hostile-"+level.name+"-marker")
+		}
+		assert.Len(t, logs.WarningEntries(), 1, "warnings remain separately addressable")
+	})
+
 	t.Run("definitive rejection logs bounded type-only diagnostics", func(t *testing.T) {
 		logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
-		rejectionCell := "cell-rejection-" + strings.Repeat("c", 256)
-		path := "/events/bulk/" + strings.Repeat("p", 512)
+		rejectionCell := "cell-rejection-\nforged-cell=true-" + strings.Repeat("c", 256)
+		path := "/events/bulk/\nforged-path=true-" + strings.Repeat("p", 512)
 		rejectionErr := &attributedTestRejectionError{message: "rejection-secret-marker payload-body-marker " + strings.Repeat("x", 4096)}
 		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
 			Limits: AttributedQueueLimits{Items: 1, Bytes: 1024},
@@ -264,12 +309,14 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		require.Len(t, warnings, 1, "only the definitive rejection may emit a warning")
 		warning := warnings[0]
 		assert.LessOrEqual(t, len(warning), 1024)
-		assert.Contains(t, warning, "cell="+rejectionCell[:128])
+		assert.Contains(t, warning, fmt.Sprintf("cell=%q", rejectionCell[:128]))
 		assert.Contains(t, warning, "kind=events")
-		assert.Contains(t, warning, "path="+path[:128])
+		assert.Contains(t, warning, fmt.Sprintf("path=%q", path[:128]))
 		assert.Contains(t, warning, "error_type=*tasks.attributedTestRejectionError")
+		assert.NotContains(t, warning, "\nforged-", "quoted identifiers cannot forge log lines")
+		output := logs.String()
 		for _, marker := range []string{"rejection-secret-marker", "payload-body-marker", "unknown-secret-marker"} {
-			assert.NotContains(t, warning, marker)
+			assert.NotContains(t, output, marker)
 		}
 		rejectedBytes := int64(len(body))
 		assert.Equal(t, AttributedAccounting{
@@ -304,8 +351,15 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 			t.Fatal("panicking cell worker did not exit")
 		}
 		output := logs.String()
-		assert.Contains(t, output, "cell=cell-a")
-		assert.LessOrEqual(t, len(output), 1024)
+		assert.Contains(t, output, `cell="cell-a"`)
+		header, stack, found := strings.Cut(output, "\n")
+		require.True(t, found, "panic diagnostic must contain a separate stack")
+		assert.LessOrEqual(t, len(header), 1024)
+		assert.LessOrEqual(t, len(stack), 4096)
+		assert.LessOrEqual(t, len(output), 5121)
+		assert.Contains(t, stack, "runtime/debug.Stack()")
+		assert.Contains(t, stack, "AttributedRecorderFunc.Record", "the panicking recorder frame must survive")
+		assert.Contains(t, stack, "(*AttributedQueue).run(", "the recorder caller frame must survive")
 		assert.NotContains(t, output, "panic-secret-marker")
 		assert.NotContains(t, output, "payload-sdk-marker")
 		assert.Equal(t, int32(1), records.Load())
@@ -356,8 +410,8 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 
 		output := logs.String()
-		assert.Contains(t, output, "cell=cell-a")
-		assert.LessOrEqual(t, len(output), 1024)
+		assert.Contains(t, output, `cell="cell-a"`)
+		assert.LessOrEqual(t, len(output), 5121)
 		assert.NotContains(t, output, "panic-secret-marker")
 		beforeDrain := queue.Accounting("cell-b")
 		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Accepted)
@@ -738,6 +792,7 @@ func (e *attributedTestRejectionError) Error() string { return e.message }
 type attributedTestLogger struct {
 	logging.LoggerInterface
 	mu           sync.Mutex
+	entries      []string
 	errorEntries []string
 	warnings     []string
 }
@@ -745,22 +800,41 @@ type attributedTestLogger struct {
 func (l *attributedTestLogger) Error(msg ...interface{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.errorEntries = append(l.errorEntries, fmt.Sprint(msg...))
+	entry := fmt.Sprint(msg...)
+	l.entries = append(l.entries, entry)
+	l.errorEntries = append(l.errorEntries, entry)
 }
 
 func (l *attributedTestLogger) Warning(msg ...interface{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.warnings = append(l.warnings, fmt.Sprint(msg...))
+	entry := fmt.Sprint(msg...)
+	l.entries = append(l.entries, entry)
+	l.warnings = append(l.warnings, entry)
+}
+
+func (l *attributedTestLogger) Info(msg ...interface{}) {
+	l.record(msg...)
+}
+
+func (l *attributedTestLogger) Debug(msg ...interface{}) {
+	l.record(msg...)
+}
+
+func (l *attributedTestLogger) Verbose(msg ...interface{}) {
+	l.record(msg...)
+}
+
+func (l *attributedTestLogger) record(msg ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, fmt.Sprint(msg...))
 }
 
 func (l *attributedTestLogger) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entries := make([]string, 0, len(l.errorEntries)+len(l.warnings))
-	entries = append(entries, l.errorEntries...)
-	entries = append(entries, l.warnings...)
-	return strings.Join(entries, "\n")
+	return strings.Join(l.entries, "\n")
 }
 
 func (l *attributedTestLogger) WarningEntries() []string {

@@ -29,11 +29,14 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 	metadata := &dtos.Metadata{SDKVersion: "go-1.2.3", MachineIP: "1.2.3.4", MachineName: "machine"}
 
 	t.Run("legacy payload and HTTP status are compatible", func(t *testing.T) {
-		received := make(chan []byte, 1)
+		type readResult struct {
+			body []byte
+			err  error
+		}
+		received := make(chan readResult, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
-			require.NoError(t, err)
-			received <- body
+			received <- readResult{body: body, err: err}
 			w.WriteHeader(http.StatusBadGateway)
 		}))
 		defer server.Close()
@@ -44,8 +47,9 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		require.NoError(t, listener.Submit(impressions, metadata))
 
 		select {
-		case body := <-received:
-			assert.JSONEq(t, `{"impressions":[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on","time":1,"changeNumber":2,"label":"label"}]}],"sdkVersion":"go-1.2.3","machineIP":"1.2.3.4","machineName":"machine"}`, string(body))
+		case result := <-received:
+			require.NoError(t, result.err)
+			assert.JSONEq(t, `{"impressions":[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on","time":1,"changeNumber":2,"label":"label"}]}],"sdkVersion":"go-1.2.3","machineIP":"1.2.3.4","machineName":"machine"}`, string(result.body))
 		case <-time.After(2 * time.Second):
 			t.Fatal("listener did not post the legacy payload")
 		}

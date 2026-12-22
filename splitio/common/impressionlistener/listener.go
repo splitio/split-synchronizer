@@ -303,16 +303,7 @@ func (l *ImpressionBulkListenerImpl) signalLocked() {
 }
 
 func (l *ImpressionBulkListenerImpl) post(imps impressionListenerPostBody) error {
-	data, err := json.Marshal(imps)
-	if err != nil {
-		return fmt.Errorf("error serializing impressions: %w", err)
-	}
-
-	request, err := http.NewRequest(http.MethodPost, l.endpoint, bytes.NewBuffer(data))
-	if err != nil {
-		return fmt.Errorf("creating impression listener request: %w", err)
-	}
-	return l.do(request)
+	return l.postWithContext(context.Background(), imps)
 }
 
 func (l *ImpressionBulkListenerImpl) postWithContext(ctx context.Context, imps impressionListenerPostBody) error {
