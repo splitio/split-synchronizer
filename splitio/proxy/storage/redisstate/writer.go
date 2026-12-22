@@ -129,8 +129,8 @@ var (
 )
 
 // classify maps a Redis or client error to its class. The order is the table: configuration (READONLY) and transient first (even inside a Lua
-// wrapper), then the environment mismatch and fenced markers, then permanent (a permanent marker or a Lua runtime error), and
-// anything else is unknown.
+// wrapper), then exact-head purge-invalid so member text cannot trigger environment or fenced handling, then those markers, then
+// permanent (another permanent marker or a Lua runtime error), and anything else is unknown.
 func classify(err error) errClass {
 	msg := err.Error()
 	head := errHead(msg)
@@ -141,6 +141,8 @@ func classify(err error) errClass {
 	case slices.Contains(transientHeads, head), slices.Contains(transientTexts, msg), errors.As(err, &netErr),
 		errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.EPIPE):
 		return errTransient
+	case head == PurgeInvalidMarker:
+		return errPermanent
 	case ErrorHasMarker(err, EnvMismatchMarker):
 		return errEnvMismatch
 	case ErrorHasMarker(err, FencedMarker):

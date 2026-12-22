@@ -74,7 +74,8 @@ end
 // the entity script (lenient). It selects up to limit rows of the removal clock older than cutoff, then for every valid
 // row writes max(existing watermark, row CN) into the purged zset and deletes the data, index and removal entries, all
 // in the one script call. A row is valid when the index holds a numeric change number for it. Strict mode raises
-// PROXY_PURGE_INVALID before any write when a selected row is invalid. Lenient mode leaves an invalid row untouched, so
+// PROXY_PURGE_INVALID with the safely quoted member before any write when a selected row is invalid. Lenient mode leaves an
+// invalid row untouched, so
 // a resync can rebuild its index entry. Lenient mode pages past invalid rows but inspects at most 10 x limit removal
 // rows per invocation, so a larger invalid prefix can leave later valid rows for a future repair; every page is read
 // before the first write. Strict purge selection is unchanged. The max is done here, not with ZADD GT, which needs Redis 6.2.
@@ -102,7 +103,7 @@ const luaExpire = `local function expireEntities(dataKey, indexKey, removedKey, 
         names[#names + 1] = name
         cns[#names] = tonumber(sc)
       elseif strict then
-        error('PROXY_PURGE_INVALID')
+        error(string.format('PROXY_PURGE_INVALID member=%q', name))
       end
     end
   end

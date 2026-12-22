@@ -1766,20 +1766,21 @@ func TestPurgeWrongTypeWritesNothing(t *testing.T) {
 }
 
 func TestPurgeMissingChangeNumberWritesNothing(t *testing.T) {
+	const name = `bad "quoted" name`
 	for _, g := range entityGroups {
 		for label, setup := range map[string]func(e *scriptEnv, k []string){
 			"no index entry": func(e *scriptEnv, k []string) {
-				require.Nil(e.t, e.client.Eval(`redis.call('ZREM', KEYS[1], 'bad') return 1`, []string{k[2]}))
+				require.Nil(e.t, e.client.Eval(`redis.call('ZREM', KEYS[1], ARGV[1]) return 1`, []string{k[2]}, name))
 			},
 			"nonnumeric cn": func(e *scriptEnv, k []string) {
-				require.Nil(e.t, e.client.Eval(`redis.call('ZADD', KEYS[1], '1.5', 'bad') return 1`, []string{k[2]}))
+				require.Nil(e.t, e.client.Eval(`redis.call('ZADD', KEYS[1], '1.5', ARGV[1]) return 1`, []string{k[2]}, name))
 			},
 		} {
 			for _, fingerprint := range []string{"present", "absent"} {
 				t.Run(g.name+" "+label+" fingerprint "+fingerprint, func(t *testing.T) {
 					e := newScriptEnv(t)
 					k := g.keys(e)
-					require.Nil(t, g.write(e, testFp, testLongRetention, 9, ent{"good", 8, true, `{}`}, ent{"bad", 9, true, `{}`}))
+					require.Nil(t, g.write(e, testFp, testLongRetention, 9, ent{"good", 8, true, `{}`}, ent{name, 9, true, `{}`}))
 					setup(e, k)
 					if fingerprint == "absent" {
 						// a refused purge must not claim the environment by writing the fingerprint
@@ -1788,7 +1789,8 @@ func TestPurgeMissingChangeNumberWritesNothing(t *testing.T) {
 					before := e.dumpAll()
 					err := e.purgeEntities(k, 0, true)
 					require.NotNil(t, err)
-					assert.True(t, ErrorHasMarker(err, PurgeInvalidMarker), err.Error())
+					assert.Equal(t, PurgeInvalidMarker, errHead(err.Error()), err.Error())
+					assert.Contains(t, err.Error(), `member="bad \"quoted\" name"`, err.Error())
 					assert.Equal(t, before, e.dumpAll(), "no fingerprint, watermark, delete or count write")
 				})
 			}

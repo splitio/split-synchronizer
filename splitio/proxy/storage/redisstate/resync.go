@@ -454,10 +454,11 @@ func (w *Writer) purge() error {
 	batch := w.purgeBatch()
 	retention := w.opts.Retention.Milliseconds()
 	type target struct {
+		label   string
 		keys    []string
 		hasData string
 	}
-	targets := []target{{w.keys.FlagScriptKeys(), "1"}, {w.keys.RuleBasedSegmentScriptKeys(), "1"}}
+	targets := []target{{"flags", w.keys.FlagScriptKeys(), "1"}, {"rule-based segments", w.keys.RuleBasedSegmentScriptKeys(), "1"}}
 	for _, t := range targets {
 		for iter := 1; ; iter++ {
 			if w.stopped() {
@@ -468,7 +469,12 @@ func (w *Writer) purge() error {
 				break
 			}
 			err := w.retry("expiry purge", func() error {
-				return w.writeEval(PurgeScript, slices.Concat(t.keys, []string{w.keys.PurgeLast(), w.keys.Lease()}), w.fingerprint, retention, batch, t.hasData, w.opts.Owner, w.opts.Token)
+				err := w.writeEval(PurgeScript, slices.Concat(t.keys, []string{w.keys.PurgeLast(), w.keys.Lease()}), w.fingerprint, retention, batch, t.hasData, w.opts.Owner, w.opts.Token)
+				if err != nil && errHead(err.Error()) == PurgeInvalidMarker {
+					// Keep the Redis error first so retry's exact-head classification still sees the marker.
+					return fmt.Errorf("%w: purging %s", err, t.label)
+				}
+				return err
 			})
 			if err != nil {
 				return err
