@@ -1,0 +1,612 @@
+package tasks
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
+	t.Run("per-cell item and byte bounds include pre-acceptance drops", func(t *testing.T) {
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits:    AttributedQueueLimits{Items: 1, Bytes: 5},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil })},
+			Logger:    logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		first := attributedTestPayload(t, "cell-a", AttributedEvents, []byte("1234"), nil)
+		second := attributedTestPayload(t, "cell-a", AttributedEvents, []byte("1234"), nil)
+		tooLarge := attributedTestPayload(t, "cell-a", AttributedEvents, []byte("123456"), nil)
+		require.NoError(t, queue.Stage(context.Background(), first))
+		require.ErrorIs(t, queue.Stage(context.Background(), second), ErrQueueFull)
+		require.ErrorIs(t, queue.Stage(context.Background(), tooLarge), ErrQueueFull)
+		cancelledCtx, cancelOffer := context.WithCancel(context.Background())
+		cancelOffer()
+		cancelled := attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)
+		require.ErrorIs(t, queue.Stage(cancelledCtx, cancelled), context.Canceled)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, queue.Drain(ctx))
+		assert.Equal(t, AttributedAccounting{
+			Accepted:                AttributedCount{Items: 1, Bytes: 4},
+			DroppedBeforeAcceptance: AttributedCount{Items: 3, Bytes: 11},
+			Undrained:               AttributedCount{Items: 1, Bytes: 4},
+		}, queue.Accounting("cell-a"))
+	})
+
+	t.Run("one blocked cell does not share head-of-line blocking", func(t *testing.T) {
+		startedA := make(chan struct{}, 1)
+		releaseA := make(chan struct{})
+		deliveredB := make(chan AttributedPayload, 1)
+		recorderA := AttributedRecorderFunc(func(ctx context.Context, payload AttributedPayload) error {
+			startedA <- struct{}{}
+			select {
+			case <-releaseA:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		recorderB := AttributedRecorderFunc(func(_ context.Context, payload AttributedPayload) error {
+			deliveredB <- payload
+			return nil
+		})
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 2, Bytes: 1024},
+			Recorders: map[string]AttributedRecorder{
+				"cell-a": recorderA,
+				"cell-b": recorderB,
+			},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("a"), nil)))
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-b", AttributedEvents, []byte("b"), nil)))
+
+		select {
+		case <-startedA:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell A recorder did not start")
+		}
+		select {
+		case payload := <-deliveredB:
+			assert.Equal(t, "cell-b", payload.Cell())
+			assert.Equal(t, []byte("b"), payload.Body())
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked cell A delayed cell B")
+		}
+		close(releaseA)
+		drainAttributedQueue(t, queue)
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-a").Forwarded)
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-b").Forwarded)
+	})
+
+	t.Run("payload is immutable and pin is released before recording", func(t *testing.T) {
+		source := []byte("original")
+		pin := &attributedTestPin{}
+		payload := attributedTestPayload(t, "cell-a", AttributedImpressions, source, pin)
+		source[0] = 'X'
+		recorderCalled := make(chan error, 1)
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 1, Bytes: 1024},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(_ context.Context, got AttributedPayload) error {
+				if !pin.released.Load() {
+					recorderCalled <- errors.New("generation pin was not released")
+					return nil
+				}
+				if string(got.Body()) != "original" {
+					recorderCalled <- fmt.Errorf("payload changed to %q", got.Body())
+					return nil
+				}
+				recorderCalled <- nil
+				return nil
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), payload))
+		select {
+		case err := <-recorderCalled:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("recorder was not called")
+		}
+		assert.Equal(t, int32(1), pin.releases.Load())
+		drainAttributedQueue(t, queue)
+	})
+
+	t.Run("materialization and constructor failures are explicit", func(t *testing.T) {
+		releaseErr := errors.New("pin release failed")
+		failingPin := &attributedTestPin{err: releaseErr}
+		_, err := NewAttributedPayload("cell-a", AttributedEvents, "/events/bulk", dtos.Metadata{}, []byte("x"), failingPin)
+		require.ErrorIs(t, err, releaseErr)
+		assert.Equal(t, int32(1), failingPin.releases.Load())
+
+		invalidPin := &attributedTestPin{}
+		_, err = NewAttributedPayload("", AttributedEvents, "/events/bulk", dtos.Metadata{}, []byte("x"), invalidPin)
+		require.ErrorIs(t, err, ErrInvalidAttributedPayload)
+		assert.Equal(t, int32(1), invalidPin.releases.Load(), "invalid materialization still releases its held pin")
+
+		_, err = NewAttributedQueue(context.Background(), AttributedQueueConfig{})
+		require.ErrorIs(t, err, ErrInvalidAttributedQueueConfig)
+		_, err = NewProcessSubmissionAdmission(ProcessSubmissionLimits{})
+		require.ErrorIs(t, err, ErrInvalidProcessSubmissionLimits)
+	})
+
+	t.Run("terminal accounting keeps unknown receiver outcomes undrained", func(t *testing.T) {
+		terminalErr := errors.New("definitive receiver rejection")
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 1, Bytes: 1024},
+			Recorders: map[string]AttributedRecorder{
+				"forwarded": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil }),
+				"rejected":  AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return terminalErr }),
+				"unknown": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					return fmt.Errorf("receiver acknowledgement: %w", ErrReceiverOutcomeUnknown)
+				}),
+			},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		for _, cell := range []string{"forwarded", "rejected", "unknown"} {
+			require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, cell, AttributedEvents, []byte("xy"), nil)))
+		}
+		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "unregistered", AttributedEvents, []byte("xy"), nil)), ErrUnknownAttributedCell)
+		assert.Zero(t, queue.Accounting("unregistered"), "an unregistered cell has no fallback ledger or recorder")
+		drainAttributedQueue(t, queue)
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, queue.Accounting("forwarded").Forwarded)
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, queue.Accounting("rejected").Rejected)
+		unknown := queue.Accounting("unknown")
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, unknown.Undrained)
+		assert.Zero(t, unknown.Forwarded)
+		assert.Zero(t, unknown.Rejected)
+		for _, cell := range []string{"forwarded", "rejected", "unknown"} {
+			accounting := queue.Accounting(cell)
+			assert.Equal(t, accounting.Accepted, AttributedCount{
+				Items: accounting.Forwarded.Items + accounting.Rejected.Items + accounting.Undrained.Items,
+				Bytes: accounting.Forwarded.Bytes + accounting.Rejected.Bytes + accounting.Undrained.Bytes,
+			})
+		}
+	})
+
+	t.Run("recorder panic fences admission and stops the worker", func(t *testing.T) {
+		var records atomic.Int32
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				records.Add(1)
+				panic("recorder test panic")
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("one"), nil)))
+		select {
+		case <-queue.cells["cell-a"].done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("panicking cell worker did not exit")
+		}
+		assert.Equal(t, int32(1), records.Load())
+		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil)), ErrAttributedQueueClosed)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.ErrorIs(t, queue.Drain(ctx), ErrAttributedWorkerPanic)
+		assert.Equal(t, int32(1), records.Load(), "a dead worker must not record later offers")
+		assert.Equal(t, AttributedAccounting{
+			Accepted:                AttributedCount{Items: 1, Bytes: 3},
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+			Undrained:               AttributedCount{Items: 1, Bytes: 3},
+		}, queue.Accounting("cell-a"))
+	})
+
+	t.Run("recorder panic freezes peer cancellation as undrained before drain", func(t *testing.T) {
+		cellBStarted := make(chan struct{})
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
+			Recorders: map[string]AttributedRecorder{
+				"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					panic("recorder test panic")
+				}),
+				"cell-b": AttributedRecorderFunc(func(ctx context.Context, _ AttributedPayload) error {
+					close(cellBStarted)
+					<-ctx.Done()
+					return ctx.Err()
+				}),
+			},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-b", AttributedEvents, []byte("bb"), nil)))
+		select {
+		case <-cellBStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("peer recorder did not start")
+		}
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("a"), nil)))
+		for _, cell := range []string{"cell-a", "cell-b"} {
+			select {
+			case <-queue.cells[cell].done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s worker did not exit after panic cancellation", cell)
+			}
+		}
+
+		beforeDrain := queue.Accounting("cell-b")
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Accepted)
+		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Undrained, "peer cancellation must be frozen before the recorder can return")
+		assert.Zero(t, beforeDrain.Rejected, "panic-induced peer cancellation is not a definitive rejection")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.ErrorIs(t, queue.Drain(ctx), ErrAttributedWorkerPanic)
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 1, Bytes: 2},
+			Undrained: AttributedCount{Items: 1, Bytes: 2},
+		}, queue.Accounting("cell-b"))
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 1, Bytes: 1},
+			Undrained: AttributedCount{Items: 1, Bytes: 1},
+		}, queue.Accounting("cell-a"))
+	})
+
+	t.Run("concurrent drain has one fence and late work drops once", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 1, Bytes: 16},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(ctx context.Context, _ AttributedPayload) error {
+				started <- struct{}{}
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("one"), nil)))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("recorder did not start")
+		}
+
+		firstCtx, firstCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer firstCancel()
+		firstDrain := make(chan error, 1)
+		go func() { firstDrain <- queue.Drain(firstCtx) }()
+		require.Eventually(t, func() bool {
+			queue.mu.Lock()
+			defer queue.mu.Unlock()
+			return !queue.accepting
+		}, 2*time.Second, time.Millisecond)
+
+		secondCtx, secondCancel := context.WithCancel(context.Background())
+		secondCancel()
+		require.ErrorIs(t, queue.Drain(secondCtx), context.Canceled)
+		close(release)
+		select {
+		case err := <-firstDrain:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("first drain did not finish")
+		}
+		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil)), ErrAttributedQueueClosed)
+		assert.Equal(t, AttributedAccounting{
+			Accepted:                AttributedCount{Items: 1, Bytes: 3},
+			Forwarded:               AttributedCount{Items: 1, Bytes: 3},
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+		}, queue.Accounting("cell-a"))
+	})
+
+	t.Run("parent cancellation rejects live offers after workers exit", func(t *testing.T) {
+		process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{Decode: 1, Staging: 1, QueueItems: 2, QueueBytes: 4})
+		require.NoError(t, err)
+		parent, cancel := context.WithCancel(context.Background())
+		var records atomic.Int32
+		queue, err := NewAttributedQueue(parent, AttributedQueueConfig{
+			Limits:  AttributedQueueLimits{Items: 2, Bytes: 4},
+			Process: process,
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				records.Add(1)
+				return nil
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		cancel()
+		select {
+		case <-queue.cells["cell-a"].done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell worker did not exit after parent cancellation")
+		}
+
+		stageErr := queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil))
+		require.ErrorIs(t, stageErr, context.Canceled)
+		assert.Zero(t, queue.Accounting("cell-a").Accepted)
+		items, bytes := process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+		drainAttributedQueue(t, queue)
+		assert.Equal(t, AttributedAccounting{
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+		}, queue.Accounting("cell-a"))
+		items, bytes = process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+		assert.Zero(t, records.Load())
+	})
+
+	t.Run("parent cancellation between entry check and enqueue drops the offer", func(t *testing.T) {
+		process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{Decode: 1, Staging: 1, QueueItems: 2, QueueBytes: 8})
+		require.NoError(t, err)
+		parent, cancel := context.WithCancel(context.Background())
+		queue, err := NewAttributedQueue(parent, AttributedQueueConfig{
+			Limits:  AttributedQueueLimits{Items: 2, Bytes: 8},
+			Process: process,
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				return nil
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		gate := &attributedStageGateContext{
+			Context: context.Background(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		stageResult := make(chan error, 1)
+		go func() {
+			stageResult <- queue.Stage(gate, attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil))
+		}()
+		select {
+		case <-gate.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stage did not reach the offer context check")
+		}
+		cancel()
+		select {
+		case <-queue.cells["cell-a"].done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell worker did not exit before Stage resumed")
+		}
+		close(gate.release)
+		select {
+		case stageErr := <-stageResult:
+			require.ErrorIs(t, stageErr, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stage did not finish after cancellation")
+		}
+		items, bytes := process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+		assert.Equal(t, AttributedAccounting{
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+		}, queue.Accounting("cell-a"))
+		drainAttributedQueue(t, queue)
+		items, bytes = process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+		assert.Equal(t, AttributedAccounting{
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+		}, queue.Accounting("cell-a"))
+	})
+
+	t.Run("offers accepted before parent cancellation remain exactly undrained", func(t *testing.T) {
+		process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{Decode: 1, Staging: 1, QueueItems: 3, QueueBytes: 8})
+		require.NoError(t, err)
+		parent, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		queue, err := NewAttributedQueue(parent, AttributedQueueConfig{
+			Limits:  AttributedQueueLimits{Items: 3, Bytes: 8},
+			Process: process,
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(ctx context.Context, _ AttributedPayload) error {
+				close(started)
+				<-ctx.Done()
+				return ErrReceiverOutcomeUnknown
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("one"), nil)))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first recorder did not start")
+		}
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("four"), nil)))
+		items, bytes := process.QueueUsage()
+		assert.Equal(t, int64(2), items)
+		assert.Equal(t, int64(7), bytes)
+		cancel()
+		select {
+		case <-queue.cells["cell-a"].done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell worker did not exit after cancellation")
+		}
+		drainAttributedQueue(t, queue)
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 2, Bytes: 7},
+			Undrained: AttributedCount{Items: 2, Bytes: 7},
+		}, queue.Accounting("cell-a"))
+		items, bytes = process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+	})
+
+	t.Run("recorder parent cancellation remains undrained", func(t *testing.T) {
+		process, err := NewProcessSubmissionAdmission(ProcessSubmissionLimits{Decode: 1, Staging: 1, QueueItems: 1, QueueBytes: 3})
+		require.NoError(t, err)
+		parent, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		queue, err := NewAttributedQueue(parent, AttributedQueueConfig{
+			Limits:  AttributedQueueLimits{Items: 1, Bytes: 3},
+			Process: process,
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(ctx context.Context, _ AttributedPayload) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("one"), nil)))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("recorder did not start")
+		}
+		cancel()
+		select {
+		case <-queue.cells["cell-a"].done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell worker did not exit after cancellation")
+		}
+		drainAttributedQueue(t, queue)
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 1, Bytes: 3},
+			Undrained: AttributedCount{Items: 1, Bytes: 3},
+		}, queue.Accounting("cell-a"))
+		items, bytes := process.QueueUsage()
+		assert.Zero(t, items)
+		assert.Zero(t, bytes)
+	})
+
+	t.Run("expired drain does not record queued undrained work later", func(t *testing.T) {
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		allowReturn := make(chan struct{})
+		var records atomic.Int32
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 2, Bytes: 16},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(ctx context.Context, _ AttributedPayload) error {
+				if records.Add(1) == 1 {
+					close(started)
+					<-ctx.Done()
+					close(cancelled)
+					<-allowReturn
+					return ctx.Err()
+				}
+				return nil
+			})},
+			Logger: logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("a"), nil)))
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("b"), nil)))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first recorder did not start")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, queue.Drain(ctx), context.Canceled)
+		select {
+		case <-cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("recorder did not observe queue cancellation")
+		}
+		joinCtx, joinCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		joinErr := queue.Drain(joinCtx)
+		joinCancel()
+		close(allowReturn)
+		require.ErrorIs(t, joinErr, context.DeadlineExceeded, "a later drain must wait for the non-cooperative recorder")
+		joinedCtx, joinedCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer joinedCancel()
+		require.ErrorIs(t, queue.Drain(joinedCtx), context.Canceled)
+		select {
+		case <-queue.cells["cell-a"].done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cell worker did not exit after drain expiry")
+		}
+		assert.Equal(t, int32(1), records.Load(), "no queued item may be recorded after the terminal snapshot")
+		assert.Equal(t, AttributedAccounting{
+			Accepted:  AttributedCount{Items: 2, Bytes: 2},
+			Undrained: AttributedCount{Items: 2, Bytes: 2},
+		}, queue.Accounting("cell-a"))
+	})
+
+	t.Run("offline telemetry drops without recorder or background reattempt", func(t *testing.T) {
+		var records atomic.Int32
+		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+			Limits: AttributedQueueLimits{Items: 1, Bytes: 1024},
+			Recorders: map[string]AttributedRecorder{"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				records.Add(1)
+				return nil
+			})},
+			Offline: true,
+			Logger:  logging.NewLogger(nil),
+		})
+		require.NoError(t, err)
+		queue.Start()
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedTelemetry, []byte("telemetry"), nil)))
+		drainAttributedQueue(t, queue)
+		assert.Zero(t, records.Load())
+		assert.Equal(t, AttributedAccounting{
+			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 9},
+		}, queue.Accounting("cell-a"))
+	})
+}
+
+func attributedTestPayload(t *testing.T, cell string, kind AttributedKind, body []byte, pin AttributedPin) AttributedPayload {
+	t.Helper()
+	payload, err := NewAttributedPayload(cell, kind, "/events/bulk", dtos.Metadata{}, body, pin)
+	require.NoError(t, err)
+	return payload
+}
+
+func drainAttributedQueue(t *testing.T, queue *AttributedQueue) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, queue.Drain(ctx))
+}
+
+type attributedStageGateContext struct {
+	context.Context
+	entered  chan struct{}
+	release  chan struct{}
+	signaled atomic.Bool
+}
+
+func (c *attributedStageGateContext) Err() error {
+	if c.signaled.CompareAndSwap(false, true) {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Context.Err()
+}
+
+type attributedTestPin struct {
+	released atomic.Bool
+	releases atomic.Int32
+	err      error
+}
+
+func (p *attributedTestPin) Release() error {
+	p.released.Store(true)
+	p.releases.Add(1)
+	return p.err
+}

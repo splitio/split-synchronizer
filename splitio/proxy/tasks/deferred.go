@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"context"
 	"errors"
 	"sync"
 
@@ -28,6 +29,107 @@ var ErrQueueFull = errors.New("queue is full, data not pushed")
 type DeferredRecordingTask interface {
 	Stage(rawData interface{}) error
 	tasks.Task
+}
+
+var (
+	// ErrProcessSubmissionOverloaded reports that all decode or staging slots are occupied.
+	ErrProcessSubmissionOverloaded = errors.New("process submission capacity is full")
+	// ErrInvalidProcessSubmissionLimits reports a non-positive process submission bound.
+	ErrInvalidProcessSubmissionLimits = errors.New("process submission limits must be positive")
+)
+
+// ProcessSubmissionLimits bounds decode, staging, and accepted queued overlap across cells.
+type ProcessSubmissionLimits struct {
+	// Decode bounds concurrent request decode slots.
+	Decode int
+	// Staging bounds concurrent immutable payload staging slots.
+	Staging int
+	// QueueItems bounds accepted queued batches across all cells.
+	QueueItems int64
+	// QueueBytes bounds accepted queued payload bytes across all cells.
+	QueueBytes int64
+}
+
+// ProcessSubmissionAdmission owns process-wide submission reservations. It starts no goroutines.
+type ProcessSubmissionAdmission struct {
+	limits  ProcessSubmissionLimits
+	decode  chan struct{}
+	staging chan struct{}
+
+	mu         sync.Mutex
+	queueItems int64
+	queueBytes int64
+}
+
+// NewProcessSubmissionAdmission validates and constructs independent process bounds.
+func NewProcessSubmissionAdmission(limits ProcessSubmissionLimits) (*ProcessSubmissionAdmission, error) {
+	if limits.Decode <= 0 || limits.Staging <= 0 || limits.QueueItems <= 0 || limits.QueueBytes <= 0 {
+		return nil, ErrInvalidProcessSubmissionLimits
+	}
+	return &ProcessSubmissionAdmission{
+		limits:  limits,
+		decode:  make(chan struct{}, limits.Decode),
+		staging: make(chan struct{}, limits.Staging),
+	}, nil
+}
+
+// AcquireDecode reserves one process decode slot without waiting for another request.
+func (a *ProcessSubmissionAdmission) AcquireDecode(ctx context.Context) (func(), error) {
+	return acquireProcessSlot(ctx, a.decode)
+}
+
+// AcquireStaging reserves one process staging slot without waiting for another request.
+func (a *ProcessSubmissionAdmission) AcquireStaging(ctx context.Context) (func(), error) {
+	return acquireProcessSlot(ctx, a.staging)
+}
+
+func acquireProcessSlot(ctx context.Context, slots chan struct{}) (func(), error) {
+	select {
+	case slots <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-slots }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+		return nil, ErrProcessSubmissionOverloaded
+	}
+}
+
+// QueueUsage returns the exact process-wide accepted item and staged-byte reservations.
+func (a *ProcessSubmissionAdmission) QueueUsage() (int64, int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.queueItems, a.queueBytes
+}
+
+func (a *ProcessSubmissionAdmission) reserveQueue(items, bytes int64) (*processQueueReservation, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if items > a.limits.QueueItems-a.queueItems || bytes > a.limits.QueueBytes-a.queueBytes {
+		return nil, ErrQueueFull
+	}
+	a.queueItems += items
+	a.queueBytes += bytes
+	return &processQueueReservation{owner: a, items: items, bytes: bytes}, nil
+}
+
+type processQueueReservation struct {
+	owner *ProcessSubmissionAdmission
+	items int64
+	bytes int64
+	once  sync.Once
+}
+
+func (r *processQueueReservation) release() {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() {
+		r.owner.mu.Lock()
+		r.owner.queueItems -= r.items
+		r.owner.queueBytes -= r.bytes
+		r.owner.mu.Unlock()
+	})
 }
 
 // WorkerFactory defines the signature of a function for instantiating workers

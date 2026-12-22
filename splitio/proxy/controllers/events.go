@@ -23,6 +23,7 @@ type EventsServerController struct {
 	eventsSink          tasks.DeferredRecordingTask
 	listener            impressionlistener.ImpressionBulkListener
 	apikeyValidator     func(string) bool
+	beacon              *AttributedBeaconConfig
 }
 
 // NewEventsServerController returns a new events server controller
@@ -42,6 +43,15 @@ func NewEventsServerController(
 		listener:            listener,
 		apikeyValidator:     apikeyValidator,
 	}
+}
+
+// ConfigureAttributedBeacons enables bounded exact-cell beacon submission for this controller.
+func (c *EventsServerController) ConfigureAttributedBeacons(config AttributedBeaconConfig) error {
+	if err := validateAttributedBeaconConfig(config); err != nil {
+		return err
+	}
+	c.beacon = &config
+	return nil
 }
 
 // Register mounts events-server endpoints onto the suppplied routers
@@ -93,43 +103,20 @@ func (c *EventsServerController) TestImpressionsBulk(ctx *gin.Context) {
 
 // TestImpressionsBeacon accepts beacon style posts with impressions payload
 func (c *EventsServerController) TestImpressionsBeacon(ctx *gin.Context) {
-	if ctx.Request.Body == nil {
-		c.logger.Error("Nil body when testImpressions/beacon request.")
-
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	data, err := io.ReadAll(ctx.Request.Body)
-	if err != nil {
-		c.logger.Error("Error reading testImpressions/beacon request body: ", err)
-		ctx.JSON(http.StatusInternalServerError, nil)
-		return
-	}
-
-	var body beaconMessage
-	if err := json.Unmarshal([]byte(data), &body); err != nil {
-		c.logger.Error("Error unmarshaling json in testImpressions/beacon request body: ", err)
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	if !c.apikeyValidator(body.Token) {
-		c.logger.Error("Unknown/invalid token when parsing testImpressions/beacon request", err)
-		ctx.AbortWithStatus(401)
-		return
-	}
-
-	err = c.impressionsSink.Stage(internal.NewRawImpressions(dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}, "", body.Entries))
-	if err != nil {
-		if err == tasks.ErrQueueFull {
-			ctx.AbortWithStatusJSON(500, "Impressions queue is full, please retry later.")
-		} else {
-			ctx.AbortWithStatusJSON(500, "Unknown error when trying to push impressions into the staging queue")
-		}
-		return
-	}
-	ctx.JSON(http.StatusNoContent, nil)
+	serveBeacon(
+		ctx,
+		c.beacon,
+		c.apikeyValidator,
+		tasks.AttributedImpressions,
+		"/testImpressions/bulk",
+		eventsBeaconScope(),
+		func(metadata dtos.Metadata, entries json.RawMessage) error {
+			return c.impressionsSink.Stage(internal.NewRawImpressions(metadata, "", entries))
+		},
+		"Impressions queue is full, please retry later.",
+		"Unknown error when trying to push impressions into the staging queue",
+		c.logger,
+	)
 }
 
 // TestImpressionsCount accepts impression count payloads
@@ -158,43 +145,20 @@ func (c *EventsServerController) TestImpressionsCount(ctx *gin.Context) {
 
 // TestImpressionsCountBeacon accepts beacon style posts with impression count payload
 func (c *EventsServerController) TestImpressionsCountBeacon(ctx *gin.Context) {
-	if ctx.Request.Body == nil {
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	data, err := io.ReadAll(ctx.Request.Body)
-	if err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusInternalServerError, nil)
-		return
-	}
-
-	var body beaconMessage
-	if err := json.Unmarshal([]byte(data), &body); err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	if !c.apikeyValidator(body.Token) {
-		ctx.AbortWithStatus(401)
-		return
-	}
-
-	code := http.StatusNoContent
-
-	err = c.impressionCountSink.Stage(internal.NewRawImpressionCounts(dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}, body.Entries))
-	if err != nil {
-		if err == tasks.ErrQueueFull {
-			ctx.AbortWithStatusJSON(500, "Impressions count queue is full, please retry later.")
-		} else {
-			ctx.AbortWithStatusJSON(500, "Unknown error when trying to push impressions into the staging queue")
-		}
-		return
-	}
-
-	ctx.JSON(code, nil)
+	serveBeacon(
+		ctx,
+		c.beacon,
+		c.apikeyValidator,
+		tasks.AttributedImpressions,
+		"/testImpressions/count",
+		eventsBeaconScope(),
+		func(metadata dtos.Metadata, entries json.RawMessage) error {
+			return c.impressionCountSink.Stage(internal.NewRawImpressionCounts(metadata, entries))
+		},
+		"Impressions count queue is full, please retry later.",
+		"Unknown error when trying to push impressions into the staging queue",
+		c.logger,
+	)
 }
 
 // EventsBulk accepts incoming event bulks
@@ -221,40 +185,20 @@ func (c *EventsServerController) EventsBulk(ctx *gin.Context) {
 
 // EventsBulkBeacon accepts incoming event bulks in a beacon-style request
 func (c *EventsServerController) EventsBulkBeacon(ctx *gin.Context) {
-	if ctx.Request.Body == nil {
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	data, err := io.ReadAll(ctx.Request.Body)
-	if err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusInternalServerError, nil)
-		return
-	}
-
-	var body beaconMessage
-	if err := json.Unmarshal([]byte(data), &body); err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	if !c.apikeyValidator(body.Token) {
-		ctx.AbortWithStatus(401)
-		return
-	}
-
-	err = c.eventsSink.Stage(internal.NewRawEvents(dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}, body.Entries))
-	if err != nil {
-		if err == tasks.ErrQueueFull {
-			ctx.AbortWithStatusJSON(500, "Events queue is full, please retry later.")
-		} else {
-			ctx.AbortWithStatusJSON(500, "Unknown error when trying to push events into the staging queue")
-		}
-		return
-	}
-	ctx.JSON(http.StatusNoContent, nil)
+	serveBeacon(
+		ctx,
+		c.beacon,
+		c.apikeyValidator,
+		tasks.AttributedEvents,
+		"/events/bulk",
+		eventsBeaconScope(),
+		func(metadata dtos.Metadata, entries json.RawMessage) error {
+			return c.eventsSink.Stage(internal.NewRawEvents(metadata, entries))
+		},
+		"Events queue is full, please retry later.",
+		"Unknown error when trying to push events into the staging queue",
+		c.logger,
+	)
 }
 
 // DummyAlwaysOk accepts anything and returns 200 without even reading the body
