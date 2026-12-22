@@ -693,9 +693,12 @@ func TestTemporaryWorkReservationsAreBounded(t *testing.T) {
 		if err := pin.Release(); err != nil {
 			t.Fatalf("release old pin: %v", err)
 		}
+		if got := g.CellUsed("cell-a"); got != 0 {
+			t.Fatalf("measured bytes after old pin drain = %d, want 0", got)
+		}
 		charge.Release()
 		if got := g.CellUsed("cell-a"); got != 0 {
-			t.Fatalf("measured bytes after drain and repeated release = %d, want 0", got)
+			t.Fatalf("measured bytes after repeated release = %d, want 0", got)
 		}
 		if err := generations.Close(); err != nil {
 			t.Fatalf("Close: %v", err)

@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 )
 
@@ -140,12 +141,25 @@ type generation struct {
 	closed     bool
 }
 
+func nilGenerationStoreValue(value any) bool {
+	reflected := reflect.ValueOf(value)
+	if !reflected.IsValid() {
+		return true
+	}
+	switch reflected.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return reflected.IsNil()
+	default:
+		return false
+	}
+}
+
 func newGeneration(spec GenerationSpec) (*generation, error) {
 	if spec.Identity.CellReference == "" || spec.Identity.EnvironmentID == "" || spec.Identity.Incarnation == "" {
 		return nil, errors.New("generation: complete cell, environment and incarnation identity is required")
 	}
-	if spec.Identity.Number < 0 || spec.HistoryFloor < 0 {
-		return nil, errors.New("generation: generation and history floor must not be negative")
+	if spec.Identity.Number < 0 || spec.HistoryFloor < -1 {
+		return nil, errors.New("generation: generation must not be negative and history floor must not be less than -1")
 	}
 	if spec.FlagSpecVersion == "" {
 		return nil, errors.New("generation: flag spec version is required")
@@ -160,7 +174,7 @@ func newGeneration(spec GenerationSpec) (*generation, error) {
 		charge:          spec.Charge,
 	}
 	for name, store := range spec.Stores {
-		if name == "" || store == nil || store.value == nil {
+		if name == "" || store == nil || nilGenerationStoreValue(store.value) {
 			return nil, fmt.Errorf("generation: store %q is incomplete", name)
 		}
 	}

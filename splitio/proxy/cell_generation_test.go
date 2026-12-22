@@ -431,6 +431,59 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	})
+
+	t.Run("publication preserves the no-history marker", func(t *testing.T) {
+		generations := NewGenerationSet()
+		defer func() {
+			if err := generations.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+		spec := testGenerationSpec(1, map[string]*GenerationStore{})
+		spec.HistoryFloor = -1
+		publishTestGeneration(t, generations, spec)
+		pin, err := generations.Pin()
+		if err != nil {
+			t.Fatalf("Pin: %v", err)
+		}
+		snapshot, err := pin.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot: %v", err)
+		}
+		if snapshot.HistoryFloor != -1 {
+			t.Fatalf("HistoryFloor = %d, want no-history marker -1", snapshot.HistoryFloor)
+		}
+		if err := pin.Release(); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+	})
+
+	t.Run("publication rejects nil and typed-nil stores", func(t *testing.T) {
+		for _, test := range []struct {
+			name  string
+			value any
+		}{
+			{name: "nil interface", value: nil},
+			{name: "typed nil", value: (*int)(nil)},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				generations := NewGenerationSet()
+				candidate, err := generations.TryStartCandidate()
+				if err != nil {
+					t.Fatalf("TryStartCandidate: %v", err)
+				}
+				spec := testGenerationSpec(1, map[string]*GenerationStore{
+					"flags": NewGenerationStore(test.value, nil),
+				})
+				if err := candidate.Publish(spec); err == nil {
+					t.Fatal("Publish with a nil store succeeded, want error")
+				}
+				if err := generations.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			})
+		}
+	})
 }
 
 func TestGenerationCandidateConstructionFailureReleasesCharge(t *testing.T) {

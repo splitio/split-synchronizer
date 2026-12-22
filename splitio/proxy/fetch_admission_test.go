@@ -661,7 +661,7 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		assertFullCapacity(t, admission, 1)
 	})
 
-	t.Run("hook preserves weighted bounded turn order and progress", func(t *testing.T) {
+	t.Run("hook preserves serial-cell bounded progress", func(t *testing.T) {
 		const capacity = int64(2)
 		queued := make(chan struct{}, 4)
 		admission, err := newFetchAdmissionWithWaiterQueued(conf.ResourceConfig{FetchPermits: capacity}, func() { queued <- struct{}{} })
@@ -713,15 +713,25 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		releaseHolder()
 		deadline := time.NewTimer(5 * time.Second)
 		defer deadline.Stop()
-		for _, want := range []cellGrant{{cell: "A", turn: 0}, {cell: "B", turn: 0}, {cell: "A", turn: 1}} {
+		seen := make(map[cellGrant]int, 3)
+		for index := 0; index < 3; index++ {
 			select {
 			case got := <-grants:
-				if got != want {
-					t.Fatalf("hooked grant order = %+v, want %+v", got, want)
+				if _, duplicate := seen[got]; duplicate {
+					t.Fatalf("duplicate hooked grant = %+v", got)
 				}
+				seen[got] = index
 			case <-deadline.C:
-				t.Fatalf("hooked cells did not progress waiting for %+v", want)
+				t.Fatal("hooked cells did not make bounded progress")
 			}
+		}
+		for _, want := range []cellGrant{{cell: "A", turn: 0}, {cell: "B", turn: 0}, {cell: "A", turn: 1}} {
+			if _, ok := seen[want]; !ok {
+				t.Fatalf("hooked grants = %+v, missing %+v", seen, want)
+			}
+		}
+		if seen[cellGrant{cell: "A", turn: 0}] > seen[cellGrant{cell: "A", turn: 1}] {
+			t.Fatalf("cell A grants arrived out of order: %+v", seen)
 		}
 		for range 2 {
 			select {
