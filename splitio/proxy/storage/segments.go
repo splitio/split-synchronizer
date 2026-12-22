@@ -39,7 +39,7 @@ type ProxySegmentStorageImpl struct {
 	restoreCount   int
 	restoreSkips   int
 	// unknownCN holds the preloaded segments without keys. Bolt keeps change numbers on keys only, so theirs is unknown
-	// until one is stored again.
+	// until one is stored again. Only the SyncStorage view reports it.
 	unknownCN sync.Map
 }
 
@@ -137,12 +137,8 @@ func (s *ProxySegmentStorageImpl) SegmentKeysCount() int64 {
 	return int64(s.mysegments.KeyCount())
 }
 
-// ChangeNumber storage. It returns -1 for a preloaded segment without keys, so the sync fetches it from the start: the
-// updater drops an empty delta for any other since and would never advance.
+// ChangeNumber storage
 func (s *ProxySegmentStorageImpl) ChangeNumber(segment string) (int64, error) {
-	if _, unknown := s.unknownCN.Load(segment); unknown {
-		return -1, nil
-	}
 	return s.db.ChangeNumber(segment), nil
 }
 
@@ -151,6 +147,22 @@ func (s *ProxySegmentStorageImpl) SetChangeNumber(segment string, changeNumber i
 	s.db.SetChangeNumber(segment, changeNumber)
 	s.unknownCN.Delete(segment)
 	return nil
+}
+
+// SyncStorage returns the view of this storage that the segment sync must use. Its ChangeNumber returns -1 for a
+// preloaded segment without keys, so the sync fetches it from the start: the updater drops an empty delta for any other
+// since and would never advance.
+func (s *ProxySegmentStorageImpl) SyncStorage() storage.SegmentStorage {
+	return segmentSyncStorage{s}
+}
+
+type segmentSyncStorage struct{ *ProxySegmentStorageImpl }
+
+func (s segmentSyncStorage) ChangeNumber(segment string) (int64, error) {
+	if _, unknown := s.unknownCN.Load(segment); unknown {
+		return -1, nil
+	}
+	return s.ProxySegmentStorageImpl.ChangeNumber(segment)
 }
 
 // Keys method

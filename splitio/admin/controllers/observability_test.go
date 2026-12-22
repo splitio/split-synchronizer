@@ -9,8 +9,11 @@ import (
 	"testing"
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/admin/views/dashboard"
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -19,6 +22,8 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSyncObservabilityEndpoint(t *testing.T) {
@@ -517,4 +522,50 @@ func TestProxyObservabilityIncludesBootReport(t *testing.T) {
 	if !reflect.DeepEqual(report, want) {
 		t.Errorf("bootReport = %v, want %v", report, want)
 	}
+}
+
+func TestDashboardStatsKeepsEpochForPreloadedEmptySegment(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	seeded := storage.NewProxySegmentStorage(db, logger, false)
+	require.NoError(t, seeded.Update("empty", set.NewSet(), set.NewSet(), 500))
+	require.NoError(t, seeded.Update("members", set.NewSet("key"), set.NewSet(), 1000))
+	require.NoError(t, seeded.Update("tombstones", set.NewSet(), set.NewSet("old"), 1000))
+
+	splits := &mocks.SplitStorageMock{}
+	splits.On("SplitNames").Return([]string{})
+	splits.On("All").Return([]dtos.SplitDTO{})
+	splits.On("SegmentNames").Return(set.NewSet("empty", "members", "tombstones"))
+	splits.On("LargeSegmentNames").Return(set.NewSet())
+	splits.On("RuleBasedSegmentNames").Return(set.NewSet())
+	splits.On("GetAllFlagSetNames").Return([]string{})
+	splits.On("GetNamesByFlagSets", []string{}).Return(map[string][]string{})
+
+	ctrl, err := NewDashboardController("test", true, logger, adminCommon.Storages{
+		SplitStorage:          splits,
+		SegmentStorage:        storage.NewProxySegmentStorage(db, logger, true),
+		LocalTelemetryStorage: storage.NewProxyTelemetryFacade(),
+	}, nil, nil, &common.RuntimeImpl{}, nil, "1.3", "")
+	require.NoError(t, err)
+	_, router := gin.CreateTestContext(httptest.NewRecorder())
+	ctrl.Register(router)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/dashboard/stats", nil))
+	require.Equal(t, http.StatusOK, response.Code)
+
+	var stats struct {
+		Segments []dashboard.SegmentSummary `json:"segments"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &stats))
+	got := map[string]string{}
+	for _, summary := range stats.Segments {
+		got[summary.Name] = summary.LastModified
+	}
+	assert.Equal(t, map[string]string{
+		"empty":      "Thu Jan  1 00:00:00 UTC 1970",
+		"members":    "Thu Jan  1 00:00:01 UTC 1970",
+		"tombstones": "Thu Jan  1 00:00:01 UTC 1970",
+	}, got)
 }

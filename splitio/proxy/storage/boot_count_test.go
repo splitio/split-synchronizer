@@ -99,25 +99,31 @@ func TestSnapshotRestoredEmptySegmentSyncAdvances(t *testing.T) {
 	require.NoError(t, seeded.Update("tombstones", set.NewSet(), set.NewSet("old"), 500))
 
 	segments := NewProxySegmentStorage(db, logger, true)
-	for name, want := range map[string]int64{"empty": -1, "members": 500, "tombstones": 500, "unknown": -1} {
-		cn, err := segments.ChangeNumber(name)
+	synced := segments.SyncStorage()
+	for name, want := range map[string][2]int64{"empty": {0, -1}, "members": {500, 500}, "tombstones": {500, 500}, "unknown": {-1, -1}} {
+		stored, err := segments.ChangeNumber(name)
 		require.NoError(t, err)
-		assert.Equal(t, want, cn, name)
+		assert.Equal(t, want[0], stored, name)
+		cn, err := synced.ChangeNumber(name)
+		require.NoError(t, err)
+		assert.Equal(t, want[1], cn, name)
 	}
 	count, skipped := segments.RestoreStats()
 	assert.Equal(t, 3, count)
 	assert.Zero(t, skipped)
 
 	fetcher := &emptySegmentFetcher{till: 1000}
-	updater := segment.NewSegmentUpdater(nil, segments, nil, fetcher, logger,
+	updater := segment.NewSegmentUpdater(nil, synced, nil, fetcher, logger,
 		NewProxyTelemetryFacade(), &application.Dummy{})
 	result, err := updater.SynchronizeSegment("empty", nil)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{-1, 1000}, fetcher.sinces)
 	assert.Equal(t, int64(1000), result.NewChangeNumber)
-	cn, err := segments.ChangeNumber("empty")
-	require.NoError(t, err)
-	assert.Equal(t, int64(1000), cn)
+	for _, store := range []interface{ ChangeNumber(string) (int64, error) }{synced, segments} {
+		cn, err := store.ChangeNumber("empty")
+		require.NoError(t, err)
+		assert.Equal(t, int64(1000), cn)
+	}
 	changes, err := segments.ChangesSince("empty", -1)
 	require.NoError(t, err)
 	assert.Empty(t, changes.Added)
