@@ -500,6 +500,7 @@ type fakeWriter struct {
 	startCalls atomic.Int32
 	stopCalls  atomic.Int32
 	aborts     atomic.Int32
+	puts       atomic.Int32
 	resyncs    atomic.Int32
 	dead       atomic.Bool
 	unhealthy  atomic.Bool
@@ -511,7 +512,7 @@ type fakeWriter struct {
 	stopGate    *gate
 }
 
-func (w *fakeWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64)                        {}
+func (w *fakeWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64)                        { w.puts.Add(1) }
 func (w *fakeWriter) PutRuleBasedSegments(_, _ []dtos.RuleBasedSegmentDTO, _ int64) {}
 func (w *fakeWriter) PutSegment(_ string, _, _ []string, _ int64)                   {}
 
@@ -1108,26 +1109,6 @@ func TestFirstRenewAnchoredAtAcquireSend(t *testing.T) {
 				eventually(t, func() bool { return w.aborts.Load() == 1 }, "watcher fence stayed anchored at acquire send")
 				assert.Zero(t, h.lease.renewCount(), "no Renew is admitted at or after the fence")
 				assert.Contains(t, h.sup.Status().LastError, "lease deadline passed")
-
-				clock := newFakeClock()
-				lease := &fakeLease{token: 1}
-				s, _ := newRenewFixture(lease, clock)
-				const holdEntryRenew = time.Second
-				s.lastRenew = holdEntryRenew
-				clock.Advance(tc.latency)
-				deadline := clock.Elapsed()
-				if tc.latency > 4*time.Second {
-					deadline -= time.Nanosecond
-				}
-				tm := &term{token: 1, moved: make(chan struct{}, 1)}
-				tm.deadline.Store(int64(deadline))
-				lost, err := s.renewOnce(tm)
-				assert.False(t, lost)
-				require.Error(t, err, "renewOnce must refuse entry at or after its deadline")
-				assert.Zero(t, lease.renewCount())
-				assert.Equal(t, deadline, time.Duration(tm.deadline.Load()), "a skipped Renew leaves the deadline unchanged")
-				assert.Zero(t, len(tm.moved), "a skipped Renew does not notify the watcher")
-				assert.Equal(t, holdEntryRenew, s.lastRenew, "a skipped Renew leaves lastRenew unchanged")
 				return
 			}
 
@@ -1151,35 +1132,6 @@ func TestFirstRenewAnchoredAtAcquireSend(t *testing.T) {
 				eventually(t, func() bool { return h.lease.renewsReturned() == 1 }, "late Renew returned")
 				assert.Contains(t, h.sup.Status().LastError, "lease deadline passed")
 				assert.False(t, h.sup.Lease().Holder)
-
-				clock := newFakeClock()
-				lease := &fakeLease{token: 1}
-				s, _ := newRenewFixture(lease, clock)
-				const holdEntryRenew = time.Second
-				s.lastRenew = holdEntryRenew
-				tm := &term{token: 1, moved: make(chan struct{}, 1)}
-				const deadline = 4 * time.Second
-				tm.deadline.Store(int64(deadline))
-				clock.Advance(2 * time.Second)
-				blocked := lease.blockNextRenew()
-				result := make(chan renewCallResult, 1)
-				go func() {
-					lost, err := s.renewOnce(tm)
-					result <- renewCallResult{lost: lost, err: err}
-				}()
-				eventually(t, func() bool { return lease.renewCount() == 1 }, "direct late Renew entered")
-				clock.Advance(2 * time.Second)
-				blocked.open()
-				select {
-				case got := <-result:
-					require.NoError(t, got.err)
-					assert.False(t, got.lost)
-				case <-time.After(3 * time.Second):
-					t.Fatal("timed out waiting for direct late Renew")
-				}
-				assert.Equal(t, deadline, time.Duration(tm.deadline.Load()), "a late completion leaves the deadline unchanged")
-				assert.Zero(t, len(tm.moved), "a late completion does not notify the watcher")
-				assert.Equal(t, holdEntryRenew, s.lastRenew, "a late completion leaves lastRenew unchanged")
 				return
 			}
 
@@ -1196,6 +1148,70 @@ func TestFirstRenewAnchoredAtAcquireSend(t *testing.T) {
 			assert.NotNil(t, h.active())
 		})
 	}
+}
+
+func TestRenewOnceRefusesAtDeadline(t *testing.T) {
+	tests := []struct {
+		name    string
+		elapsed time.Duration
+		offset  time.Duration
+	}{
+		{name: "exactly_at_deadline", elapsed: 4 * time.Second},
+		{name: "past_deadline", elapsed: 5 * time.Second, offset: -time.Nanosecond},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock()
+			lease := &fakeLease{token: 1}
+			s, _ := newRenewFixture(lease, clock)
+			const holdEntryRenew = time.Second
+			s.lastRenew = holdEntryRenew
+			clock.Advance(tc.elapsed)
+			deadline := clock.Elapsed() + tc.offset
+			tm := &term{token: 1, moved: make(chan struct{}, 1)}
+			tm.deadline.Store(int64(deadline))
+
+			lost, err := s.renewOnce(tm)
+
+			assert.False(t, lost)
+			require.Error(t, err, "renewOnce must refuse entry at or after its deadline")
+			assert.Zero(t, lease.renewCount())
+			assert.Equal(t, deadline, time.Duration(tm.deadline.Load()), "a skipped Renew leaves the deadline unchanged")
+			assert.Zero(t, len(tm.moved), "a skipped Renew does not notify the watcher")
+			assert.Equal(t, holdEntryRenew, s.lastRenew, "a skipped Renew leaves lastRenew unchanged")
+		})
+	}
+}
+
+func TestRenewOnceLateCompletionKeepsDeadline(t *testing.T) {
+	clock := newFakeClock()
+	lease := &fakeLease{token: 1}
+	s, _ := newRenewFixture(lease, clock)
+	const holdEntryRenew = time.Second
+	s.lastRenew = holdEntryRenew
+	tm := &term{token: 1, moved: make(chan struct{}, 1)}
+	const deadline = 4 * time.Second
+	tm.deadline.Store(int64(deadline))
+	clock.Advance(2 * time.Second)
+	blocked := lease.blockNextRenew()
+	result := make(chan renewCallResult, 1)
+	go func() {
+		lost, err := s.renewOnce(tm)
+		result <- renewCallResult{lost: lost, err: err}
+	}()
+	eventually(t, func() bool { return lease.renewCount() == 1 }, "late Renew entered")
+	clock.Advance(2 * time.Second)
+	blocked.open()
+	select {
+	case got := <-result:
+		require.NoError(t, got.err)
+		assert.False(t, got.lost)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for late Renew")
+	}
+	assert.Equal(t, deadline, time.Duration(tm.deadline.Load()), "a late completion leaves the deadline unchanged")
+	assert.Zero(t, len(tm.moved), "a late completion does not notify the watcher")
+	assert.Equal(t, holdEntryRenew, s.lastRenew, "a late completion leaves lastRenew unchanged")
 }
 
 func TestNoRenewAfterFenceOnRetryAndShutdown(t *testing.T) {
@@ -1269,6 +1285,11 @@ func newWatchFixture(t *testing.T) *watchFixture {
 	clock := newFakeClock()
 	lease := &statefulLease{clock: clock}
 	s, logs := newRenewFixture(lease, clock)
+	db, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "state.db"), nil)
+	require.NoError(t, err)
+	s.splits = storage.NewProxySplitStorage(db, s.logger, flagsets.NewFlagSetFilter(nil), false)
+	s.rbs = storage.NewProxyRuleBasedSegmentsStorage(db, s.logger, false)
+	s.segments = storage.NewProxySegmentStorage(db, s.logger, false)
 	w := &fakeWriter{script: &writerScript{}}
 	tm := &term{
 		token:     1,
@@ -1279,7 +1300,7 @@ func newWatchFixture(t *testing.T) *watchFixture {
 		watchDone: make(chan struct{}),
 	}
 	tm.deadline.Store(int64(4 * time.Second))
-	_, err := lease.Acquire(context.Background(), redisstate.Keys{}, s.owner, "fingerprint", s.leaseTTL, true, false)
+	_, err = lease.Acquire(context.Background(), redisstate.Keys{}, s.owner, "fingerprint", s.leaseTTL, true, false)
 	require.NoError(t, err)
 	s.setLease(tm.token, clock.Now())
 	f := &watchFixture{sup: s, lease: lease, clock: clock, logs: logs, writer: w, term: tm, t: t}
@@ -1421,7 +1442,7 @@ func TestReleaseBeforeAbortPreventsLateRenewExtension(t *testing.T) {
 		eventually(t, func() bool { return h.lease.renewCount() == 1 }, "Renew in flight")
 		h.clock.Advance(2 * time.Second)
 		eventually(t, func() bool { return h.lease.releaseEntryCount() == 1 }, "watcher Release in flight")
-		require.Zero(t, w.aborts.Load(), "watcher is blocked before Abort")
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "Abort starts while the watcher Release is blocked")
 
 		renew.open()
 		warning := "redis state: stepping down: lease lost:"
@@ -1436,6 +1457,32 @@ func TestReleaseBeforeAbortPreventsLateRenewExtension(t *testing.T) {
 		assert.True(t, h.sup.Lease().Holder)
 		assert.Equal(t, int64(2), h.sup.Lease().Fence, "old watcher cleanup must not clear the next term")
 	})
+}
+
+func TestSelfFenceRefusesWriterActivityWhileReleaseBlocks(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	w := h.writerAt(0)
+	flag := func(cn int64) []dtos.SplitDTO {
+		return []dtos.SplitDTO{{Name: fmt.Sprintf("flag-%d", cn), ChangeNumber: cn, Status: "ACTIVE"}}
+	}
+	h.sup.splits.Update(flag(1), nil, 1)
+	require.Equal(t, int32(1), w.puts.Load(), "an attached facade reaches the writer before the fence")
+
+	hung := h.lease.blockNextRenew()
+	release := h.lease.blockNextRelease()
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "Renew in flight")
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.releaseEntryCount() == 1 }, "watcher Release blocked")
+
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "Abort started before Release returned")
+	assert.Nil(t, h.active())
+	h.sup.splits.Update(flag(2), nil, 2)
+	assert.Equal(t, int32(1), w.puts.Load(), "no write reaches the writer after the fence while Release is blocked")
+
+	release.open()
+	hung.open()
 }
 
 func TestWriterRoleNonWriterLogs(t *testing.T) {

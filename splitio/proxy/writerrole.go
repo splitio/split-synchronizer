@@ -353,12 +353,20 @@ func (s *redisStateSupervisor) watch(t *term) {
 			if int64(s.deps.clock.Elapsed()) < t.deadline.Load() {
 				continue
 			}
-			// Publish the fenced state, then release with this term's token before Abort. A Renew admitted just
-			// before publication may still enter Redis, but it cannot extend a lease deleted by this Release.
-			// Abort waits for the worker to exit, so the role loop may reach stepDown much later.
+			// Publish the fenced state, detach the facades and start Abort before the Release. Release is
+			// synchronous and can block up to LeaseCallBound, so the writer must already refuse new and queued
+			// work while it waits. A Renew admitted just before publication may still enter Redis, but it cannot
+			// extend a lease deleted by this Release. Abort waits for the worker to exit, so it runs on its own
+			// goroutine and the watcher waits for it after the Release; the role loop may reach stepDown much later.
 			s.publishWriterStopped(t, "lease deadline passed, writer aborted")
+			s.detach()
+			aborted := make(chan struct{})
+			go func() {
+				defer close(aborted)
+				t.w.Abort()
+			}()
 			s.releaseBestEffort(t.keys, t.token)
-			t.w.Abort()
+			<-aborted
 			close(t.fenced)
 			return
 		}
@@ -664,7 +672,7 @@ func (s *redisStateSupervisor) shutdown(t *term, startRes <-chan error, timer ro
 }
 
 // releaseBestEffort deletes the lease when it is still ours at this token. The error is logged and ignored. The
-// watcher calls it before Abort; the later step-down call is idempotent. Every call also clears the local lease info.
+// watcher calls it while Abort runs; the later step-down call is idempotent. Every call also clears the local lease info.
 func (s *redisStateSupervisor) releaseBestEffort(keys redisstate.Keys, token int64) {
 	defer s.clearLease()
 	if err := s.deps.lease.Release(context.Background(), keys, s.owner, token); err != nil {
