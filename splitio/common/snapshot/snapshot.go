@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -82,16 +83,23 @@ type Metadata struct {
 	Cell            *CellSnapshotMetadata
 }
 
+func (m Metadata) validateCellSnapshot() error {
+	if err := validateCellSnapshotMetadata(m.Cell); err != nil {
+		return err
+	}
+	if m.Cell != nil && m.FlagSpecVersion != m.Cell.SpecVersion {
+		return fmt.Errorf("%w: outer spec %q does not match cell spec %q", ErrCellSnapshotMetadata, m.FlagSpecVersion, m.Cell.SpecVersion)
+	}
+	return nil
+}
+
 // ValidateCellIdentity requires complete cell metadata and matches its configured identity.
 func (m Metadata) ValidateCellIdentity(cellID, environmentID, environmentHash, specVersion string, flagSets []string) error {
 	if m.Cell == nil {
 		return fmt.Errorf("%w: cell metadata is missing", ErrCellSnapshotMetadata)
 	}
-	if err := validateCellSnapshotMetadata(m.Cell); err != nil {
+	if err := m.validateCellSnapshot(); err != nil {
 		return err
-	}
-	if m.FlagSpecVersion != m.Cell.SpecVersion {
-		return fmt.Errorf("%w: outer spec %q does not match cell spec %q", ErrCellSnapshotMetadata, m.FlagSpecVersion, m.Cell.SpecVersion)
 	}
 	if m.Cell.CellID != cellID {
 		return fmt.Errorf("%w: cell %q does not match %q", ErrCellSnapshotMetadata, m.Cell.CellID, cellID)
@@ -192,6 +200,9 @@ type Snapshot struct {
 
 // New returns an instance of Snapshot object with the parameter set
 func New(meta Metadata, data []byte) (*Snapshot, error) {
+	if err := meta.validateCellSnapshot(); err != nil {
+		return nil, err
+	}
 
 	var b bytes.Buffer
 	gw, err := gzip.NewWriterLevel(&b, gzip.BestSpeed)
@@ -201,12 +212,25 @@ func New(meta Metadata, data []byte) (*Snapshot, error) {
 	gw.Write(data)
 	gw.Close()
 
-	return &Snapshot{meta: meta, data: b.Bytes()}, nil
+	return &Snapshot{meta: cloneSnapshotMetadata(meta), data: b.Bytes()}, nil
+}
+
+func cloneSnapshotMetadata(metadata Metadata) Metadata {
+	cloned := metadata
+	if metadata.Cell == nil {
+		return cloned
+	}
+	cell := *metadata.Cell
+	cell.FlagSets = slices.Clone(cell.FlagSets)
+	cell.Cursors.Segments = maps.Clone(cell.Cursors.Segments)
+	cell.LargeSegmentsRebuild = maps.Clone(cell.LargeSegmentsRebuild)
+	cloned.Cell = &cell
+	return cloned
 }
 
 // Meta returns a copy of the Snapshot Metadata object
 func (s *Snapshot) Meta() Metadata {
-	return s.meta
+	return cloneSnapshotMetadata(s.meta)
 }
 
 // Data returns the unzipped Snapshot data
@@ -340,11 +364,8 @@ func Decode(snap []byte) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w | %s", ErrMetadataRead, err)
 	}
-	if err := validateCellSnapshotMetadata(metadata.Cell); err != nil {
+	if err := metadata.validateCellSnapshot(); err != nil {
 		return nil, err
-	}
-	if metadata.Cell != nil && metadata.FlagSpecVersion != metadata.Cell.SpecVersion {
-		return nil, fmt.Errorf("%w: outer spec %q does not match cell spec %q", ErrCellSnapshotMetadata, metadata.FlagSpecVersion, metadata.Cell.SpecVersion)
 	}
 
 	return &Snapshot{meta: *metadata, data: remainder[metadataSize:]}, nil

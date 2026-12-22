@@ -130,6 +130,52 @@ func encodeRawSnapshotForTest(t *testing.T, meta any, data []byte) []byte {
 	return encoded
 }
 
+func encodeRawCellSnapshotForTest(t *testing.T, meta Metadata, payload []byte) []byte {
+	t.Helper()
+	compressed, err := New(Metadata{}, payload)
+	if err != nil {
+		t.Fatalf("creating compressed payload: %v", err)
+	}
+	return encodeRawSnapshotForTest(t, meta, compressed.data)
+}
+
+func TestCellSnapshotMetadataCopyBoundary(t *testing.T) {
+	payload := []byte("cell snapshot payload")
+	want := completeCellSnapshotMetadata()
+	mutate := func(cell *CellSnapshotMetadata) {
+		cell.CellID = "mutated-cell"
+		cell.FlagSets[0] = "mutated-flag-set"
+		cell.Cursors.Segments["segment-a"] = 999
+		cell.LargeSegmentsRebuild["large-segment-a"] = 999
+	}
+
+	t.Run("constructor input", func(t *testing.T) {
+		cell := completeCellSnapshotMetadata()
+		snap, err := New(Metadata{FlagSpecVersion: cell.SpecVersion, Cell: &cell}, payload)
+		if err != nil {
+			t.Fatalf("creating snapshot: %v", err)
+		}
+		mutate(&cell)
+		got := snap.Meta().Cell
+		if got == nil || !reflect.DeepEqual(*got, want) {
+			t.Fatalf("constructor input mutated snapshot metadata:\n got: %#v\nwant: %#v", got, want)
+		}
+	})
+
+	t.Run("metadata result", func(t *testing.T) {
+		cell := completeCellSnapshotMetadata()
+		snap, err := New(Metadata{FlagSpecVersion: cell.SpecVersion, Cell: &cell}, payload)
+		if err != nil {
+			t.Fatalf("creating snapshot: %v", err)
+		}
+		mutate(snap.Meta().Cell)
+		got := snap.Meta().Cell
+		if got == nil || !reflect.DeepEqual(*got, want) {
+			t.Fatalf("metadata result mutated snapshot metadata:\n got: %#v\nwant: %#v", got, want)
+		}
+	})
+}
+
 func TestCellSnapshotMetadataRoundTrip(t *testing.T) {
 	payload := []byte("cell snapshot payload")
 	cell := completeCellSnapshotMetadata()
@@ -197,8 +243,17 @@ func TestCellSnapshotMetadataRoundTrip(t *testing.T) {
 				t.Fatalf("validating conflicting spec identity: %v", err)
 			}
 		})
+		t.Run("construction", func(t *testing.T) {
+			snap, err := New(metadata, payload)
+			if !errors.Is(err, ErrCellSnapshotMetadata) {
+				t.Fatalf("creating conflicting spec identity: %v", err)
+			}
+			if snap != nil {
+				t.Fatal("conflicting spec identity returned a snapshot")
+			}
+		})
 		t.Run("decode", func(t *testing.T) {
-			decoded, err := Decode(encodeSnapshotForTest(t, metadata, payload))
+			decoded, err := Decode(encodeRawCellSnapshotForTest(t, metadata, payload))
 			if !errors.Is(err, ErrCellSnapshotMetadata) {
 				t.Fatalf("decoding conflicting spec identity: %v", err)
 			}
@@ -270,9 +325,17 @@ func TestCellSnapshotMetadataRoundTrip(t *testing.T) {
 			t.Run(test.name, func(t *testing.T) {
 				partial := completeCellSnapshotMetadata()
 				test.mutate(&partial)
-				decoded, err := Decode(encodeSnapshotForTest(t, Metadata{Cell: &partial, FlagSpecVersion: partial.SpecVersion}, payload))
+				metadata := Metadata{Cell: &partial, FlagSpecVersion: partial.SpecVersion}
+				snap, err := New(metadata, payload)
 				if !errors.Is(err, ErrCellSnapshotMetadata) {
-					t.Fatalf("expected stable cell metadata error, got %v", err)
+					t.Fatalf("creating partial snapshot: expected stable cell metadata error, got %v", err)
+				}
+				if snap != nil {
+					t.Fatal("partial snapshot construction returned a snapshot")
+				}
+				decoded, err := Decode(encodeRawCellSnapshotForTest(t, metadata, payload))
+				if !errors.Is(err, ErrCellSnapshotMetadata) {
+					t.Fatalf("decoding partial snapshot: expected stable cell metadata error, got %v", err)
 				}
 				if decoded != nil {
 					t.Fatal("partial snapshot returned servable data")
@@ -284,9 +347,17 @@ func TestCellSnapshotMetadataRoundTrip(t *testing.T) {
 	t.Run("unsupported state", func(t *testing.T) {
 		unsupported := completeCellSnapshotMetadata()
 		unsupported.Schema++
-		decoded, err := Decode(encodeSnapshotForTest(t, Metadata{Cell: &unsupported, FlagSpecVersion: unsupported.SpecVersion}, payload))
+		metadata := Metadata{Cell: &unsupported, FlagSpecVersion: unsupported.SpecVersion}
+		snap, err := New(metadata, payload)
 		if !errors.Is(err, ErrCellSnapshotMetadata) {
-			t.Fatalf("expected stable cell metadata error, got %v", err)
+			t.Fatalf("creating unsupported snapshot: expected stable cell metadata error, got %v", err)
+		}
+		if snap != nil {
+			t.Fatal("unsupported snapshot construction returned a snapshot")
+		}
+		decoded, err := Decode(encodeRawCellSnapshotForTest(t, metadata, payload))
+		if !errors.Is(err, ErrCellSnapshotMetadata) {
+			t.Fatalf("decoding unsupported snapshot: expected stable cell metadata error, got %v", err)
 		}
 		if decoded != nil {
 			t.Fatal("unsupported snapshot returned servable data")
