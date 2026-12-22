@@ -513,11 +513,9 @@ type fakeWriter struct {
 	stopGate    *gate
 }
 
-func (w *fakeWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64) {
-	if w.beginAborts.Load() == 0 {
-		w.puts.Add(1)
-	}
-}
+// PutFlags counts every call, including those after BeginAbort: refusing them is the real Writer's job (covered in its
+// own tests), so a facade that stays wired shows up here as an extra put.
+func (w *fakeWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64)                        { w.puts.Add(1) }
 func (w *fakeWriter) PutRuleBasedSegments(_, _ []dtos.RuleBasedSegmentDTO, _ int64) {}
 func (w *fakeWriter) PutSegment(_ string, _, _ []string, _ int64)                   {}
 
@@ -1490,8 +1488,7 @@ func TestSelfFenceRefusesWriterActivityWhileReleaseBlocks(t *testing.T) {
 	assert.NotZero(t, w.beginAborts.Load(), "admission is closed synchronously, before the blocking Release")
 	assert.Nil(t, h.active())
 	h.sup.splits.Update(flag(2), nil, 2)
-	w.PutFlags(flag(3), nil, 3)
-	assert.Equal(t, int32(1), w.puts.Load(), "neither a facade call nor a writer reference captured before the fence enqueues while Release is blocked")
+	assert.Equal(t, int32(1), w.puts.Load(), "the fence detached the facades, so a later update does not reach the writer while Release is blocked")
 	eventually(t, func() bool { return w.aborts.Load() == 1 }, "the worker join runs while Release is blocked")
 
 	abort.open()
@@ -1504,16 +1501,11 @@ func TestSetActiveWiresFacadesOnlyWhileUnfenced(t *testing.T) {
 		return []dtos.SplitDTO{{Name: fmt.Sprintf("flag-%d", cn), ChangeNumber: cn, Status: "ACTIVE"}}
 	}
 
-	t.Run("fence_after_activation_detaches", func(t *testing.T) {
+	t.Run("unfenced_activation_wires", func(t *testing.T) {
 		f := newWatchFixture(t)
 		require.True(t, f.sup.setActive(f.term))
 		f.sup.splits.Update(flag(1), nil, 1)
-		require.Equal(t, int32(1), f.writer.puts.Load(), "an activated term is wired")
-
-		f.sup.publishWriterStopped(f.term, "fenced")
-		f.sup.detach()
-		f.sup.splits.Update(flag(2), nil, 2)
-		assert.Equal(t, int32(1), f.writer.puts.Load())
+		assert.Equal(t, int32(1), f.writer.puts.Load(), "an unfenced term is wired to its writer")
 	})
 
 	t.Run("fence_before_activation_wires_nothing", func(t *testing.T) {
