@@ -6,9 +6,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -383,12 +386,10 @@ func (m *failingStartManager) Start() {
 	m.status <- synchronizer.Error
 }
 
-// Through Start: a graceful admin shutdown during a blocked telemetry call must report not-ready right away.
-func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
-	startRequireRedis(t)
-	if !isolatedStartTest(t) {
-		return
-	}
+// startWithBlockedTelemetry runs Start with a warm snapshot and returns once the background initial sync is stuck in its
+// telemetry call, which stays blocked until release is called.
+func startWithBlockedTelemetry(t *testing.T, prefix string) (*startTestLogger, string, <-chan error, func()) {
+	t.Helper()
 	var splitCalls atomic.Int64
 	telemetryEntered := make(chan struct{})
 	telemetryRelease := make(chan struct{})
@@ -415,9 +416,10 @@ func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
 	t.Cleanup(cloud.Close)
 	t.Cleanup(release)
 
-	cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
+	cfg := startTestConfig(t, cloud.URL, prefix)
 	startSeedRedisFlags(t, cfg)
-	done := startInBackground(&startTestLogger{}, cfg)
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
 	select {
 	case <-telemetryEntered:
@@ -427,6 +429,16 @@ func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
 	status, _ := bootReportGetJSON(t, base+"/health/readiness")
 	require.Equal(t, http.StatusOK, status)
 
+	return logger, base, done, release
+}
+
+// Through Start: a graceful admin shutdown during a blocked telemetry call must report not-ready right away.
+func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	_, base, done, release := startWithBlockedTelemetry(t, startTestPrefix(t))
 	stopped := make(chan error, 1)
 	go func() {
 		resp, err := http.Get(base + "/shutdown/stop/graceful")
@@ -442,7 +454,7 @@ func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
 		status, body := bootReportGetJSON(t, base+"/health/readiness")
 		return status == http.StatusServiceUnavailable && body["ready"] == false
 	}, 2*time.Second, 10*time.Millisecond, "readiness must clear while telemetry is blocked")
-	status, _ = bootReportGetJSON(t, base+"/health/liveness")
+	status, _ := bootReportGetJSON(t, base+"/health/liveness")
 	assert.Equal(t, http.StatusOK, status)
 
 	release()
@@ -458,6 +470,71 @@ func TestProxyReadinessClearsDuringBlockedInitialSyncTelemetry(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Start did not return after the graceful stop")
 	}
+}
+
+// A force stop must end the process while the initial sync callback is still stuck in its telemetry call, also when a
+// graceful stop is already waiting on that callback.
+func TestProxyForceShutdownExitsWhileInitialSyncTelemetryIsBlocked(t *testing.T) {
+	const modeEnv, prefixEnv, forceSent = "PROXY_FORCE_STOP_MODE", "PROXY_FORCE_STOP_PREFIX", "force stop requested"
+	mode := os.Getenv(modeEnv)
+	if mode == "" {
+		startRequireRedis(t)
+		for _, mode := range []string{"force", "force after graceful", "force after SIGTERM"} {
+			t.Run(mode, func(t *testing.T) {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestProxyForceShutdownExitsWhileInitialSyncTelemetryIsBlocked$", "-test.v")
+				// The child dies without running its cleanups, so the parent owns its Redis keys and temp files.
+				cmd.Env = append(os.Environ(), modeEnv+"="+mode, prefixEnv+"="+startTestPrefix(t), "TMPDIR="+t.TempDir())
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, "child output:\n%s", out)
+				require.Contains(t, string(out), forceSent)
+				require.NotContains(t, string(out), "--- ", "the force stop must end the process before the test does:\n%s", out)
+			})
+		}
+		return
+	}
+
+	_, base, _, _ := startWithBlockedTelemetry(t, os.Getenv(prefixEnv))
+	switch mode {
+	case "force after graceful":
+		go func() { _, _ = http.Get(base + "/shutdown/stop/graceful") }()
+	case "force after SIGTERM":
+		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+	}
+	if mode != "force" {
+		require.Eventually(t, func() bool {
+			status, _ := bootReportGetJSON(t, base+"/health/readiness")
+			return status == http.StatusServiceUnavailable
+		}, 2*time.Second, 10*time.Millisecond)
+	}
+	fmt.Println(forceSent)
+	go func() { _, _ = http.Get(base + "/shutdown/stop/force") }()
+	// Race builds sleep for a second on exit, and telemetry is never released, so any exit in this window is unblocked.
+	time.Sleep(5 * time.Second)
+	t.Fatal("the process is still running after the force stop")
+}
+
+// A delivered SIGTERM still waits for the in-flight callback and then runs the whole cleanup.
+func TestProxySIGTERMCleansUpAfterBlockedInitialSyncTelemetry(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	logger, base, done, release := startWithBlockedTelemetry(t, startTestPrefix(t))
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+	require.Eventually(t, func() bool {
+		status, _ := bootReportGetJSON(t, base+"/health/readiness")
+		return status == http.StatusServiceUnavailable
+	}, 2*time.Second, 10*time.Millisecond, "readiness must clear while telemetry is blocked")
+	assert.False(t, logger.has("Shutdown complete"), "cleanup waits for the callback")
+
+	release()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after SIGTERM")
+	}
+	assert.True(t, logger.has("Shutdown complete"))
 }
 
 // A launch that happened just before Stop can reach the manager after syncManager.Stop found it idle.

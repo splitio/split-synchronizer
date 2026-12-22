@@ -2,7 +2,9 @@ package common
 
 import (
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/stretchr/testify/assert"
@@ -39,4 +41,28 @@ func TestProxyShutdownHookIsSynchronized(t *testing.T) {
 		runtime.beginShutdown()
 		assert.Zero(t, calls.Load())
 	})
+}
+
+func TestKillSignalsWithoutRunningShutdownHook(t *testing.T) {
+	runtime := NewRuntime(true, nil, logging.NewLogger(nil), "test", nil, nil, nil, nil)
+	release := make(chan struct{})
+	defer close(release)
+	var calls atomic.Int64
+	runtime.SetShutdownHook(func() {
+		calls.Add(1)
+		<-release
+	})
+
+	killed := make(chan struct{})
+	go func() {
+		runtime.Kill()
+		close(killed)
+	}()
+	select {
+	case <-killed:
+	case <-time.After(time.Second):
+		t.Fatal("Kill waited for the shutdown hook")
+	}
+	assert.Equal(t, syscall.SIGKILL, <-runtime.osSignals)
+	assert.Zero(t, calls.Load())
 }

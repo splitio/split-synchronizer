@@ -106,11 +106,13 @@ func (r *RuntimeImpl) RegisterShutdownHandler() error {
 
 	signal.Notify(r.osSignals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	go func() {
-		s := <-r.osSignals
-		if s == syscall.SIGKILL {
-			os.Exit(0)
+		for s := range r.osSignals {
+			if s == syscall.SIGKILL {
+				os.Exit(0)
+			}
+			// Graceful cleanup can block, and a force stop must still be received meanwhile.
+			go r.Shutdown()
 		}
-		r.Shutdown()
 	}()
 
 	return nil
@@ -150,7 +152,6 @@ func (r *RuntimeImpl) Block() {
 
 // Kill sends a SIGKILL and aborts the app immediately
 func (r *RuntimeImpl) Kill() {
-	r.beginShutdown()
 	r.osSignals <- syscall.SIGKILL
 }
 
