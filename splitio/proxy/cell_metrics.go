@@ -270,11 +270,7 @@ func (m *CellMetrics) RecordListenerUndrained(count int64) bool {
 
 // Snapshot returns detached fixed counters for exactly reference.
 func (m *CellMetrics) Snapshot(reference string) (CellMetricsSnapshot, bool) {
-	counters, ok := m.Counters(reference)
-	if !ok {
-		return CellMetricsSnapshot{}, false
-	}
-	cursor, ok := m.Cursor(reference)
+	counters, cursor, ok := m.CounterSnapshot(reference)
 	if !ok {
 		return CellMetricsSnapshot{}, false
 	}
@@ -308,11 +304,11 @@ func (m *CellMetrics) Snapshot(reference string) (CellMetricsSnapshot, bool) {
 	}, true
 }
 
-// GlobalSnapshot returns a consistent final view of process-level counters.
+// GlobalSnapshot loads timeouts before drops so the timeout subset invariant holds.
 func (m *CellMetrics) GlobalSnapshot() GlobalMetricsSnapshot {
 	return GlobalMetricsSnapshot{
-		PreAuthDrops:      m.preAuthDrops.Load(),
 		PreAuthTimeouts:   m.preAuthTimeouts.Load(),
+		PreAuthDrops:      m.preAuthDrops.Load(),
 		ListenerUndrained: m.listenerUndrained.Load(),
 	}
 }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,8 +30,15 @@ func TestProducerRuntimeShutdownDrainsListener(t *testing.T) {
 	started := make(chan struct{}, 2)
 	cancelObserved := make(chan struct{}, 1)
 	allowReturn := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(allowReturn) })
+	}
+	transportDone := make(chan struct{})
+	var transportDoneOnce sync.Once
 	var transportCalls atomic.Int64
 	transport := producerListenerRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		defer transportDoneOnce.Do(func() { close(transportDone) })
 		transportCalls.Add(1)
 		started <- struct{}{}
 		<-request.Context().Done()
@@ -41,13 +50,54 @@ func TestProducerRuntimeShutdownDrainsListener(t *testing.T) {
 
 	listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 2, &http.Client{Transport: transport})
 	require.NoError(t, err)
-	var logs bytes.Buffer
-	logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelDebug, InfoWriter: &logs, ErrorWriter: &logs})
+	var infoLogs, errorLogs bytes.Buffer
+	logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelDebug, InfoWriter: &infoLogs, ErrorWriter: &errorLogs})
 	runtimeListener := &producerImpressionListener{
 		ImpressionBulkListenerImpl: listener,
 		logger:                     logger,
 		drainTimeout:               20 * time.Millisecond,
 	}
+	joinBounded := func(done <-chan struct{}) bool {
+		select {
+		case <-done:
+			return true
+		case <-time.After(2 * time.Second):
+			return false
+		}
+	}
+	joinListener := func() bool {
+		release()
+		for attempt := 0; attempt < 2; attempt++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			drainErr := listener.Drain(ctx)
+			expired := ctx.Err() != nil
+			cancel()
+			if drainErr != nil && !errors.Is(drainErr, context.DeadlineExceeded) && !errors.Is(drainErr, impressionlistener.ErrNotRunning) {
+				t.Errorf("drain listener during cleanup: %v", drainErr)
+			}
+			if !expired {
+				return true
+			}
+		}
+		return false
+	}
+	var shutdownDone, blockDone chan struct{}
+	shutdownLaunched := false
+	blockLaunched := false
+	t.Cleanup(func() {
+		if !joinListener() {
+			t.Error("listener goroutine did not finish during cleanup")
+		}
+		if transportCalls.Load() > 0 && !joinBounded(transportDone) {
+			t.Error("listener transport did not finish during cleanup")
+		}
+		if shutdownLaunched && !joinBounded(shutdownDone) {
+			t.Error("producer shutdown goroutine did not finish during cleanup")
+		}
+		if blockLaunched && !joinBounded(blockDone) {
+			t.Error("producer Block goroutine did not finish during cleanup")
+		}
+	})
 
 	require.ErrorIs(t, impressionlistener.StartMultiEnvironmentListener(runtimeListener), impressionlistener.ErrMultiEnvironmentAttributionUnsupported)
 	assert.Zero(t, transportCalls.Load(), "multi-environment admission must not invoke a cross-cell recorder")
@@ -86,13 +136,16 @@ func TestProducerRuntimeShutdownDrainsListener(t *testing.T) {
 
 	appMonitor := &producerShutdownApplicationMonitor{}
 	servicesMonitor := &producerShutdownServicesMonitor{}
-	runtime := common.NewRuntime(false, manager, logger, "producer test", runtimeListener, nil, appMonitor, servicesMonitor)
-	shutdownDone := make(chan struct{})
-	blockDone := make(chan struct{})
+	stopResult := &producerStopResultListener{producerImpressionListener: runtimeListener}
+	runtime := common.NewRuntime(false, manager, logger, "producer test", stopResult, nil, appMonitor, servicesMonitor)
+	shutdownDone = make(chan struct{})
+	blockDone = make(chan struct{})
+	shutdownLaunched = true
 	go func() {
 		runtime.Shutdown()
 		close(shutdownDone)
 	}()
+	blockLaunched = true
 	go func() {
 		runtime.Block()
 		close(blockDone)
@@ -102,6 +155,7 @@ func TestProducerRuntimeShutdownDrainsListener(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("producer shutdown did not honor the listener drain deadline")
 	}
+	require.ErrorIs(t, stopResult.stopErr, context.DeadlineExceeded)
 	select {
 	case <-blockDone:
 	case <-time.After(2 * time.Second):
@@ -118,20 +172,53 @@ func TestProducerRuntimeShutdownDrainsListener(t *testing.T) {
 	assert.True(t, appMonitor.stopped)
 	assert.True(t, servicesMonitor.stopped)
 	assert.Equal(t, impressionlistener.ListenerLossCounters{Undrained: 2}, listener.LossCounters())
-	assert.Contains(t, logs.String(), "undrained=2")
+	assert.Contains(t, errorLogs.String(), "undrained=2")
+	assert.NotContains(t, infoLogs.String(), "Impression listener shutdown: undrained=")
 	require.ErrorIs(t, runtimeListener.Submit(nil, &dtos.Metadata{}), impressionlistener.ErrNotRunning)
 
 	publish("post-return")
 	assert.Equal(t, int64(1), transportCalls.Load(), "post-return publishing must not invoke the listener transport")
 	assert.Equal(t, impressionlistener.ListenerLossCounters{Undrained: 2}, listener.LossCounters())
 
-	close(allowReturn)
+	release()
+	if !joinBounded(transportDone) {
+		t.Fatal("listener transport did not finish")
+	}
 	joinCtx, joinCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer joinCancel()
 	require.ErrorIs(t, listener.Drain(joinCtx), context.DeadlineExceeded)
 	assert.Equal(t, int64(1), transportCalls.Load(), "the queued bulk must not receive a late callback")
 	assert.Equal(t, impressionlistener.ListenerLossCounters{Undrained: 2}, listener.LossCounters(), "late transport completion must not rewrite terminal accounting")
 	require.ErrorIs(t, runtimeListener.Stop(false), impressionlistener.ErrNotRunning)
+}
+
+func TestProducerImpressionListenerStopLogsCleanDrainAtInfo(t *testing.T) {
+	listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 1, nil)
+	require.NoError(t, err)
+	var infoLogs, errorLogs bytes.Buffer
+	logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelDebug, InfoWriter: &infoLogs, ErrorWriter: &errorLogs})
+	runtimeListener := &producerImpressionListener{
+		ImpressionBulkListenerImpl: listener,
+		logger:                     logger,
+		drainTimeout:               20 * time.Millisecond,
+	}
+	require.NoError(t, runtimeListener.Start())
+	require.NoError(t, runtimeListener.Stop(true))
+	assert.Contains(t, infoLogs.String(), "Impression listener shutdown: undrained=0")
+	assert.Empty(t, errorLogs.String())
+}
+
+type producerStopResultListener struct {
+	*producerImpressionListener
+	stopErr error
+}
+
+func (l *producerStopResultListener) Stop(blocking bool) error {
+	err := l.producerImpressionListener.Stop(blocking)
+	if blocking {
+		l.stopErr = err
+	}
+	return err
 }
 
 type producerListenerRoundTripFunc func(*http.Request) (*http.Response, error)

@@ -61,7 +61,12 @@ func (l *producerImpressionListener) Stop(blocking bool) error {
 	defer cancel()
 	err := l.Drain(ctx)
 	counters := l.LossCounters()
-	l.logger.Info(fmt.Sprintf("Impression listener shutdown: undrained=%d", counters.Undrained))
+	message := fmt.Sprintf("Impression listener shutdown: undrained=%d", counters.Undrained)
+	if counters.Undrained > 0 {
+		l.logger.Error(message)
+	} else {
+		l.logger.Info(message)
+	}
 	return err
 }
 
@@ -182,7 +187,6 @@ func Start(logger logging.LoggerInterface, cfg *conf.Main) error {
 	impressionEvictionMonitor := evcalc.New(1)
 	var impListener impressionlistener.ImpressionBulkListener
 	if cfg.Integrations.ImpressionListener.Endpoint != "" {
-		var err error
 		listener, err := impressionlistener.NewImpressionBulkListener(
 			cfg.Integrations.ImpressionListener.Endpoint,
 			int(cfg.Integrations.ImpressionListener.QueueSize),
