@@ -125,9 +125,16 @@ func TestGenerationCacheIsolationAndStaleInsertion(t *testing.T) {
 			{name: "revision", advance: func(id *GenerationIdentity) { id.Revision++ }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				cache, _ := NewGenerationCache(GenerationCacheLimits{MaxBytes: 100, MaxCellBytes: 100, MaxEntries: 4})
+				cache, _ := NewGenerationCache(GenerationCacheLimits{MaxBytes: 4096, MaxCellBytes: 4096, MaxEntries: 4})
 				key := testGenerationKey(t)
 				cache.Publish(key.GenerationIdentity)
+				control, err := cache.BeginInsert(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !control.Commit(cacheableGenerationResponse(key, "current")) {
+					t.Fatal("current-generation control did not fit")
+				}
 				pending, err := cache.BeginInsert(key)
 				if err != nil {
 					t.Fatal(err)
@@ -140,8 +147,9 @@ func TestGenerationCacheIsolationAndStaleInsertion(t *testing.T) {
 				if pending.Commit(cacheableGenerationResponse(key, "stale")) {
 					t.Fatal("stale completion inserted after a newer publication")
 				}
-				if _, ok := cache.Get(key); ok {
-					t.Fatal("stale completion is readable")
+				cached, ok := cache.Get(key)
+				if !ok || string(cached.Body) != "current" {
+					t.Fatal("stale completion replaced the current-generation control")
 				}
 			})
 		}
@@ -161,19 +169,86 @@ func TestGenerationCacheIsolationAndStaleInsertion(t *testing.T) {
 			{name: "mismatched key", mutate: func(r *GenerationResponse) { r.Key.Path = "/other" }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				cache, _ := NewGenerationCache(GenerationCacheLimits{MaxBytes: 100, MaxCellBytes: 100, MaxEntries: 4})
+				cache, _ := NewGenerationCache(GenerationCacheLimits{MaxBytes: 4096, MaxCellBytes: 4096, MaxEntries: 4})
 				key := testGenerationKey(t)
 				cache.Publish(key.GenerationIdentity)
-				pending, _ := cache.BeginInsert(key)
+				control, err := cache.BeginInsert(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !control.Commit(cacheableGenerationResponse(key, "eligible control")) {
+					t.Fatal("eligible control did not fit")
+				}
+				pending, err := cache.BeginInsert(key)
+				if err != nil {
+					t.Fatal(err)
+				}
 				response := cacheableGenerationResponse(key, "not retained")
 				tc.mutate(&response)
 				if pending.Commit(response) {
 					t.Fatal("ineligible response inserted")
 				}
-				if _, ok := cache.Get(key); ok {
-					t.Fatal("ineligible response is readable")
+				cached, ok := cache.Get(key)
+				if !ok || string(cached.Body) != "eligible control" {
+					t.Fatal("ineligible response replaced the eligible control")
 				}
 			})
+		}
+	})
+
+	t.Run("charged lookup reserves exact size before cloning", func(t *testing.T) {
+		cache, err := NewGenerationCache(GenerationCacheLimits{MaxBytes: 4096, MaxCellBytes: 4096, MaxEntries: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := testGenerationKey(t)
+		cache.Publish(key.GenerationIdentity)
+		pending, err := cache.BeginInsert(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := cacheableGenerationResponse(key, "charged lookup")
+		if !pending.Commit(response) {
+			t.Fatal("charged lookup fixture did not fit")
+		}
+		wantCharge := RetainedGenerationResponseSize(response)
+		chargeCalls := 0
+		got, hit, err := cache.GetCharged(key, func(size int64) error {
+			chargeCalls++
+			if size != wantCharge {
+				t.Errorf("lookup charge = %d, want %d", size, wantCharge)
+			}
+			if stats := cache.Stats(); stats.Entries != 1 || stats.Pending != 0 {
+				t.Errorf("charge callback observed locked or changed cache state: %#v", stats)
+			}
+			return nil
+		})
+		if err != nil || !hit || chargeCalls != 1 || string(got.Body) != "charged lookup" {
+			t.Fatalf("charged lookup = %q, %v, %v, calls %d", got.Body, hit, err, chargeCalls)
+		}
+		got.Body[0] = 'X'
+		retained, ok := cache.Get(key)
+		if !ok || string(retained.Body) != "charged lookup" {
+			t.Fatal("charged lookup shared mutable retained bytes")
+		}
+
+		refusal := errors.New("lookup charge refused")
+		refused, hit, err := cache.GetCharged(key, func(size int64) error {
+			if size != wantCharge {
+				t.Errorf("refused lookup charge = %d, want %d", size, wantCharge)
+			}
+			return refusal
+		})
+		if !errors.Is(err, refusal) || !hit || refused.Body != nil || refused.Header != nil || refused.UpperCursors != nil {
+			t.Fatalf("refused charged lookup = %#v, %v, %v", refused, hit, err)
+		}
+		missing := key
+		missing.Path = "/missing"
+		if _, hit, err := cache.GetCharged(missing, func(int64) error {
+			t.Error("cache miss attempted a charge")
+			return nil
+		}); err != nil || hit {
+			t.Fatalf("missing charged lookup = %v, %v", hit, err)
 		}
 	})
 
@@ -492,6 +567,148 @@ func TestGenerationCacheBoundsAndDrain(t *testing.T) {
 		if stats.Bytes > 8192 || stats.Entries > 8 || stats.Pending != 0 || stats.CellBytes["cell-a"] > 4096 {
 			t.Fatalf("concurrent commit and eviction exceeded bounds: %#v", stats)
 		}
+	})
+
+	t.Run("rejected charged commits preserve retained entries", func(t *testing.T) {
+		commit := func(t *testing.T, cache *GenerationCache, response GenerationResponse) {
+			t.Helper()
+			cache.Publish(response.Key.GenerationIdentity)
+			pending, err := cache.BeginInsert(response.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !pending.Commit(response) {
+				t.Fatal("fixture response did not fit")
+			}
+		}
+		assertEntry := func(t *testing.T, cache *GenerationCache, key GenerationKey, want string) {
+			t.Helper()
+			cached, ok := cache.Get(key)
+			if !ok || string(cached.Body) != want {
+				t.Fatalf("retained entry = %q, %v; want %q, true", cached.Body, ok, want)
+			}
+		}
+		assertStats := func(t *testing.T, cache *GenerationCache, want GenerationCacheStats) {
+			t.Helper()
+			if got := cache.Stats(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("cache accounting changed after rejection: got %#v, want %#v", got, want)
+			}
+		}
+
+		t.Run("charge refusal preserves same key and eviction victim", func(t *testing.T) {
+			key := testGenerationKey(t)
+			key.Path = "/one"
+			victim := key
+			victim.Path = "/two"
+			original := cacheableGenerationResponse(key, "old")
+			victimResponse := cacheableGenerationResponse(victim, "victim")
+			replacement := cacheableGenerationResponse(key, strings.Repeat("replacement", 2))
+			limit := RetainedGenerationResponseSize(original) + RetainedGenerationResponseSize(victimResponse)
+			cache, err := NewGenerationCache(GenerationCacheLimits{MaxBytes: limit, MaxCellBytes: limit, MaxEntries: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			commit(t, cache, original)
+			commit(t, cache, victimResponse)
+			before := cache.Stats()
+			pending, err := cache.BeginInsert(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chargeCalls := 0
+			committed := pending.CommitCharged(replacement, func(size int64) error {
+				chargeCalls++
+				if size != RetainedGenerationResponseSize(replacement) {
+					t.Errorf("charge size = %d, want %d", size, RetainedGenerationResponseSize(replacement))
+				}
+				return errors.New("charge refused")
+			})
+			if committed || chargeCalls != 1 {
+				t.Fatalf("rejected charge committed = %v, calls = %d", committed, chargeCalls)
+			}
+			assertEntry(t, cache, key, "old")
+			assertEntry(t, cache, victim, "victim")
+			assertStats(t, cache, before)
+		})
+
+		t.Run("fence advance during charge preserves same key", func(t *testing.T) {
+			cache, err := NewGenerationCache(GenerationCacheLimits{MaxBytes: 4096, MaxCellBytes: 4096, MaxEntries: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := testGenerationKey(t)
+			original := cacheableGenerationResponse(key, "original")
+			commit(t, cache, original)
+			before := cache.Stats()
+			pending, err := cache.BeginInsert(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := key.GenerationIdentity
+			next.Revision++
+			committed := pending.CommitCharged(cacheableGenerationResponse(key, "replacement"), func(int64) error {
+				if !cache.Publish(next) {
+					t.Fatal("newer fence was rejected")
+				}
+				return nil
+			})
+			if committed {
+				t.Fatal("stale response committed after its charge")
+			}
+			assertEntry(t, cache, key, "original")
+			assertStats(t, cache, before)
+		})
+
+		t.Run("partial capacity plan preserves every victim", func(t *testing.T) {
+			incoming := testGenerationKey(t)
+			incoming.Path = "/new"
+			first := incoming
+			first.Cell = "cell-b"
+			first.Path = "/one"
+			second := first
+			second.Path = "/two"
+			reserved := incoming
+			reserved.Cell = "cell-c"
+			reserved.Path = "/tri"
+			responses := []GenerationResponse{
+				cacheableGenerationResponse(first, "same"),
+				cacheableGenerationResponse(second, "same"),
+				cacheableGenerationResponse(reserved, "same"),
+			}
+			size := RetainedGenerationResponseSize(responses[0])
+			for _, response := range responses[1:] {
+				if got := RetainedGenerationResponseSize(response); got != size {
+					t.Fatalf("fixture size = %d, want %d", got, size)
+				}
+			}
+			cache, err := NewGenerationCache(GenerationCacheLimits{
+				MaxBytes: 3 * size, MaxCellBytes: 2 * size, ReservedCellBytes: size, MaxEntries: 4,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, response := range responses {
+				commit(t, cache, response)
+			}
+			before := cache.Stats()
+			cache.Publish(incoming.GenerationIdentity)
+			pending, err := cache.BeginInsert(incoming)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chargeCalls := 0
+			committed := pending.CommitCharged(cacheableGenerationResponse(incoming, "larger"), func(int64) error {
+				chargeCalls++
+				return nil
+			})
+			if committed || chargeCalls != 0 {
+				t.Fatalf("capacity rejection committed = %v, charge calls = %d", committed, chargeCalls)
+			}
+			for _, response := range responses {
+				assertEntry(t, cache, response.Key, "same")
+			}
+			assertStats(t, cache, before)
+		})
 	})
 
 	t.Run("charge callback can reenter cache without deadlock or double charge", func(t *testing.T) {

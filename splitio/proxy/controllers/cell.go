@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/service"
 	cmnStorage "github.com/splitio/go-split-commons/v10/storage"
+	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
@@ -80,7 +81,7 @@ type GenerationSource interface {
 }
 
 // PinResolvedGeneration pins after exact cell admission and holds the pin through final write or cancellation.
-func PinResolvedGeneration() gin.HandlerFunc {
+func PinResolvedGeneration(logger logging.LoggerInterface) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		if _, ok := middleware.CellPermitFromContext(ctx); !ok {
 			abortCellOverloaded(ctx)
@@ -104,8 +105,7 @@ func PinResolvedGeneration() gin.HandlerFunc {
 		ctx.Set(generationPinContextKey, pin)
 		defer func() {
 			if err := pin.Release(); err != nil {
-				// Gin owns request-boundary error reporting without changing the final response.
-				_ = ctx.Error(err)
+				logger.Error("generation pin release failed (route ", ctx.FullPath(), ", cell ", pin.Identity().Cell, "): ", err)
 			}
 		}()
 		ctx.Next()
@@ -129,6 +129,7 @@ func (c *SdkServerController) forRequest(ctx *gin.Context) (*SdkServerController
 	}
 	sdkPin, ok := pin.(SDKGenerationPin)
 	if !ok {
+		c.logger.Error("resolved generation pin missing SDK dependency view (route ", ctx.FullPath(), ", cell ", pin.Identity().Cell, ")")
 		ctx.AbortWithStatus(http.StatusInternalServerError)
 		return nil, false
 	}
@@ -147,7 +148,7 @@ func (c *SdkServerController) forRequest(ctx *gin.Context) (*SdkServerController
 
 // CacheGenerationResponses serves controller-owned generation cache hits and coalesces misses.
 // Admission and pin acquisition must run before this middleware.
-func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching.Coalescer) gin.HandlerFunc {
+func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching.Coalescer, logger logging.LoggerInterface) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		permit, ok := middleware.CellPermitFromContext(ctx)
 		if !ok {
@@ -191,16 +192,26 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 		} else {
 			ctx.Set(generationKeyContextKey, key)
 			cache.Publish(pin.Identity())
-			if cached, hit := cache.Get(key); hit {
+			cached, hit, cacheErr := cache.GetCharged(key, permit.Charge)
+			if cacheErr != nil {
 				ctx.Abort()
-				finishGenerationWrite(ctx, cached, caching.RetainedGenerationResponseSize(cached))
+				serveGenerationError(ctx, cacheErr, logger)
+				return
+			}
+			if hit {
+				ctx.Abort()
+				finishGenerationWrite(ctx, cached, 0)
 				return
 			}
 
 			leader = false
-			response, err = coalescer.Do(ctx.Request.Context(), key, func(leaderCtx context.Context) (caching.GenerationResponse, error) {
+			response, err = coalescer.DoCharged(ctx.Request.Context(), key, func(leaderCtx context.Context) (caching.GenerationResponse, error) {
 				leader = true
-				if cached, hit := cache.Get(key); hit {
+				cached, hit, cacheErr := cache.GetCharged(key, permit.Charge)
+				if cacheErr != nil {
+					return caching.GenerationResponse{}, cacheErr
+				}
+				if hit {
 					return cached, nil
 				}
 				candidate, err := captureResponse(leaderCtx)
@@ -213,20 +224,18 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 					}
 				}
 				return candidate, nil
-			})
+			}, permit.Charge)
 		}
 		ctx.Abort()
 		if err != nil {
-			serveGenerationError(ctx, err)
+			serveGenerationError(ctx, err, logger)
 			return
 		}
-		charge := caching.RetainedGenerationResponseSize(response)
-		if leader {
-			if captured {
-				charge += additionalCharge
-			} else {
-				charge += caching.RetainedGenerationResponseSize(response)
-			}
+		var charge int64
+		if !cacheable {
+			charge = caching.RetainedGenerationResponseSize(response) + additionalCharge
+		} else if leader && captured {
+			charge = additionalCharge
 		}
 		finishGenerationWrite(ctx, response, charge)
 	}
@@ -468,7 +477,7 @@ func writeGenerationResponse(ctx *gin.Context, response caching.GenerationRespon
 	return nil
 }
 
-func serveGenerationError(ctx *gin.Context, err error) {
+func serveGenerationError(ctx *gin.Context, err error, logger logging.LoggerInterface) {
 	if errors.Is(err, middleware.ErrAdmissionOverloaded) || errors.Is(err, caching.ErrTooManyFlights) || errors.Is(err, caching.ErrTooManyWaiters) {
 		abortCellOverloaded(ctx)
 		return
@@ -476,6 +485,7 @@ func serveGenerationError(ctx *gin.Context, err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
+	logger.Error("generation response failed (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
 	ctx.AbortWithStatus(http.StatusInternalServerError)
 }
 

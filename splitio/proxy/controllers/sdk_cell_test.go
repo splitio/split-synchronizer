@@ -38,6 +38,7 @@ type testCellRuntime struct {
 	onRead              func()
 	onPin               func()
 	insertErr           error
+	releaseErr          error
 	insertSkipsCallback bool
 	baseOnly            bool
 	controller          *SdkServerController
@@ -89,12 +90,14 @@ func (p *testGenerationPin) Insert(fn func() error) error {
 }
 
 func (p *testGenerationPin) Release() error {
+	var err error
 	p.once.Do(func() {
 		p.runtime.mu.Lock()
 		p.runtime.releases++
+		err = p.runtime.releaseErr
 		p.runtime.mu.Unlock()
 	})
-	return nil
+	return err
 }
 
 type baseOnlyGenerationPin struct {
@@ -271,12 +274,12 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 		observer.record("admission")
 		ctx.Next()
 	})
-	api.Use(PinResolvedGeneration())
+	api.Use(PinResolvedGeneration(logger))
 	api.Use(func(ctx *gin.Context) {
 		observer.record("pin")
 		ctx.Next()
 	})
-	api.Use(CacheGenerationResponses(cache, coalescer))
+	api.Use(CacheGenerationResponses(cache, coalescer, logger))
 	api.Use(func(ctx *gin.Context) {
 		if value, ok := ctx.Get(generationKeyContextKey); ok {
 			observer.recordKey(value.(caching.GenerationKey))
@@ -363,6 +366,31 @@ func (l *recordingLogger) contains(value string) bool {
 	return strings.Contains(strings.Join(l.entries, "\n"), value)
 }
 
+func (l *recordingLogger) count(value string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count := 0
+	for _, entry := range l.entries {
+		if strings.Contains(entry, value) {
+			count++
+		}
+	}
+	return count
+}
+
+func assertGenerationDiagnostic(t *testing.T, logger *recordingLogger, cause string) {
+	t.Helper()
+	if got := logger.count(cause); got != 1 {
+		t.Errorf("diagnostic cause %q logged %d times, want once; entries %v", cause, got, logger.entries)
+	}
+	if !logger.contains("/api/splitChanges") || !logger.contains("cell-a") {
+		t.Errorf("diagnostic lacks route or opaque cell identity: %v", logger.entries)
+	}
+	if logger.contains("sdk-a") || logger.contains("Authorization") || logger.contains("since=-1") {
+		t.Errorf("diagnostic leaked request credentials or raw query: %v", logger.entries)
+	}
+}
+
 func TestSDKHandlersPinResolvedGeneration(t *testing.T) {
 	runtimeA := newSplitCellRuntime("cell-a", 1)
 	runtimeB := newSplitCellRuntime("cell-b", 9)
@@ -427,7 +455,8 @@ func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testi
 		runtime := newSplitCellRuntime("cell-a", 1)
 		runtime.insertErr = errors.New("insertion failed")
 		runtime.insertSkipsCallback = true
-		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		logger := &recordingLogger{}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
 		response := httptest.NewRecorder()
 		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
 		if response.Code != http.StatusInternalServerError {
@@ -436,16 +465,39 @@ func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testi
 		if pins, releases, _ := runtime.counts(); pins != 1 || releases != 1 {
 			t.Fatalf("real insertion error pin cleanup = %d/%d", pins, releases)
 		}
+		assertGenerationDiagnostic(t, logger, "insertion failed")
+	})
+
+	t.Run("pin release failure is logged after a successful response", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		logger := &recordingLogger{}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
+		baseline := httptest.NewRecorder()
+		fixture.router.ServeHTTP(baseline, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if baseline.Code != http.StatusOK || baseline.Body.Len() == 0 {
+			t.Fatalf("release failure baseline = %d, body %d", baseline.Code, baseline.Body.Len())
+		}
+		runtime.releaseErr = errors.New("release failed")
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if response.Code != baseline.Code || response.Body.String() != baseline.Body.String() {
+			t.Fatalf("release failure changed successful response: %d/%q, want %d/%q", response.Code, response.Body.String(), baseline.Code, baseline.Body.String())
+		}
+		if pins, releases, _ := runtime.counts(); pins != 2 || releases != 2 {
+			t.Fatalf("release failure pin cleanup = %d/%d", pins, releases)
+		}
+		assertGenerationDiagnostic(t, logger, "release failed")
 	})
 
 	t.Run("base-only pin fails before non-nil legacy stores", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
 		runtime.baseOnly = true
+		logger := &recordingLogger{}
 		runtime.controller = NewSdkServerController(
-			logging.NewLogger(nil), nil, runtime.deps.SplitStorage, nil, runtime.deps.RuleBasedSegmentStorage,
+			logger, nil, runtime.deps.SplitStorage, nil, runtime.deps.RuleBasedSegmentStorage,
 			flagsets.NewMatcher(false, nil), nil, specs.FLAG_V1_3,
 		)
-		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
 		response := httptest.NewRecorder()
 		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
 		if response.Code != http.StatusInternalServerError {
@@ -457,7 +509,39 @@ func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testi
 		if pins, releases, _ := runtime.counts(); pins != 1 || releases != 1 {
 			t.Fatalf("base-only pin cleanup = %d/%d", pins, releases)
 		}
+		assertGenerationDiagnostic(t, logger, "missing SDK dependency view")
 	})
+}
+
+func TestGenerationErrorLoggingSkipsExpectedTermination(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{name: "admission overload", err: middleware.ErrAdmissionOverloaded, status: http.StatusServiceUnavailable},
+		{name: "flight overload", err: caching.ErrTooManyFlights, status: http.StatusServiceUnavailable},
+		{name: "waiter overload", err: caching.ErrTooManyWaiters, status: http.StatusServiceUnavailable},
+		{name: "cancellation", err: context.Canceled, status: http.StatusOK},
+		{name: "deadline", err: context.DeadlineExceeded, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := &recordingLogger{}
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/splitChanges?since=-1", nil)
+			serveGenerationError(ctx, tc.err, logger)
+			if recorder.Code != tc.status || recorder.Body.Len() != 0 {
+				t.Fatalf("expected termination = %d, body %q, want %d and empty", recorder.Code, recorder.Body.String(), tc.status)
+			}
+			if len(logger.entries) != 0 {
+				t.Fatalf("expected termination logged entries: %v", logger.entries)
+			}
+			if tc.status == http.StatusServiceUnavailable && recorder.Header().Get("Retry-After") != "1" {
+				t.Fatalf("overload Retry-After = %q, want 1", recorder.Header().Get("Retry-After"))
+			}
+		})
+	}
 }
 
 func TestRepeatedSetsCannotAliasDifferentPayloads(t *testing.T) {
@@ -622,7 +706,7 @@ func TestChargedInsertionRefusalKeepsPinnedResponseServable(t *testing.T) {
 			api.Use(resolver.ResolveCredentials(proxyconf.ScopeSDK))
 			api.Use(resolver.BindResolvedCell())
 			api.Use(admission.Middleware())
-			api.Use(PinResolvedGeneration())
+			api.Use(PinResolvedGeneration(logging.NewLogger(nil)))
 			api.GET("/splitChanges", func(ctx *gin.Context) {
 				permit, ok := middleware.CellPermitFromContext(ctx)
 				require.True(t, ok)
@@ -638,7 +722,7 @@ func TestChargedInsertionRefusalKeepsPinnedResponseServable(t *testing.T) {
 				}, permit.Rollback)
 				_, chargedAfterInsert = admission.Usage("cell-a")
 				if insertErr != nil {
-					serveGenerationError(ctx, insertErr)
+					serveGenerationError(ctx, insertErr, logging.NewLogger(nil))
 					return
 				}
 				finishGenerationWrite(ctx, response, size)
@@ -882,6 +966,177 @@ func assertPinIdentitySequence(t *testing.T, runtime *testCellRuntime, want cach
 			t.Fatalf("pin identity %d changed after recovery: %#v, want %#v", index, identity, want)
 		}
 	}
+}
+
+func measuredIdentityGenerationResponseSize(t *testing.T) int64 {
+	t.Helper()
+	runtime := newSplitCellRuntime("cell-a", 1)
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	response := httptest.NewRecorder()
+	fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+	require.Equal(t, http.StatusOK, response.Code)
+	_, keys := fixture.observer.snapshot()
+	require.Len(t, keys, 1)
+	retained, ok := fixture.cache.Get(keys[0])
+	require.True(t, ok)
+	return caching.RetainedGenerationResponseSize(retained)
+}
+
+type channelBlockingWriter struct {
+	*httptest.ResponseRecorder
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (w *channelBlockingWriter) Write(body []byte) (int, error) {
+	w.once.Do(func() {
+		w.started <- struct{}{}
+		<-w.release
+	})
+	return w.ResponseRecorder.Write(body)
+}
+
+type generationRouteResult struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func TestChargedCacheAndFlightResponses(t *testing.T) {
+	responseSize := measuredIdentityGenerationResponseSize(t)
+
+	t.Run("coalesced waiter charges one returned clone", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, 4*responseSize, logging.NewLogger(nil))
+		storageStarted := make(chan struct{})
+		releaseStorage := make(chan struct{})
+		runtime.onRead = func() {
+			close(storageStarted)
+			<-releaseStorage
+		}
+		leaderWriteStarted := make(chan struct{}, 1)
+		releaseLeaderWrite := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockLeader := func() { releaseOnce.Do(func() { close(releaseLeaderWrite) }) }
+		defer unblockLeader()
+		results := make(chan generationRouteResult, 2)
+		go func() {
+			writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: leaderWriteStarted, release: releaseLeaderWrite}
+			fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+		}()
+		<-storageStarted
+		go func() {
+			writer := httptest.NewRecorder()
+			fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+		}()
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		close(releaseStorage)
+		select {
+		case <-leaderWriteStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not reach its charged final write")
+		}
+		var waiter generationRouteResult
+		select {
+		case waiter = <-results:
+		case <-time.After(2 * time.Second):
+			t.Fatal("coalesced waiter did not finish while leader write was blocked")
+		}
+		if waiter.status != http.StatusOK || waiter.body == "" {
+			unblockLeader()
+			<-results
+			t.Fatalf("coalesced waiter = %d, body %q; one returned clone should fit", waiter.status, waiter.body)
+		}
+		unblockLeader()
+		leader := <-results
+		if leader.status != http.StatusOK || leader.body == "" {
+			t.Fatalf("coalesced leader = %d, body %q", leader.status, leader.body)
+		}
+		if runtime.reads.Load() != 1 || fixture.cache.Stats().Entries != 1 {
+			t.Fatalf("coalesced responses read/retained unexpected state: reads %d, entries %d", runtime.reads.Load(), fixture.cache.Stats().Entries)
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+			t.Fatalf("coalesced responses leaked admission: %d/%d", requests, bytes)
+		}
+		if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("coalesced responses leaked flights: %#v", stats)
+		}
+	})
+
+	t.Run("concurrent warm cache responses respect exact byte capacity", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 4, 3*responseSize, logging.NewLogger(nil))
+		warm := httptest.NewRecorder()
+		fixture.router.ServeHTTP(warm, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if warm.Code != http.StatusOK || warm.Body.Len() == 0 || runtime.reads.Load() != 1 {
+			t.Fatalf("warm response = %d, body %d, reads %d", warm.Code, warm.Body.Len(), runtime.reads.Load())
+		}
+
+		const requestCount = 4
+		writeStarted := make(chan struct{}, requestCount)
+		releaseWrites := make(chan struct{})
+		results := make(chan generationRouteResult, requestCount)
+		var wg sync.WaitGroup
+		wg.Add(requestCount)
+		for i := 0; i < requestCount; i++ {
+			go func() {
+				defer wg.Done()
+				writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: writeStarted, release: releaseWrites}
+				fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+				results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+			}()
+		}
+		for i := 0; i < requestCount-1; i++ {
+			select {
+			case <-writeStarted:
+			case <-time.After(2 * time.Second):
+				close(releaseWrites)
+				t.Fatal("feasible warm-cache responses did not reach their writes")
+			}
+		}
+		var overloaded generationRouteResult
+		select {
+		case overloaded = <-results:
+		case <-time.After(2 * time.Second):
+			close(releaseWrites)
+			t.Fatal("over-limit warm-cache response did not finish")
+		}
+		if overloaded.status != http.StatusServiceUnavailable || overloaded.header.Get("Retry-After") != "1" || overloaded.body != "" {
+			close(releaseWrites)
+			t.Fatalf("warm-cache overload = %d, Retry-After %q, body %q", overloaded.status, overloaded.header.Get("Retry-After"), overloaded.body)
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != requestCount-1 || bytes != (requestCount-1)*responseSize {
+			close(releaseWrites)
+			t.Fatalf("blocked warm-cache admission = %d requests/%d bytes, want %d/%d", requests, bytes, requestCount-1, (requestCount-1)*responseSize)
+		}
+		close(releaseWrites)
+		for i := 0; i < requestCount-1; i++ {
+			result := <-results
+			if result.status != http.StatusOK || result.body == "" {
+				t.Fatalf("feasible warm-cache response = %d, body %q", result.status, result.body)
+			}
+		}
+		wg.Wait()
+		if runtime.reads.Load() != 1 {
+			t.Fatalf("warm-cache requests repeated storage reads: %d", runtime.reads.Load())
+		}
+		if stats := fixture.cache.Stats(); stats.Entries != 1 || stats.Pending != 0 {
+			t.Fatalf("warm-cache requests changed cache state: %#v", stats)
+		}
+		if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("warm-cache requests leaked flights: %#v", stats)
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+			t.Fatalf("warm-cache requests leaked admission: %d/%d", requests, bytes)
+		}
+		pins, releases, _ := runtime.counts()
+		if pins != requestCount+1 || releases != requestCount+1 {
+			t.Fatalf("warm-cache pin cleanup = %d/%d, want %d", pins, releases, requestCount+1)
+		}
+	})
 }
 
 func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {

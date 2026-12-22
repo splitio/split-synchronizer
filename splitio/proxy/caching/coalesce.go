@@ -65,6 +65,12 @@ func (c *Coalescer) Stats() CoalescerStats {
 // Do runs fn as leader or waits for an equivalent leader. Leader cancellation and panic release the
 // attempt and let exactly one healthy waiter promote while the others retain the same flight.
 func (c *Coalescer) Do(ctx context.Context, key GenerationKey, fn func(context.Context) (GenerationResponse, error)) (GenerationResponse, error) {
+	return c.DoCharged(ctx, key, fn, nil)
+}
+
+// DoCharged reserves the exact retained size before each leader or waiter return clone.
+// Charge callbacks run without the coalescer lock, and waiter accounting is released before a refusal returns.
+func (c *Coalescer) DoCharged(ctx context.Context, key GenerationKey, fn func(context.Context) (GenerationResponse, error), charge func(int64) error) (GenerationResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return GenerationResponse{}, err
 	}
@@ -77,7 +83,7 @@ func (c *Coalescer) Do(ctx context.Context, key GenerationKey, fn func(context.C
 		flight.waiters++
 		c.waiters++
 		c.mu.Unlock()
-		return c.waitOnFlight(ctx, key, flight, fn)
+		return c.waitOnFlight(ctx, key, flight, fn, charge)
 	}
 	if len(c.flights) >= c.limits.MaxFlights {
 		c.mu.Unlock()
@@ -86,10 +92,19 @@ func (c *Coalescer) Do(ctx context.Context, key GenerationKey, fn func(context.C
 	flight := &generationFlight{done: make(chan struct{}), active: true}
 	c.flights[key] = flight
 	c.mu.Unlock()
-	return c.executeLeader(ctx, key, flight, fn)
+	return c.executeLeader(ctx, key, flight, fn, charge)
 }
 
-func (c *Coalescer) waitOnFlight(ctx context.Context, key GenerationKey, flight *generationFlight, fn func(context.Context) (GenerationResponse, error)) (GenerationResponse, error) {
+func cloneGenerationResponseCharged(response GenerationResponse, charge func(int64) error) (GenerationResponse, error) {
+	if charge != nil {
+		if err := charge(RetainedGenerationResponseSize(response)); err != nil {
+			return GenerationResponse{}, err
+		}
+	}
+	return response.Clone(), nil
+}
+
+func (c *Coalescer) waitOnFlight(ctx context.Context, key GenerationKey, flight *generationFlight, fn func(context.Context) (GenerationResponse, error), charge func(int64) error) (GenerationResponse, error) {
 	for {
 		c.mu.Lock()
 		done := flight.done
@@ -113,10 +128,14 @@ func (c *Coalescer) waitOnFlight(ctx context.Context, key GenerationKey, flight 
 		if !flight.retry {
 			flight.waiters--
 			c.waiters--
-			response := flight.response.Clone()
+			response := flight.response
 			err := flight.err
 			c.mu.Unlock()
-			return response, err
+			cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
+			if chargeErr != nil {
+				return GenerationResponse{}, chargeErr
+			}
+			return cloned, err
 		}
 		if flight.promotionAvailable {
 			flight.promotionAvailable = false
@@ -125,13 +144,13 @@ func (c *Coalescer) waitOnFlight(ctx context.Context, key GenerationKey, flight 
 			flight.waiters--
 			c.waiters--
 			c.mu.Unlock()
-			return c.executeLeader(ctx, key, flight, fn)
+			return c.executeLeader(ctx, key, flight, fn, charge)
 		}
 		c.mu.Unlock()
 	}
 }
 
-func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight *generationFlight, fn func(context.Context) (GenerationResponse, error)) (GenerationResponse, error) {
+func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight *generationFlight, fn func(context.Context) (GenerationResponse, error), charge func(int64) error) (GenerationResponse, error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			c.finish(key, flight, GenerationResponse{}, nil, true)
@@ -148,7 +167,11 @@ func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight
 		return GenerationResponse{}, err
 	}
 	c.finish(key, flight, response, err, false)
-	return response.Clone(), err
+	cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
+	if chargeErr != nil {
+		return GenerationResponse{}, chargeErr
+	}
+	return cloned, err
 }
 
 func (c *Coalescer) finish(key GenerationKey, flight *generationFlight, response GenerationResponse, err error, promote bool) {
