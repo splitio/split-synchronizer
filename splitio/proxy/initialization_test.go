@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/splitio/gincache"
 	config "github.com/splitio/go-split-commons/v10/conf"
@@ -3057,4 +3060,426 @@ func TestPeekSnapshotFlagCNMetadataOnlyRestore(t *testing.T) {
 	cn, err := peekSnapshotFlagCN(path, logging.NewLogger(nil))
 	require.NoError(t, err)
 	assert.Equal(t, int64(10), cn)
+}
+
+const (
+	outerPreAuthTestDeadline = 100 * time.Millisecond
+	outerPreAuthTestWait     = 3 * time.Second
+)
+
+type outerPreAuthTestServer struct {
+	api     *API
+	address string
+	done    chan error
+	closed  chan struct{}
+}
+
+func newOuterPreAuthTestServer(t *testing.T, configure func(*API)) *outerPreAuthTestServer {
+	t.Helper()
+	return newOuterPreAuthTestServerWithStart(t, configure, false)
+}
+
+func newOuterPreAuthStartedTestServer(t *testing.T, configure func(*API)) *outerPreAuthTestServer {
+	t.Helper()
+	return newOuterPreAuthTestServerWithStart(t, configure, true)
+}
+
+func newOuterPreAuthTestServerWithStart(t *testing.T, configure func(*API), useStart bool) *outerPreAuthTestServer {
+	t.Helper()
+	opts := makeOpts()
+	opts.Port = 0
+	opts.Cache = nil
+	api := New(opts)
+	api.server.ReadHeaderTimeout = outerPreAuthTestDeadline
+	api.server.ReadTimeout = outerPreAuthTestDeadline
+	api.server.WriteTimeout = outerPreAuthTestDeadline
+	api.server.IdleTimeout = outerPreAuthTestDeadline
+	api.server.MaxHeaderBytes = 1024
+	api.maxConnections = 1
+
+	s := &outerPreAuthTestServer{api: api, done: make(chan error, 1), closed: make(chan struct{}, 16)}
+	api.server.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case s.closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if configure != nil {
+		configure(api)
+	}
+
+	var listener net.Listener
+	if useStart {
+		reservation, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve outer pre-auth Start address: %v", err)
+		}
+		s.address = reservation.Addr().String()
+		if err := reservation.Close(); err != nil {
+			t.Fatalf("release outer pre-auth Start address: %v", err)
+		}
+		api.server.Addr = s.address
+		go func() { s.done <- api.Start() }()
+	} else {
+		var err error
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen for outer pre-auth test: %v", err)
+		}
+		s.address = listener.Addr().String()
+		go func() { s.done <- api.serve(listener) }()
+	}
+	t.Cleanup(func() {
+		if err := api.server.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("close outer pre-auth HTTP server: %v", err)
+		}
+		if listener != nil {
+			if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Errorf("close outer pre-auth listener: %v", err)
+			}
+		}
+		select {
+		case err := <-s.done:
+			if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				t.Errorf("outer pre-auth serving method returned: %v", err)
+			}
+		case <-time.After(outerPreAuthTestWait):
+			t.Error("outer pre-auth serving method did not exit after shutdown")
+		}
+	})
+	return s
+}
+
+func (s *outerPreAuthTestServer) dial(t *testing.T) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", s.address, outerPreAuthTestWait)
+	if err != nil {
+		t.Fatalf("dial outer pre-auth server: %v", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(outerPreAuthTestWait)); err != nil {
+		_ = conn.Close() // The failed test peer has no remaining owner.
+		t.Fatalf("set outer pre-auth peer deadline: %v", err)
+	}
+	return conn
+}
+
+func (s *outerPreAuthTestServer) waitClosed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.closed:
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("accepted peer was not released by the real server")
+	}
+}
+
+func (s *outerPreAuthTestServer) normalRequest() error {
+	conn, err := net.DialTimeout("tcp", s.address, outerPreAuthTestWait)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }() // The response uses Connection: close; this also covers setup errors.
+	_, err = outerPreAuthReadAuth(conn, true)
+	return err
+}
+
+func (s *outerPreAuthTestServer) requireNormal(t *testing.T) {
+	t.Helper()
+	if err := s.normalRequest(); err != nil {
+		t.Fatalf("normal request before slow peer failed: %v", err)
+	}
+	s.waitClosed(t)
+}
+
+func (s *outerPreAuthTestServer) requireRecovery(t *testing.T) {
+	t.Helper()
+	var lastErr error
+	if !assert.Eventually(t, func() bool {
+		lastErr = s.normalRequest()
+		return lastErr == nil
+	}, outerPreAuthTestWait, 5*time.Millisecond) {
+		t.Fatalf("normal request did not recover after peer termination: %v", lastErr)
+	}
+	s.waitClosed(t)
+}
+
+func outerPreAuthReadAuth(conn net.Conn, closeConnection bool) (*bufio.Reader, error) {
+	if err := conn.SetDeadline(time.Now().Add(outerPreAuthTestWait)); err != nil {
+		return nil, err
+	}
+	connection := "keep-alive"
+	if closeConnection {
+		connection = "close"
+	}
+	if _, err := fmt.Fprintf(conn, "GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer someApiKey\r\nConnection: %s\r\n\r\n", connection); err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		_ = resp.Body.Close() // Preserve the read error that explains this failed request.
+		return nil, err
+	}
+	if err := resp.Body.Close(); err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("auth status = %d, body = %q", resp.StatusCode, body)
+	}
+	if got, want := strings.TrimSpace(string(body)), `{"pushEnabled":false,"token":""}`; got != want {
+		return nil, fmt.Errorf("auth body = %q, want %q", got, want)
+	}
+	return reader, nil
+}
+
+func outerPreAuthWrite(t *testing.T, conn net.Conn, request string) {
+	t.Helper()
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatalf("write raw peer request: %v", err)
+	}
+}
+
+func outerPreAuthReadToClose(t *testing.T, conn net.Conn, reader io.Reader) string {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(outerPreAuthTestWait)); err != nil {
+		t.Fatalf("set close-observation deadline: %v", err)
+	}
+	if reader == nil {
+		reader = conn
+	}
+	var captured strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := reader.Read(buf)
+		if n > 0 && captured.Len() < 8192 {
+			remaining := 8192 - captured.Len()
+			if n > remaining {
+				n = remaining
+			}
+			_, _ = captured.Write(buf[:n]) // strings.Builder.Write never returns an error.
+		}
+		if err == nil {
+			continue
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatal("test peer deadline expired before the server closed the connection")
+		}
+		return captured.String()
+	}
+}
+
+func TestOuterPreAuthSlowPeerBoundsAndRecovery(t *testing.T) {
+	opts := makeOpts()
+	opts.Cache = nil
+	api := New(opts)
+	if got := api.server.ReadHeaderTimeout; got != 10*time.Second {
+		t.Errorf("ReadHeaderTimeout = %s, want 10s", got)
+	}
+	if got := api.server.ReadTimeout; got != 30*time.Second {
+		t.Errorf("ReadTimeout = %s, want 30s", got)
+	}
+	if got := api.server.WriteTimeout; got != 30*time.Second {
+		t.Errorf("WriteTimeout = %s, want 30s", got)
+	}
+	if got := api.server.IdleTimeout; got != 60*time.Second {
+		t.Errorf("IdleTimeout = %s, want 60s", got)
+	}
+	if got := api.server.MaxHeaderBytes; got != 1<<20 {
+		t.Errorf("MaxHeaderBytes = %d, want 1 MiB", got)
+	}
+	if got := api.maxConnections; got != 1024 {
+		t.Errorf("connection bound = %d, want 1024", got)
+	}
+
+	t.Run("real Start slow headers", func(t *testing.T) {
+		s := newOuterPreAuthStartedTestServer(t, nil)
+		s.requireRecovery(t)
+		conn := s.dial(t)
+		defer func() { _ = conn.Close() }()
+		outerPreAuthWrite(t, conn, "GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer someApiKey\r\n")
+		outerPreAuthReadToClose(t, conn, nil)
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+
+	t.Run("slow headers", func(t *testing.T) {
+		s := newOuterPreAuthTestServer(t, nil)
+		s.requireNormal(t)
+		conn := s.dial(t)
+		defer func() { _ = conn.Close() }() // Also release the test peer if an assertion fails.
+		outerPreAuthWrite(t, conn, "GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer someApiKey\r\n")
+		outerPreAuthReadToClose(t, conn, nil)
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+
+	t.Run("slow body", func(t *testing.T) {
+		s := newOuterPreAuthTestServer(t, func(api *API) {
+			api.server.WriteTimeout = time.Second
+		})
+		s.requireNormal(t)
+		conn := s.dial(t)
+		defer func() { _ = conn.Close() }() // Also release the test peer if an assertion fails.
+		outerPreAuthWrite(t, conn, "POST /api/testImpressions/bulk HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer someApiKey\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n{\"unfinished\":")
+		response := outerPreAuthReadToClose(t, conn, nil)
+		if !strings.Contains(response, " 500 ") {
+			t.Fatalf("body-read route did not observe its read error, response = %q", response)
+		}
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+
+	t.Run("slow write", func(t *testing.T) {
+		writeResult := make(chan error, 1)
+		s := newOuterPreAuthTestServer(t, func(api *API) {
+			router, ok := api.server.Handler.(*gin.Engine)
+			if !ok {
+				t.Fatalf("API handler type = %T, want real gin router", api.server.Handler)
+			}
+			router.GET("/test/write-timeout", func(c *gin.Context) {
+				payload := make([]byte, 16<<20)
+				c.Header("Content-Length", strconv.Itoa(len(payload)))
+				c.Writer.WriteHeader(http.StatusOK)
+				c.Writer.Flush()
+				_, err := c.Writer.Write(payload)
+				writeResult <- err
+			})
+		})
+		s.requireNormal(t)
+		conn := s.dial(t)
+		defer func() { _ = conn.Close() }() // Also release the test peer if an assertion fails.
+		outerPreAuthWrite(t, conn, "GET /test/write-timeout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+		reader := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("read flushed response headers: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("write test route status = %d, want 200", resp.StatusCode)
+		}
+		// The raw connection owns this response; the server must terminate both.
+		select {
+		case err := <-writeResult:
+			if err == nil {
+				t.Fatal("large response write completed without reaching the server write bound")
+			}
+		case <-time.After(outerPreAuthTestWait):
+			t.Fatal("server write did not return after its write deadline")
+		}
+		outerPreAuthReadToClose(t, conn, reader)
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+
+	t.Run("idle keep alive", func(t *testing.T) {
+		s := newOuterPreAuthTestServer(t, nil)
+		s.requireNormal(t)
+		conn := s.dial(t)
+		defer func() { _ = conn.Close() }() // Also release the test peer if an assertion fails.
+		reader, err := outerPreAuthReadAuth(conn, false)
+		if err != nil {
+			t.Fatalf("keep-alive auth request: %v", err)
+		}
+		outerPreAuthReadToClose(t, conn, reader)
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+
+	t.Run("oversized headers", func(t *testing.T) {
+		s := newOuterPreAuthTestServer(t, func(api *API) {
+			api.server.MaxHeaderBytes = 128
+			api.server.WriteTimeout = time.Second
+		})
+		s.requireNormal(t)
+		conn := s.dial(t)
+		defer func() { _ = conn.Close() }() // Also release the test peer if an assertion fails.
+		outerPreAuthWrite(t, conn, "GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer someApiKey\r\nX-Oversized: "+strings.Repeat("x", 16<<10)+"\r\nConnection: close\r\n\r\n")
+		response := outerPreAuthReadToClose(t, conn, nil)
+		if !strings.Contains(response, " 431 ") {
+			t.Fatalf("oversized headers were not rejected, response = %q", response)
+		}
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+
+	t.Run("excess connection", func(t *testing.T) {
+		s := newOuterPreAuthTestServer(t, func(api *API) {
+			api.server.ReadHeaderTimeout = time.Second
+			api.server.ReadTimeout = time.Second
+			api.server.WriteTimeout = time.Second
+			api.server.IdleTimeout = time.Second
+		})
+		s.requireNormal(t)
+		first := s.dial(t)
+		defer func() { _ = first.Close() }() // Also release the admitted peer if an assertion fails.
+		if _, err := outerPreAuthReadAuth(first, false); err != nil {
+			t.Fatalf("admitted keep-alive auth request: %v", err)
+		}
+
+		excess := s.dial(t)
+		outerPreAuthWrite(t, excess, "GET /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer someApiKey\r\nConnection: close\r\n\r\n")
+		response := outerPreAuthReadToClose(t, excess, nil)
+		if strings.Contains(response, " 200 ") {
+			t.Fatalf("excess connection received a valid response: %q", response)
+		}
+		if err := excess.Close(); err != nil {
+			t.Fatalf("close rejected test peer: %v", err)
+		}
+		if err := first.Close(); err != nil {
+			t.Fatalf("release admitted test peer: %v", err)
+		}
+		s.waitClosed(t)
+		s.requireRecovery(t)
+	})
+}
+
+type outerPreAuthCloseErrorConn struct {
+	net.Conn
+	err error
+}
+
+func (c *outerPreAuthCloseErrorConn) Close() error {
+	return c.err
+}
+
+type outerPreAuthOneConnListener struct {
+	net.Listener
+	conn    net.Conn
+	accepts int
+}
+
+func (l *outerPreAuthOneConnListener) Accept() (net.Conn, error) {
+	l.accepts++
+	if l.accepts == 1 {
+		return l.conn, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
+	base, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for accept retry test: %v", err)
+	}
+	listener := &outerPreAuthOneConnListener{
+		Listener: base,
+		conn:     &outerPreAuthCloseErrorConn{err: errors.New("injected excess close failure")},
+	}
+	bounded := &connectionBoundListener{Listener: listener, slots: make(chan struct{}, 1)}
+	bounded.slots <- struct{}{}
+
+	server := &http.Server{Handler: http.NewServeMux()}
+	serveErr := server.Serve(bounded)
+	if !errors.Is(serveErr, net.ErrClosed) {
+		t.Fatalf("serve error = %v, want the listener's terminal close after retry", serveErr)
+	}
+	if listener.accepts != 2 {
+		t.Fatalf("Accept calls = %d, want the close failure followed by one retry", listener.accepts)
+	}
 }

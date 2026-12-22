@@ -3,7 +3,10 @@ package proxy
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
@@ -22,6 +25,15 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
+)
+
+const (
+	outerPreAuthReadHeaderTimeout = 10 * time.Second
+	outerPreAuthReadTimeout       = 30 * time.Second
+	outerPreAuthWriteTimeout      = 30 * time.Second
+	outerPreAuthIdleTimeout       = 60 * time.Second
+	outerPreAuthMaxHeaderBytes    = 1 << 20
+	outerPreAuthMaxConnections    = 1024
 )
 
 // Options struct to set options for Proxy mode.
@@ -106,6 +118,7 @@ type Options struct {
 // API bundles all components required to answer API calls from Split sdks
 type API struct {
 	server              *http.Server
+	maxConnections      int
 	sdkConroller        *controllers.SdkServerController
 	eventsConroller     *controllers.EventsServerController
 	telemetryController *controllers.TelemetryServerController
@@ -113,10 +126,73 @@ type API struct {
 
 // Start the Proxy service endpoints
 func (s *API) Start() error {
-	if s.server.TLSConfig != nil {
-		return s.server.ListenAndServeTLS("", "") // cert & key set in TLSConfig option
+	listener, err := net.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return err
 	}
-	return s.server.ListenAndServe()
+	return s.serve(listener)
+}
+
+func (s *API) serve(listener net.Listener) error {
+	bounded := &connectionBoundListener{Listener: listener, slots: make(chan struct{}, s.maxConnections)}
+	if s.server.TLSConfig != nil {
+		return s.server.ServeTLS(bounded, "", "") // cert & key set in TLSConfig option
+	}
+	return s.server.Serve(bounded)
+}
+
+type outerPreAuthAcceptError struct {
+	err error
+}
+
+func (e *outerPreAuthAcceptError) Error() string {
+	return e.err.Error()
+}
+
+func (e *outerPreAuthAcceptError) Unwrap() error {
+	return e.err
+}
+
+func (e *outerPreAuthAcceptError) Timeout() bool {
+	return false
+}
+
+func (e *outerPreAuthAcceptError) Temporary() bool {
+	return true
+}
+
+type connectionBoundListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l *connectionBoundListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &connectionBoundConn{Conn: conn, slots: l.slots}, nil
+		default:
+			if err := conn.Close(); err != nil {
+				return nil, &outerPreAuthAcceptError{err: fmt.Errorf("closing excess connection: %w", err)}
+			}
+		}
+	}
+}
+
+type connectionBoundConn struct {
+	net.Conn
+	slots chan struct{}
+	once  sync.Once
+}
+
+func (c *connectionBoundConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.slots })
+	return err
 }
 
 // New instantiates a new Server
@@ -166,10 +242,16 @@ func New(options *Options) *API {
 
 	return &API{
 		server: &http.Server{
-			Addr:      fmt.Sprintf("0.0.0.0:%d", options.Port),
-			Handler:   router,
-			TLSConfig: options.TLSConfig,
+			Addr:              fmt.Sprintf("0.0.0.0:%d", options.Port),
+			Handler:           router,
+			TLSConfig:         options.TLSConfig,
+			ReadHeaderTimeout: outerPreAuthReadHeaderTimeout,
+			ReadTimeout:       outerPreAuthReadTimeout,
+			WriteTimeout:      outerPreAuthWriteTimeout,
+			IdleTimeout:       outerPreAuthIdleTimeout,
+			MaxHeaderBytes:    outerPreAuthMaxHeaderBytes,
 		},
+		maxConnections:      outerPreAuthMaxConnections,
 		sdkConroller:        sdkController,
 		eventsConroller:     eventsController,
 		telemetryController: telemetryController,
