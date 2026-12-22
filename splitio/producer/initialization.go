@@ -1,6 +1,7 @@
 package producer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -42,7 +43,27 @@ const (
 	bfExpectedElemenets        = 10000000
 	bfFalsePositiveProbability = 0.01
 	bfCleaningPeriod           = 86400 // 6 hours
+	listenerDrainTimeout       = 5 * time.Second
 )
+
+type producerImpressionListener struct {
+	*impressionlistener.ImpressionBulkListenerImpl
+	logger       logging.LoggerInterface
+	drainTimeout time.Duration
+}
+
+func (l *producerImpressionListener) Stop(blocking bool) error {
+	if !blocking {
+		return l.ImpressionBulkListenerImpl.Stop(false)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), l.drainTimeout)
+	defer cancel()
+	err := l.Drain(ctx)
+	counters := l.LossCounters()
+	l.logger.Info(fmt.Sprintf("Impression listener shutdown: undrained=%d", counters.Undrained))
+	return err
+}
 
 // Start initialize the producer mode
 func Start(logger logging.LoggerInterface, cfg *conf.Main) error {
@@ -162,12 +183,17 @@ func Start(logger logging.LoggerInterface, cfg *conf.Main) error {
 	var impListener impressionlistener.ImpressionBulkListener
 	if cfg.Integrations.ImpressionListener.Endpoint != "" {
 		var err error
-		impListener, err = impressionlistener.NewImpressionBulkListener(
+		listener, err := impressionlistener.NewImpressionBulkListener(
 			cfg.Integrations.ImpressionListener.Endpoint,
 			int(cfg.Integrations.ImpressionListener.QueueSize),
 			nil)
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating impression listener: %w", err), common.ExitTaskInitialization)
+		}
+		impListener = &producerImpressionListener{
+			ImpressionBulkListenerImpl: listener,
+			logger:                     logger,
+			drainTimeout:               listenerDrainTimeout,
 		}
 		impListener.Start()
 	}
@@ -286,7 +312,7 @@ func Start(logger logging.LoggerInterface, cfg *conf.Main) error {
 		return common.NewInitError(fmt.Errorf("error instantiating sync manager: %w", err), common.ExitTaskInitialization)
 	}
 
-	rtm := common.NewRuntime(false, syncManager, logger, "Split Synchronizer", nil, nil, appMonitor, servicesMonitor)
+	rtm := common.NewRuntime(false, syncManager, logger, "Split Synchronizer", impListener, nil, appMonitor, servicesMonitor)
 
 	// --------------------------- ADMIN DASHBOARD ------------------------------
 

@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"errors"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -43,6 +45,296 @@ func NewTimeslicedProxyEndpointTelemetry(wrapped ProxyTelemetryFacade, width int
 		clock:                &sysClock{},
 	}
 }
+
+// CellTelemetryStatusOverflow is the single bounded status label used when a
+// cell exhausts its configured concrete status-code cardinality or emits an
+// invalid HTTP status. It cannot collide with a valid three-digit HTTP status.
+const CellTelemetryStatusOverflow = -1
+
+// CellTelemetryRegistryConfig bounds every per-cell telemetry collection.
+type CellTelemetryRegistryConfig struct {
+	// MaxCells is the maximum number of independently attributed cells.
+	MaxCells int
+	// MaxStatusCodes includes concrete statuses and the reserved overflow label.
+	MaxStatusCodes int
+	// CounterCount fixes the number of independent monotonic counters per cell.
+	CounterCount int
+}
+
+// CellEndpointTelemetry records request metrics only for an explicitly
+// resolved cell reference. Implementations must not fall back to another cell.
+type CellEndpointTelemetry interface {
+	RecordCellEndpointLatency(reference string, endpoint int, latency time.Duration)
+	IncrCellEndpointStatus(reference string, endpoint int, status int)
+}
+
+// CellTelemetryRegistry owns independent bounded telemetry for exact cell
+// references. Its legacy methods delegate only to the one configured global
+// self-telemetry destination. It starts no goroutines and holds no I/O locks.
+type CellTelemetryRegistry struct {
+	global ProxyEndpointTelemetry
+	config CellTelemetryRegistryConfig
+
+	mu    sync.RWMutex
+	cells map[string]*cellTelemetry
+	order []string
+}
+
+type cellTelemetry struct {
+	latencies ProxyEndpointLatenciesImpl
+
+	mu           sync.Mutex
+	statusCodes  []map[int]int64
+	seenStatuses map[int]struct{}
+	maxStatuses  int
+	counters     []int64
+	cursor       int64
+}
+
+// NewCellTelemetryRegistry validates fixed bounds and constructs an empty
+// registry around the process's one global self-telemetry destination.
+func NewCellTelemetryRegistry(global ProxyEndpointTelemetry, config CellTelemetryRegistryConfig) (*CellTelemetryRegistry, error) {
+	if global == nil {
+		return nil, errors.New("cell telemetry: global destination must not be nil")
+	}
+	if config.MaxCells <= 0 || config.MaxStatusCodes <= 0 {
+		return nil, errors.New("cell telemetry: cell and status bounds must be positive")
+	}
+	if config.CounterCount < 0 {
+		return nil, errors.New("cell telemetry: counter count must not be negative")
+	}
+	return &CellTelemetryRegistry{
+		global: global,
+		config: config,
+		cells:  make(map[string]*cellTelemetry),
+		order:  make([]string, 0, config.MaxCells),
+	}, nil
+}
+
+func newCellTelemetry(config CellTelemetryRegistryConfig) *cellTelemetry {
+	return &cellTelemetry{
+		latencies:    newProxyEndpointLatenciesImpl(),
+		statusCodes:  make([]map[int]int64, TelemetryKeysServerSideEndpoint+1),
+		seenStatuses: make(map[int]struct{}, config.MaxStatusCodes),
+		maxStatuses:  config.MaxStatusCodes,
+		counters:     make([]int64, config.CounterCount),
+	}
+}
+
+func validCellTelemetryEndpoint(endpoint int) bool {
+	return endpoint >= AuthEndpoint && endpoint <= TelemetryKeysServerSideEndpoint
+}
+
+func (r *CellTelemetryRegistry) cell(reference string, create bool) *cellTelemetry {
+	if reference == "" {
+		return nil
+	}
+	lock := &r.mu
+	if !create {
+		lock.RLock()
+		defer lock.RUnlock()
+		return r.cells[reference]
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	if cell, ok := r.cells[reference]; ok {
+		return cell
+	}
+	if len(r.cells) >= r.config.MaxCells {
+		return nil
+	}
+	cell := newCellTelemetry(r.config)
+	r.cells[reference] = cell
+	r.order = append(r.order, reference)
+	return cell
+}
+
+// CellReferences returns only cells with recorded telemetry, in first-use
+// order. It never returns credentials or a substitute first cell.
+func (r *CellTelemetryRegistry) CellReferences() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]string(nil), r.order...)
+}
+
+// RemoveCell deletes exactly reference's counters, cursor and request metrics.
+// It returns whether a cell existed. A later recording starts with zero state.
+func (r *CellTelemetryRegistry) RemoveCell(reference string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.cells[reference]; !exists {
+		return false
+	}
+	delete(r.cells, reference)
+	for index, candidate := range r.order {
+		if candidate == reference {
+			r.order = append(r.order[:index], r.order[index+1:]...)
+			break
+		}
+	}
+	return true
+}
+
+// RecordEndpointLatency preserves legacy global self-telemetry behavior.
+func (r *CellTelemetryRegistry) RecordEndpointLatency(endpoint int, latency time.Duration) {
+	r.global.RecordEndpointLatency(endpoint, latency)
+}
+
+// IncrEndpointStatus preserves legacy global self-telemetry behavior.
+func (r *CellTelemetryRegistry) IncrEndpointStatus(endpoint int, status int) {
+	r.global.IncrEndpointStatus(endpoint, status)
+}
+
+// PeekEndpointLatency reads only the global self-telemetry destination.
+func (r *CellTelemetryRegistry) PeekEndpointLatency(endpoint int) []int64 {
+	return r.global.PeekEndpointLatency(endpoint)
+}
+
+// PeekEndpointStatus reads only the global self-telemetry destination.
+func (r *CellTelemetryRegistry) PeekEndpointStatus(endpoint int) map[int]int64 {
+	return r.global.PeekEndpointStatus(endpoint)
+}
+
+// RecordCellEndpointLatency records a fixed latency bucket for exactly reference.
+func (r *CellTelemetryRegistry) RecordCellEndpointLatency(reference string, endpoint int, latency time.Duration) {
+	if !validCellTelemetryEndpoint(endpoint) {
+		return
+	}
+	if cell := r.cell(reference, true); cell != nil {
+		cell.latencies.RecordEndpointLatency(endpoint, latency)
+	}
+}
+
+// IncrCellEndpointStatus increments exactly reference's bounded status labels.
+func (r *CellTelemetryRegistry) IncrCellEndpointStatus(reference string, endpoint int, status int) {
+	if !validCellTelemetryEndpoint(endpoint) {
+		return
+	}
+	if cell := r.cell(reference, true); cell != nil {
+		cell.incrStatus(endpoint, status)
+	}
+}
+
+// AddCounter adds a positive delta to one fixed per-cell counter. Invalid
+// indexes, non-positive deltas, cell-limit exhaustion and int64 overflow are
+// rejected without changing any counter.
+func (r *CellTelemetryRegistry) AddCounter(reference string, counter int, delta int64) bool {
+	if counter < 0 || counter >= r.config.CounterCount || delta <= 0 {
+		return false
+	}
+	cell := r.cell(reference, true)
+	if cell == nil {
+		return false
+	}
+	cell.mu.Lock()
+	defer cell.mu.Unlock()
+	if cell.counters[counter] > math.MaxInt64-delta {
+		return false
+	}
+	cell.counters[counter] += delta
+	return true
+}
+
+// SetCursor replaces exactly reference's independent non-negative cursor.
+func (r *CellTelemetryRegistry) SetCursor(reference string, cursor int64) bool {
+	if cursor < 0 {
+		return false
+	}
+	cell := r.cell(reference, true)
+	if cell == nil {
+		return false
+	}
+	cell.mu.Lock()
+	cell.cursor = cursor
+	cell.mu.Unlock()
+	return true
+}
+
+// Counters returns a detached fixed-length counter snapshot for exactly
+// reference. The boolean is false after cleanup or when no cell was recorded.
+func (r *CellTelemetryRegistry) Counters(reference string) ([]int64, bool) {
+	cell := r.cell(reference, false)
+	if cell == nil {
+		return nil, false
+	}
+	cell.mu.Lock()
+	defer cell.mu.Unlock()
+	return append([]int64(nil), cell.counters...), true
+}
+
+// Cursor returns exactly reference's independent cursor.
+func (r *CellTelemetryRegistry) Cursor(reference string) (int64, bool) {
+	cell := r.cell(reference, false)
+	if cell == nil {
+		return 0, false
+	}
+	cell.mu.Lock()
+	defer cell.mu.Unlock()
+	return cell.cursor, true
+}
+
+func (c *cellTelemetry) incrStatus(endpoint int, status int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if status < 100 || status > 999 {
+		status = CellTelemetryStatusOverflow
+	}
+	if c.statusCodes[endpoint] == nil {
+		c.statusCodes[endpoint] = make(map[int]int64)
+	}
+	statuses := c.statusCodes[endpoint]
+	if status != CellTelemetryStatusOverflow {
+		_, seen := c.seenStatuses[status]
+		if !seen && len(c.seenStatuses) >= c.maxStatuses-1 {
+			status = CellTelemetryStatusOverflow
+		}
+	}
+	if status != CellTelemetryStatusOverflow {
+		c.seenStatuses[status] = struct{}{}
+	}
+	statuses[status]++
+}
+
+// PeekCellEndpointLatency returns a detached fixed-bucket snapshot for exactly
+// reference, or nil when that cell has no telemetry.
+func (r *CellTelemetryRegistry) PeekCellEndpointLatency(reference string, endpoint int) []int64 {
+	if !validCellTelemetryEndpoint(endpoint) {
+		return nil
+	}
+	if cell := r.cell(reference, false); cell != nil {
+		return cell.latencies.PeekEndpointLatency(endpoint)
+	}
+	return nil
+}
+
+// PeekCellEndpointStatus returns a detached bounded status snapshot for exactly
+// reference, or nil when that cell has no telemetry.
+func (r *CellTelemetryRegistry) PeekCellEndpointStatus(reference string, endpoint int) map[int]int64 {
+	if !validCellTelemetryEndpoint(endpoint) {
+		return nil
+	}
+	cell := r.cell(reference, false)
+	if cell == nil {
+		return nil
+	}
+	cell.mu.Lock()
+	defer cell.mu.Unlock()
+	return cloneCellStatusMap(cell.statusCodes[endpoint])
+}
+
+func cloneCellStatusMap(statuses map[int]int64) map[int]int64 {
+	if statuses == nil {
+		return nil
+	}
+	cloned := make(map[int]int64, len(statuses))
+	for status, count := range statuses {
+		cloned[status] = count
+	}
+	return cloned
+}
+
+var _ ProxyEndpointTelemetry = (*CellTelemetryRegistry)(nil)
+var _ CellEndpointTelemetry = (*CellTelemetryRegistry)(nil)
 
 func (t *TimeslicedProxyEndpointTelemetryImpl) TotalMetricsReport() map[string]ForResource {
 	return map[string]ForResource{

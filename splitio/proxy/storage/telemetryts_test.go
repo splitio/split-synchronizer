@@ -2,7 +2,9 @@ package storage
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -149,4 +151,175 @@ func TestHistoricProxyTelemetry(t *testing.T) {
 		t.Errorf("generated: %+v", string(jsonGen))
 		t.Errorf("expected: %+v", string(jsonExp))
 	}
+}
+
+func TestCellTelemetryRegistryIsBoundedAndIsolated(t *testing.T) {
+	newRegistry := func(t *testing.T) *CellTelemetryRegistry {
+		t.Helper()
+		registry, err := NewCellTelemetryRegistry(NewProxyTelemetryFacade(), CellTelemetryRegistryConfig{
+			MaxCells:       2,
+			MaxStatusCodes: 2,
+			CounterCount:   2,
+		})
+		if err != nil {
+			t.Fatalf("construct registry: %v", err)
+		}
+		return registry
+	}
+
+	t.Run("constructor validation", func(t *testing.T) {
+		for _, config := range []CellTelemetryRegistryConfig{
+			{MaxCells: 0, MaxStatusCodes: 1},
+			{MaxCells: 1, MaxStatusCodes: 0},
+			{MaxCells: 1, MaxStatusCodes: 1, CounterCount: -1},
+		} {
+			if _, err := NewCellTelemetryRegistry(NewProxyTelemetryFacade(), config); err == nil {
+				t.Errorf("accepted invalid config %+v", config)
+			}
+		}
+		if _, err := NewCellTelemetryRegistry(nil, CellTelemetryRegistryConfig{MaxCells: 1, MaxStatusCodes: 1}); err == nil {
+			t.Error("accepted nil global destination")
+		}
+	})
+
+	t.Run("fixed bounds and independent values", func(t *testing.T) {
+		registry := newRegistry(t)
+		for _, cell := range []string{"cell-a", "cell-b"} {
+			if !registry.AddCounter(cell, 0, 2) || !registry.AddCounter(cell, 1, 3) {
+				t.Fatalf("add counters for %s", cell)
+			}
+		}
+		if !registry.SetCursor("cell-a", 11) || !registry.SetCursor("cell-b", 22) {
+			t.Fatal("set independent cursors")
+		}
+		if !registry.AddCounter("cell-a", 0, 1) {
+			t.Fatal("increment only cell-a")
+		}
+		if got, _ := registry.Counters("cell-a"); !reflect.DeepEqual(got, []int64{3, 3}) {
+			t.Errorf("cell-a counters = %v", got)
+		}
+		if got, _ := registry.Counters("cell-b"); !reflect.DeepEqual(got, []int64{2, 3}) {
+			t.Errorf("cell-b counters aliased cell-a: %v", got)
+		}
+		if got, _ := registry.Cursor("cell-a"); got != 11 {
+			t.Errorf("cell-a cursor = %d", got)
+		}
+		if got, _ := registry.Cursor("cell-b"); got != 22 {
+			t.Errorf("cell-b cursor = %d", got)
+		}
+
+		registry.IncrCellEndpointStatus("cell-a", SplitChangesEndpoint, 200)
+		registry.IncrCellEndpointStatus("cell-a", SplitChangesEndpoint, 201)
+		registry.IncrCellEndpointStatus("cell-a", SplitChangesEndpoint, 503)
+		registry.IncrCellEndpointStatus("cell-b", SplitChangesEndpoint, 200)
+		registry.IncrCellEndpointStatus("cell-a", SegmentChangesEndpoint, 200)
+		if got := registry.PeekCellEndpointStatus("cell-a", SplitChangesEndpoint); !reflect.DeepEqual(got, map[int]int64{200: 1, CellTelemetryStatusOverflow: 2}) {
+			t.Errorf("bounded cell-a statuses = %v", got)
+		}
+		if got := registry.PeekCellEndpointStatus("cell-b", SplitChangesEndpoint); !reflect.DeepEqual(got, map[int]int64{200: 1}) {
+			t.Errorf("cell-b statuses aliased cell-a: %v", got)
+		}
+		if got := registry.PeekCellEndpointStatus("cell-a", SegmentChangesEndpoint); !reflect.DeepEqual(got, map[int]int64{200: 1}) {
+			t.Errorf("existing status label overflowed on another endpoint: %v", got)
+		}
+
+		if registry.AddCounter("cell-c", 0, 1) || registry.SetCursor("cell-c", 1) {
+			t.Error("third cell exceeded MaxCells")
+		}
+		for _, invalid := range []struct {
+			cell    string
+			counter int
+			delta   int64
+		}{{"", 0, 1}, {"cell-a", -1, 1}, {"cell-a", 2, 1}, {"cell-a", 0, 0}, {"cell-a", 0, -1}} {
+			if registry.AddCounter(invalid.cell, invalid.counter, invalid.delta) {
+				t.Errorf("accepted invalid counter update %+v", invalid)
+			}
+		}
+		if registry.SetCursor("cell-a", -1) {
+			t.Error("accepted negative cursor")
+		}
+
+		counters, _ := registry.Counters("cell-a")
+		counters[0] = 1000
+		statuses := registry.PeekCellEndpointStatus("cell-a", SplitChangesEndpoint)
+		statuses[200] = 1000
+		if got, _ := registry.Counters("cell-a"); got[0] != 3 {
+			t.Error("counter snapshot aliases registry")
+		}
+		if got := registry.PeekCellEndpointStatus("cell-a", SplitChangesEndpoint); got[200] != 1 {
+			t.Error("status snapshot aliases registry")
+		}
+	})
+
+	t.Run("counter overflow is exact", func(t *testing.T) {
+		registry := newRegistry(t)
+		if !registry.AddCounter("cell-a", 0, math.MaxInt64) || registry.AddCounter("cell-a", 0, 1) {
+			t.Fatal("counter overflow was not rejected")
+		}
+		if got, _ := registry.Counters("cell-a"); got[0] != math.MaxInt64 {
+			t.Errorf("counter changed after overflow: %v", got)
+		}
+	})
+
+	t.Run("exact cleanup and fresh recreation", func(t *testing.T) {
+		registry := newRegistry(t)
+		registry.AddCounter("cell-a", 0, 4)
+		registry.SetCursor("cell-a", 44)
+		registry.IncrCellEndpointStatus("cell-a", SplitChangesEndpoint, 200)
+		registry.AddCounter("cell-b", 0, 8)
+		if !registry.RemoveCell("cell-a") || registry.RemoveCell("cell-a") {
+			t.Fatal("remove must report exactly one existing cell")
+		}
+		if got := registry.CellReferences(); !reflect.DeepEqual(got, []string{"cell-b"}) {
+			t.Fatalf("references after cleanup = %v", got)
+		}
+		if _, ok := registry.Counters("cell-a"); ok {
+			t.Error("removed counters remain")
+		}
+		if _, ok := registry.Cursor("cell-a"); ok {
+			t.Error("removed cursor remains")
+		}
+		if got := registry.PeekCellEndpointStatus("cell-a", SplitChangesEndpoint); got != nil {
+			t.Error("removed statuses remain")
+		}
+		if got, _ := registry.Counters("cell-b"); !reflect.DeepEqual(got, []int64{8, 0}) {
+			t.Errorf("cleanup changed peer cell: %v", got)
+		}
+		if !registry.AddCounter("cell-a", 1, 1) {
+			t.Fatal("recreate cleaned cell")
+		}
+		if got, _ := registry.Counters("cell-a"); !reflect.DeepEqual(got, []int64{0, 1}) {
+			t.Errorf("recreated cell retained old counters: %v", got)
+		}
+		if got, _ := registry.Cursor("cell-a"); got != 0 {
+			t.Errorf("recreated cell retained old cursor: %d", got)
+		}
+	})
+
+	t.Run("concurrent cells do not alias", func(t *testing.T) {
+		registry := newRegistry(t)
+		var wg sync.WaitGroup
+		for worker := 0; worker < 8; worker++ {
+			cell := "cell-a"
+			if worker%2 == 1 {
+				cell = "cell-b"
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for update := 0; update < 100; update++ {
+					if !registry.AddCounter(cell, 0, 1) {
+						t.Errorf("concurrent increment for %s", cell)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, cell := range []string{"cell-a", "cell-b"} {
+			if got, _ := registry.Counters(cell); !reflect.DeepEqual(got, []int64{400, 0}) {
+				t.Errorf("%s counters = %v", cell, got)
+			}
+		}
+	})
 }
