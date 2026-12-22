@@ -771,6 +771,7 @@ func newRoleHarnessWithLease(t *testing.T, forceFresh, gateOpen bool, lease leas
 	})
 	db, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "state.db"), nil)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
 	splits := storage.NewProxySplitStorage(db, logger, flagsets.NewFlagSetFilter(nil), false)
 	rbs := storage.NewProxyRuleBasedSegmentsStorage(db, logger, false)
 	segments := storage.NewProxySegmentStorage(db, logger, false)
@@ -1287,6 +1288,7 @@ func newWatchFixture(t *testing.T) *watchFixture {
 	s, logs := newRenewFixture(lease, clock)
 	db, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "state.db"), nil)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
 	s.splits = storage.NewProxySplitStorage(db, s.logger, flagsets.NewFlagSetFilter(nil), false)
 	s.rbs = storage.NewProxyRuleBasedSegmentsStorage(db, s.logger, false)
 	s.segments = storage.NewProxySegmentStorage(db, s.logger, false)
@@ -1483,6 +1485,32 @@ func TestSelfFenceRefusesWriterActivityWhileReleaseBlocks(t *testing.T) {
 
 	release.open()
 	hung.open()
+}
+
+func TestSetActiveWiresFacadesOnlyWhileUnfenced(t *testing.T) {
+	flag := func(cn int64) []dtos.SplitDTO {
+		return []dtos.SplitDTO{{Name: fmt.Sprintf("flag-%d", cn), ChangeNumber: cn, Status: "ACTIVE"}}
+	}
+
+	t.Run("fence_after_activation_detaches", func(t *testing.T) {
+		f := newWatchFixture(t)
+		require.True(t, f.sup.setActive(f.term))
+		f.sup.splits.Update(flag(1), nil, 1)
+		require.Equal(t, int32(1), f.writer.puts.Load(), "an activated term is wired")
+
+		f.sup.publishWriterStopped(f.term, "fenced")
+		f.sup.detach()
+		f.sup.splits.Update(flag(2), nil, 2)
+		assert.Equal(t, int32(1), f.writer.puts.Load())
+	})
+
+	t.Run("fence_before_activation_wires_nothing", func(t *testing.T) {
+		f := newWatchFixture(t)
+		f.sup.publishWriterStopped(f.term, "fenced")
+		require.False(t, f.sup.setActive(f.term))
+		f.sup.splits.Update(flag(1), nil, 1)
+		assert.Zero(t, f.writer.puts.Load(), "a fenced term must not wire the facades to its writer")
+	})
 }
 
 func TestWriterRoleNonWriterLogs(t *testing.T) {

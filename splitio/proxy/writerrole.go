@@ -560,9 +560,6 @@ func (s *redisStateSupervisor) startWriter(t *term) error {
 	if !s.setActive(t) {
 		return errTermFenced
 	}
-	s.splits.WithRedisWriter(t.w)
-	s.rbs.WithRedisWriter(t.w)
-	s.segments.WithRedisWriter(t.w)
 	if err := t.w.Start(s.gate.wrap(storage.NewRedisStateSource(s.splits, s.rbs, s.segments))); err != nil {
 		return err
 	}
@@ -572,7 +569,7 @@ func (s *redisStateSupervisor) startWriter(t *term) error {
 // errTermFenced is the start result of a term whose stopped state was already published (self-fence or step down).
 var errTermFenced = errors.New("the term was fenced before the writer started")
 
-// setActive publishes the writer as active. It returns false, and changes nothing, when the term was already fenced.
+// setActive publishes the writer as active and wires the facades to it. It returns false, and changes nothing, when the term was already fenced.
 func (s *redisStateSupervisor) setActive(t *term) bool {
 	s.mtx.Lock()
 	if t.fencedNow.Load() {
@@ -580,6 +577,12 @@ func (s *redisStateSupervisor) setActive(t *term) bool {
 		return false
 	}
 	s.writer.Store(&writerHolder{w: t.w})
+	// Wired in the same critical section as the fenced check: publishWriterStopped takes this mutex before the
+	// watcher or the step down detaches, so a fence either finds the facades wired and detaches them, or has already
+	// been seen above and nothing is wired to an aborting writer.
+	s.splits.WithRedisWriter(t.w)
+	s.rbs.WithRedisWriter(t.w)
+	s.segments.WithRedisWriter(t.w)
 	s.lastErr = ""
 	s.mismatch = false
 	s.standby = false
