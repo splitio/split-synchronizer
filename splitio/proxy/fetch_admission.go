@@ -32,6 +32,14 @@ type FetchAdmission struct {
 	// jitter returns a duration in [0, max]. It is a seam so tests can inject
 	// deterministic delays; production uses randomJitter.
 	jitter func(max time.Duration) (time.Duration, error)
+
+	// waiterQueued is an unexported, construction-time observation seam. When
+	// non-nil it is called once per blocking acquire, after the nonblocking fast
+	// path fails and immediately before the blocking semaphore acquire, with no
+	// lock held. It is never called for an immediately admitted acquire and is
+	// never set by production wiring. It reports enqueue intent only and makes no
+	// claim about queue placement.
+	waiterQueued func()
 }
 
 // ErrInvalidFetchWeight is returned by Acquire when the requested weight is
@@ -41,6 +49,12 @@ var ErrInvalidFetchWeight = errors.New("fetch admission: weight must be between 
 // NewFetchAdmission builds a FetchAdmission from the resource configuration.
 // FetchPermits must be positive and MaxJitterMs must not be negative.
 func NewFetchAdmission(resources conf.ResourceConfig) (*FetchAdmission, error) {
+	return newFetchAdmissionWithWaiterQueued(resources, nil)
+}
+
+// newFetchAdmissionWithWaiterQueued is NewFetchAdmission plus the immutable
+// waiterQueued observation hook. Only tests pass a non-nil hook.
+func newFetchAdmissionWithWaiterQueued(resources conf.ResourceConfig, waiterQueued func()) (*FetchAdmission, error) {
 	if resources.FetchPermits <= 0 {
 		return nil, fmt.Errorf("fetch admission: fetchPermits must be positive, got %d", resources.FetchPermits)
 	}
@@ -61,6 +75,8 @@ func NewFetchAdmission(resources conf.ResourceConfig) (*FetchAdmission, error) {
 		capacity:  resources.FetchPermits,
 		maxJitter: time.Duration(resources.MaxJitterMs) * time.Millisecond,
 		jitter:    randomJitter,
+
+		waiterQueued: waiterQueued,
 	}, nil
 }
 
@@ -80,15 +96,26 @@ func (a *FetchAdmission) Acquire(ctx context.Context, weight int64) (func(), err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := a.sem.Acquire(ctx, weight); err != nil {
+	if a.waiterQueued != nil {
+		// Observation path only: try the fast path so that an immediately
+		// admitted acquire never reports an enqueue. The nil path skips this.
+		if !a.sem.TryAcquire(weight) {
+			a.waiterQueued()
+			if err := a.sem.Acquire(ctx, weight); err != nil {
+				return nil, err
+			}
+		}
+	} else if err := a.sem.Acquire(ctx, weight); err != nil {
 		return nil, err
 	}
+	return a.releaser(weight), nil
+}
 
+func (a *FetchAdmission) releaser(weight int64) func() {
 	var once sync.Once
-	release := func() {
+	return func() {
 		once.Do(func() { a.sem.Release(weight) })
 	}
-	return release, nil
 }
 
 // Go admits one unit of delegate work and only then starts it. It validates

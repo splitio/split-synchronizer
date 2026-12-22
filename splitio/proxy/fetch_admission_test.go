@@ -596,3 +596,247 @@ func assertFullCapacity(t *testing.T, admission *FetchAdmission, capacity int64)
 	}
 	release()
 }
+
+func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
+	resources := conf.ResourceConfig{FetchPermits: 1}
+
+	t.Run("hook fires once per blocked acquire and never for admitted acquires", func(t *testing.T) {
+		var queued atomic.Int64
+		admission, err := newFetchAdmissionWithWaiterQueued(resources, func() { queued.Add(1) })
+		if err != nil {
+			t.Fatalf("newFetchAdmissionWithWaiterQueued returned an error: %v", err)
+		}
+
+		releaseHolder, err := admission.Acquire(context.Background(), 1)
+		if err != nil {
+			t.Fatalf("immediate acquire failed: %v", err)
+		}
+		if got := queued.Load(); got != 0 {
+			t.Fatalf("admitted acquire invoked the hook %d times", got)
+		}
+
+		type grant struct{ release func() }
+		granted := make(chan grant, 2)
+		var started sync.WaitGroup
+		for cell := 0; cell < 2; cell++ {
+			started.Add(1)
+			go func() {
+				started.Done()
+				release, acquireErr := admission.Acquire(context.Background(), 1)
+				if acquireErr != nil {
+					t.Errorf("blocked acquire failed: %v", acquireErr)
+					granted <- grant{}
+					return
+				}
+				granted <- grant{release: release}
+			}()
+		}
+		started.Wait()
+		waitForCount(t, &queued, 2)
+
+		releaseHolder()
+		for i := 0; i < 2; i++ {
+			select {
+			case g := <-granted:
+				if g.release == nil {
+					t.Fatal("blocked acquire never progressed")
+				}
+				g.release()
+			case <-time.After(5 * time.Second):
+				t.Fatal("blocked acquires did not make eventual progress with the hook set")
+			}
+		}
+		if got := queued.Load(); got != 2 {
+			t.Fatalf("hook count = %d, want exactly 2 (one per blocked acquire)", got)
+		}
+
+		releaseAdmitted, err := admission.Acquire(context.Background(), 1)
+		if err != nil {
+			t.Fatalf("later admitted acquire failed: %v", err)
+		}
+		releaseAdmitted()
+		if got := queued.Load(); got != 2 {
+			t.Fatalf("admitted acquire changed the hook count to %d", got)
+		}
+		assertFullCapacity(t, admission, 1)
+	})
+
+	t.Run("hook preserves weighted bounded turn order and progress", func(t *testing.T) {
+		const capacity = int64(2)
+		queued := make(chan struct{}, 4)
+		admission, err := newFetchAdmissionWithWaiterQueued(conf.ResourceConfig{FetchPermits: capacity}, func() { queued <- struct{}{} })
+		if err != nil {
+			t.Fatalf("newFetchAdmissionWithWaiterQueued: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		releaseHolder, err := admission.Acquire(ctx, capacity)
+		if err != nil {
+			t.Fatalf("acquire holder: %v", err)
+		}
+		type cellGrant struct {
+			cell string
+			turn int
+		}
+		type cellResult struct {
+			cell string
+			err  error
+		}
+		grants := make(chan cellGrant, 3)
+		results := make(chan cellResult, 2)
+		runCell := func(cell string, turns int) {
+			flight := &SerialFetchFlight{}
+			for turn := 0; turn < turns; turn++ {
+				err := admission.RunSerial(ctx, flight, capacity, 5*time.Second, func(context.Context) error {
+					grants <- cellGrant{cell: cell, turn: turn}
+					return nil
+				})
+				if err != nil {
+					results <- cellResult{cell: cell, err: err}
+					return
+				}
+			}
+			results <- cellResult{cell: cell}
+		}
+		go runCell("A", 2)
+		select {
+		case <-queued:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cell A did not report enqueue")
+		}
+		go runCell("B", 1)
+		select {
+		case <-queued:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cell B did not report enqueue")
+		}
+		releaseHolder()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for _, want := range []cellGrant{{cell: "A", turn: 0}, {cell: "B", turn: 0}, {cell: "A", turn: 1}} {
+			select {
+			case got := <-grants:
+				if got != want {
+					t.Fatalf("hooked grant order = %+v, want %+v", got, want)
+				}
+			case <-deadline.C:
+				t.Fatalf("hooked cells did not progress waiting for %+v", want)
+			}
+		}
+		for range 2 {
+			select {
+			case result := <-results:
+				if result.err != nil {
+					t.Fatalf("cell %s RunSerial: %v", result.cell, result.err)
+				}
+			case <-deadline.C:
+				t.Fatal("hooked cell results did not arrive")
+			}
+		}
+		assertFullCapacity(t, admission, capacity)
+	})
+
+	t.Run("hook runs without admission state held", func(t *testing.T) {
+		var admission *FetchAdmission
+		reentered := make(chan error, 1)
+		var once sync.Once
+		admission, err := newFetchAdmissionWithWaiterQueued(conf.ResourceConfig{FetchPermits: 2}, func() {
+			once.Do(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				release, acquireErr := admission.Acquire(ctx, 1)
+				if acquireErr == nil {
+					release()
+				}
+				reentered <- acquireErr
+			})
+		})
+		if err != nil {
+			t.Fatalf("newFetchAdmissionWithWaiterQueued returned an error: %v", err)
+		}
+		releaseBig, err := admission.Acquire(context.Background(), 1)
+		if err != nil {
+			t.Fatalf("hold one permit: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, blockedErr := admission.Acquire(ctx, 2)
+		if !errors.Is(blockedErr, context.DeadlineExceeded) {
+			t.Fatalf("blocked acquire error = %v, want deadline exceeded", blockedErr)
+		}
+		releaseBig()
+		select {
+		case reenterErr := <-reentered:
+			if reenterErr != nil {
+				t.Fatalf("re-entrant acquire from the hook failed unexpectedly: %v", reenterErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("hook did not run")
+		}
+	})
+
+	t.Run("nil hook keeps the blocking path unchanged", func(t *testing.T) {
+		admission := newTestAdmission(t, resources)
+		if admission.waiterQueued != nil {
+			t.Fatal("production construction must leave the hook nil")
+		}
+		releaseHolder, err := admission.Acquire(context.Background(), 1)
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		started := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			close(started)
+			release, acquireErr := admission.Acquire(context.Background(), 1)
+			if acquireErr == nil {
+				release()
+			}
+		}()
+		<-started
+		for attempt := 0; attempt < 100 && queuedFetchAdmissionWaiters() == 0; attempt++ {
+			runtime.Gosched()
+		}
+		if got := queuedFetchAdmissionWaiters(); got == 0 {
+			t.Fatal("nil-hook waiter did not enter the blocking semaphore path")
+		}
+		releaseHolder()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked acquire never progressed with a nil hook")
+		}
+	})
+
+	t.Run("canceled and invalid acquires never invoke the hook", func(t *testing.T) {
+		var queued atomic.Int64
+		admission, err := newFetchAdmissionWithWaiterQueued(resources, func() { queued.Add(1) })
+		if err != nil {
+			t.Fatalf("newFetchAdmissionWithWaiterQueued returned an error: %v", err)
+		}
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err = admission.Acquire(canceled, 1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled acquire error = %v", err)
+		}
+		if _, err = admission.Acquire(context.Background(), 2); !errors.Is(err, ErrInvalidFetchWeight) {
+			t.Fatalf("invalid weight error = %v", err)
+		}
+		if got := queued.Load(); got != 0 {
+			t.Fatalf("rejected acquires invoked the hook %d times", got)
+		}
+		assertFullCapacity(t, admission, 1)
+	})
+}
+
+func waitForCount(t *testing.T, counter *atomic.Int64, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for counter.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("count = %d, want %d", counter.Load(), want)
+		}
+		runtime.Gosched()
+	}
+}

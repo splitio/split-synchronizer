@@ -1,6 +1,7 @@
 package storage_test
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -72,5 +73,55 @@ func TestCellPersistenceIsolationAndAcknowledgment(t *testing.T) {
 	}
 	if collectionA.ChangeNumber() != 11 || collectionB.ChangeNumber() != 44 {
 		t.Fatalf("failed write changed acknowledgment: A=%d B=%d", collectionA.ChangeNumber(), collectionB.ChangeNumber())
+	}
+
+	reopenedA, err := persistent.NewBoltWrapper(pathA, nil)
+	if err != nil {
+		t.Fatalf("reopen exact cell A BoltPath %q: %v", pathA, err)
+	}
+	defer reopenedA.Discard()
+	acknowledgedA := persistent.NewSplitChangesCollection(reopenedA, logger)
+	flagsA, err = acknowledgedA.FetchAll()
+	if err != nil || len(flagsA) != 1 || flagsA[0].Name != "flag-a" || acknowledgedA.ChangeNumber() != 11 {
+		t.Fatalf("cell A durable acknowledgment is not isolated and stale-safe: flags=%v cursor=%d err=%v", flagsA, acknowledgedA.ChangeNumber(), err)
+	}
+	flagsB, err = collectionB.FetchAll()
+	if err != nil || len(flagsB) != 2 || collectionB.ChangeNumber() != 44 {
+		t.Fatalf("cell B advanced independently: flags=%v cursor=%d err=%v", flagsB, collectionB.ChangeNumber(), err)
+	}
+	seenB := make(map[string]bool, len(flagsB))
+	for _, flag := range flagsB {
+		seenB[flag.Name] = true
+	}
+	if !seenB["flag-b"] || !seenB["flag-b-2"] || seenB["flag-a"] || seenB["not-acknowledged"] {
+		t.Fatalf("cell B contains foreign or unacknowledged state: %v", flagsB)
+	}
+
+	rawA, err = reopenedA.GetRawSnapshot()
+	if err != nil {
+		t.Fatalf("snapshot exact cell A BoltPath: %v", err)
+	}
+	rawB, err = dbB.GetRawSnapshot()
+	if err != nil {
+		t.Fatalf("snapshot exact cell B BoltPath: %v", err)
+	}
+	snapshotPathA := filepath.Join(dir, "a.snapshot")
+	snapshotPathB := filepath.Join(dir, "b.snapshot")
+	if err = os.WriteFile(snapshotPathA, rawA, 0o600); err != nil {
+		t.Fatalf("write exact cell A SnapshotPath: %v", err)
+	}
+	if err = os.WriteFile(snapshotPathB, rawB, 0o600); err != nil {
+		t.Fatalf("write exact cell B SnapshotPath: %v", err)
+	}
+	persistedSnapshotA, err := os.ReadFile(snapshotPathA)
+	if err != nil || string(persistedSnapshotA) != string(rawA) {
+		t.Fatalf("cell A SnapshotPath did not retain its own acknowledged bytes: %v", err)
+	}
+	persistedSnapshotB, err := os.ReadFile(snapshotPathB)
+	if err != nil || string(persistedSnapshotB) != string(rawB) {
+		t.Fatalf("cell B SnapshotPath did not retain its own acknowledged bytes: %v", err)
+	}
+	if string(persistedSnapshotA) == string(persistedSnapshotB) {
+		t.Fatal("exact cell snapshot paths shared or fell back to the same state")
 	}
 }
