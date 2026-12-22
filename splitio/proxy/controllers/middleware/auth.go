@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -24,8 +25,17 @@ func NewAPIKeyValidator(apikeys []string) *APIKeyValidator {
 
 // IsValid checks if an apikey is valid
 func (v *APIKeyValidator) IsValid(apikey string) bool {
-	_, ok := v.apikeys[apikey]
-	return ok
+	valid := false
+	for configured := range v.apikeys {
+		if credentialsEqual(configured, apikey) {
+			valid = true
+		}
+	}
+	return valid
+}
+
+func credentialsEqual(configured, presented string) bool {
+	return subtle.ConstantTimeCompare([]byte(configured), []byte(presented)) == 1
 }
 
 // AsMiddleware is a function to be used as a gin middleware

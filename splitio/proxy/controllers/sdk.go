@@ -37,6 +37,8 @@ type SdkServerController struct {
 	// localWhenSinceTooOld answers a since outside the cached window from storage.
 	// The cloud fetcher is not called.
 	localWhenSinceTooOld bool
+	// generationPinned prevents live-ahead cloud recovery under a request's old generation pin.
+	generationPinned bool
 	// overlay and overlayStamp, when set, make the flags part of every response follow the startup stamp.
 	overlay      flagOverlay
 	overlayStamp int64
@@ -92,7 +94,10 @@ func (c *SdkServerController) Register(router gin.IRouter) {
 }
 
 func (c *SdkServerController) Memberships(ctx *gin.Context) {
-	c.logger.Debug(fmt.Sprintf("Headers: %v", ctx.Request.Header))
+	c, ok := c.forRequest(ctx)
+	if !ok {
+		return
+	}
 	key := ctx.Param("key")
 	segmentList, err := c.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
@@ -127,7 +132,10 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 
 // SplitChanges Returns a diff containing changes in feature flags from a certain point in time until now.
 func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
-	c.logger.Debug(fmt.Sprintf("Headers: %v", ctx.Request.Header))
+	c, ok := c.forRequest(ctx)
+	if !ok {
+		return
+	}
 	since, err := strconv.ParseInt(ctx.DefaultQuery("since", "-1"), 10, 64)
 	if err != nil {
 		since = -1
@@ -183,7 +191,10 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 
 // SegmentChanges Returns a diff containing changes in feature flags from a certain point in time until now.
 func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
-	c.logger.Debug(fmt.Sprintf("Headers: %v", ctx.Request.Header))
+	c, ok := c.forRequest(ctx)
+	if !ok {
+		return
+	}
 	since, err := strconv.ParseInt(ctx.DefaultQuery("since", "-1"), 10, 64)
 	if err != nil {
 		since = -1
@@ -211,7 +222,10 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 
 // MySegments Returns a diff containing changes in feature flags from a certain point in time until now.
 func (c *SdkServerController) MySegments(ctx *gin.Context) {
-	c.logger.Debug(fmt.Sprintf("Headers: %v", ctx.Request.Header))
+	c, ok := c.forRequest(ctx)
+	if !ok {
+		return
+	}
 	key := ctx.Param("key")
 	segmentList, err := c.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
@@ -256,6 +270,10 @@ func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets [
 				return nil, rbsErr
 			}
 		}
+	}
+
+	if c.generationPinned && (errors.Is(err, storage.ErrSinceParamTooOld) || errors.Is(rbsErr, storage.ErrSinceParamTooOld)) {
+		return nil, ErrPinnedSinceUnavailable
 	}
 
 	if err == nil && rbsErr == nil {

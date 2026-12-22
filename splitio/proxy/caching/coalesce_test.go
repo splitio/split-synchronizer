@@ -1,0 +1,519 @@
+package caching_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/service/api/specs"
+	"github.com/splitio/go-toolkit/v5/logging"
+	. "github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
+	proxyconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
+	proxystorage "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	psmocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/mocks"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+type mountedCellRuntime struct {
+	identity      GenerationIdentity
+	deps          controllers.SDKDependencies
+	reads         atomic.Int32
+	failedReads   atomic.Int32
+	negativeReads atomic.Int32
+	goneReads     atomic.Int32
+	pins          atomic.Int32
+	releases      atomic.Int32
+}
+
+type mountedGenerationPin struct {
+	runtime  *mountedCellRuntime
+	identity GenerationIdentity
+	once     sync.Once
+}
+
+func (p *mountedGenerationPin) Identity() GenerationIdentity { return p.identity }
+func (p *mountedGenerationPin) UpperCursors() CursorBounds {
+	return CursorBounds{"flags": 1, "rules": 1}
+}
+func (p *mountedGenerationPin) SDKDependencies() controllers.SDKDependencies { return p.runtime.deps }
+func (p *mountedGenerationPin) Insert(fn func() error) error                 { return fn() }
+func (p *mountedGenerationPin) Release() error {
+	p.once.Do(func() { p.runtime.releases.Add(1) })
+	return nil
+}
+
+func (r *mountedCellRuntime) Pin(ctx context.Context) (controllers.GenerationPin, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.pins.Add(1)
+	return &mountedGenerationPin{runtime: r, identity: r.identity}, nil
+}
+
+type mountedCacheFixture struct {
+	router    *gin.Engine
+	runtime   *mountedCellRuntime
+	admission *middleware.CellAdmission
+	cache     *GenerationCache
+	coalescer *Coalescer
+	limits    GenerationCacheLimits
+}
+
+func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedCacheFixture {
+	t.Helper()
+	runtime := &mountedCellRuntime{identity: GenerationIdentity{Cell: "cell-a", Incarnation: "inc-a", Generation: 1, Revision: 1, Spec: specs.FLAG_V1_3}}
+	splits := &psmocks.ProxySplitStorageMock{}
+	splits.On("ChangesSince", int64(-1), mock.Anything).
+		Return(&dtos.SplitChangesDTO{Since: -1, Till: 1, Splits: []dtos.SplitDTO{}}, nil).
+		Run(func(mock.Arguments) { runtime.reads.Add(1) })
+	splits.On("ChangesSince", int64(500), mock.Anything).
+		Return(&dtos.SplitChangesDTO{}, errors.New("forced split storage failure")).
+		Run(func(mock.Arguments) { runtime.failedReads.Add(1) })
+	ruleBased := &psmocks.MockProxyRuleBasedSegmentStorage{}
+	ruleBased.On("ChangesSince", int64(-1)).Return(&dtos.RuleBasedSegmentsDTO{}, nil)
+	ruleBased.On("ChangesSince", int64(500)).Return(&dtos.RuleBasedSegmentsDTO{}, nil)
+	segments := &psmocks.ProxySegmentStorageMock{}
+	segments.On("SegmentsFor", "user").Return([]string{}, nil)
+	segments.On("ChangesSince", "segment", int64(-1)).Return(&dtos.SegmentChangesDTO{}, nil)
+	segments.On("ChangesSince", "missing", int64(-1)).
+		Return(&dtos.SegmentChangesDTO{}, proxystorage.ErrSegmentNotFound).
+		Run(func(mock.Arguments) { runtime.negativeReads.Add(1) })
+	segments.On("ChangesSince", "gone", int64(-1)).
+		Return(&dtos.SegmentChangesDTO{}, proxystorage.ErrSegmentNotFound).
+		Run(func(mock.Arguments) { runtime.goneReads.Add(1) })
+	largeSegments := &psmocks.ProxyLargeSegmentStorageMock{}
+	largeSegments.On("LargeSegmentsForUser", "user").Return([]string{})
+	runtime.deps = controllers.SDKDependencies{
+		SplitStorage: splits, SegmentStorage: segments, RuleBasedSegmentStorage: ruleBased,
+		FlagSetMatcher: flagsets.NewMatcher(false, nil), LargeSegmentStorage: largeSegments, SpecVersion: specs.FLAG_V1_3,
+	}
+	registry, err := middleware.NewCredentialRegistry([]proxyconf.CredentialBinding{
+		{Credential: "sdk-a", CellReference: "cell-a", Scopes: []string{proxyconf.ScopeSDK}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := middleware.NewRequestResolver(registry, func(string) (any, bool) { return runtime, true })
+	admission, err := middleware.NewCellAdmission(middleware.CellAdmissionLimits{Requests: 32, Bytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := NewGenerationCache(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 32, MaxWaiters: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := controllers.NewSdkServerController(logging.NewLogger(nil), nil, nil, nil, nil, flagsets.NewMatcher(false, nil), nil, specs.FLAG_V1_3)
+	router := gin.New()
+	router.NoRoute(resolver.ResolveCredentials(""), func(ctx *gin.Context) { ctx.Status(http.StatusNotFound) })
+	api := router.Group("/api")
+	api.Use(resolver.ResolveCredentials(proxyconf.ScopeSDK))
+	api.Use(resolver.BindResolvedCell())
+	api.Use(admission.Middleware())
+	api.Use(controllers.PinResolvedGeneration())
+	api.Use(controllers.CacheGenerationResponses(cache, coalescer))
+	controller.Register(api)
+	api.GET("/testGone", func(ctx *gin.Context) {
+		if _, err := segments.ChangesSince("gone", int64(-1)); errors.Is(err, proxystorage.ErrSegmentNotFound) {
+			ctx.Status(http.StatusGone)
+			return
+		}
+		ctx.Status(http.StatusInternalServerError)
+	})
+	return mountedCacheFixture{router: router, runtime: runtime, admission: admission, cache: cache, coalescer: coalescer, limits: limits}
+}
+
+func mountedRequest(target string) *http.Request {
+	request := httptest.NewRequest(http.MethodGet, target, nil)
+	request.Header.Set("Authorization", "Bearer sdk-a")
+	return request
+}
+
+func assertMountedCacheRoutes(t *testing.T, limits GenerationCacheLimits) {
+	t.Helper()
+	fixture := newMountedCacheFixture(t, limits)
+	if fixture.runtime.deps.SplitStorage == nil || fixture.runtime.deps.SegmentStorage == nil ||
+		fixture.runtime.deps.RuleBasedSegmentStorage == nil || fixture.runtime.deps.LargeSegmentStorage == nil ||
+		fixture.admission.ProcessPermitCapacity() != 0 {
+		t.Fatal("mounted ME routes lack complete pinned dependencies or gained a process concurrency permit")
+	}
+	serve := func(target, encoding string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := mountedRequest(target)
+		if encoding != "" {
+			request.Header.Set("Accept-Encoding", encoding)
+		}
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, request)
+		return response
+	}
+	identity := serve("/api/splitChanges?since=-1&sets=b,a", "")
+	if identity.Code != http.StatusOK || identity.Header().Get("Content-Encoding") != "" || fixture.runtime.reads.Load() != 1 {
+		t.Fatalf("mounted identity response = %d, encoding %q, reads %d", identity.Code, identity.Header().Get("Content-Encoding"), fixture.runtime.reads.Load())
+	}
+	alias := serve("/api/splitChanges?sets=a,b&since=-1", "")
+	if alias.Code != http.StatusOK || fixture.runtime.reads.Load() != 1 {
+		t.Fatalf("handler-equivalent alias missed controller cache: %d, reads %d", alias.Code, fixture.runtime.reads.Load())
+	}
+	compressed := serve("/api/splitChanges?sets=b,a&since=-1", "gzip")
+	encodings := compressed.Header().Values("Content-Encoding")
+	if compressed.Code != http.StatusOK || len(encodings) != 1 || encodings[0] != "gzip" || fixture.runtime.reads.Load() != 2 {
+		t.Fatalf("mounted gzip response = %d, encodings %v, reads %d", compressed.Code, encodings, fixture.runtime.reads.Load())
+	}
+	if cached := serve("/api/splitChanges?since=-1&sets=a,b", "gzip"); cached.Code != http.StatusOK || fixture.runtime.reads.Load() != 2 {
+		t.Fatalf("gzip alias missed its own encoding: %d, reads %d", cached.Code, fixture.runtime.reads.Load())
+	}
+	for _, target := range []string{
+		"/api/splitChanges?since=-1&sets=a&sets=b",
+		"/api/splitChanges?since=-1&sets=b&sets=a",
+	} {
+		if response := serve(target, ""); response.Code != http.StatusBadRequest || fixture.runtime.reads.Load() != 2 {
+			t.Fatalf("repeated selection touched identity state: %d, reads %d", response.Code, fixture.runtime.reads.Load())
+		}
+	}
+	for _, encoding := range []string{"gzip;q=bad", "gzip;q=2"} {
+		if response := serve("/api/splitChanges?since=-1", encoding); response.Code != http.StatusBadRequest || fixture.runtime.reads.Load() != 2 {
+			t.Fatalf("invalid encoding %q = %d, reads %d", encoding, response.Code, fixture.runtime.reads.Load())
+		}
+	}
+	if response := serve("/api/splitChanges?since=-1", "gzip;q=0"); response.Code != http.StatusOK || fixture.runtime.reads.Load() != 3 {
+		t.Fatalf("zero-quality encoding shared identity state: %d, reads %d", response.Code, fixture.runtime.reads.Load())
+	}
+	pins := fixture.runtime.pins.Load()
+	if response := serve("/api/not-a-route", ""); response.Code != http.StatusNotFound || fixture.runtime.pins.Load() != pins {
+		t.Fatalf("unknown route touched mounted cell state: %d", response.Code)
+	}
+	for _, target := range []string{"/api/mySegments/user", "/api/memberships/user", "/api/segmentChanges/segment?since=-1"} {
+		if response := serve(target, ""); response.Code != http.StatusOK {
+			t.Fatalf("mounted ME route %s = %d", target, response.Code)
+		}
+	}
+	for i := 0; i < 16; i++ {
+		if response := serve("/api/splitChanges?since=-1&hot="+strconv.Itoa(i), ""); response.Code != http.StatusOK {
+			t.Fatalf("hot-key request %d = %d", i, response.Code)
+		}
+	}
+	if fixture.runtime.reads.Load() != 19 {
+		t.Fatalf("hot keys shared distinct request payloads: reads %d", fixture.runtime.reads.Load())
+	}
+	stats := fixture.cache.Stats()
+	if stats.Entries == 0 || stats.Entries > fixture.limits.MaxEntries || stats.Bytes > fixture.limits.MaxBytes || stats.CellBytes["cell-a"] > fixture.limits.MaxCellBytes || stats.Pending != 0 {
+		t.Fatalf("mounted controller cache exceeded its bounds: %#v", stats)
+	}
+	if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+		t.Fatalf("mounted controller flights leaked: %#v", stats)
+	}
+	if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+		t.Fatalf("mounted routes leaked admission: %d/%d", requests, bytes)
+	}
+	for i := 0; i < 2; i++ {
+		if response := serve("/api/splitChanges?since=500", ""); response.Code != http.StatusInternalServerError {
+			t.Fatalf("failed handler request %d = %d", i, response.Code)
+		}
+		if response := serve("/api/segmentChanges/missing?since=-1", ""); response.Code != http.StatusNotFound {
+			t.Fatalf("negative handler request %d = %d", i, response.Code)
+		}
+		if response := serve("/api/testGone", ""); response.Code != http.StatusGone {
+			t.Fatalf("gone handler request %d = %d", i, response.Code)
+		}
+	}
+	if fixture.runtime.failedReads.Load() != 2 || fixture.runtime.negativeReads.Load() != 2 || fixture.runtime.goneReads.Load() != 2 {
+		t.Fatalf("failed or negative result shared successful state: failed reads %d, negative reads %d, gone reads %d", fixture.runtime.failedReads.Load(), fixture.runtime.negativeReads.Load(), fixture.runtime.goneReads.Load())
+	}
+	finalStats := fixture.cache.Stats()
+	if finalStats.Entries != stats.Entries || finalStats.Pending != 0 {
+		t.Fatalf("failed or negative result changed retained cache state: before %d, after %#v", stats.Entries, finalStats)
+	}
+	if flightStats := fixture.coalescer.Stats(); flightStats.Flights != 0 || flightStats.Waiters != 0 {
+		t.Fatalf("failed or negative result left successful flight state: %#v", flightStats)
+	}
+	if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+		t.Fatalf("failed or negative routes leaked admission: %d/%d", requests, bytes)
+	}
+}
+
+func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
+	t.Run("one leader and bounded cancellable waiters", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 2, MaxWaiters: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := testGenerationKey(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		leaderFn := func(ctx context.Context) (GenerationResponse, error) {
+			calls.Add(1)
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return GenerationResponse{}, ctx.Err()
+			}
+			return cacheableGenerationResponse(key, "shared"), nil
+		}
+		type result struct {
+			response GenerationResponse
+			err      error
+		}
+		leaderResult := make(chan result, 1)
+		go func() {
+			response, err := coalescer.Do(context.Background(), key, leaderFn)
+			leaderResult <- result{response: response, err: err}
+		}()
+		<-started
+
+		waiterResults := make(chan result, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				response, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+					t.Error("a waiter ran without a leader cancellation")
+					return GenerationResponse{}, nil
+				})
+				waiterResults <- result{response: response, err: err}
+			}()
+		}
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
+		if _, err := coalescer.Do(context.Background(), key, leaderFn); !errors.Is(err, ErrTooManyWaiters) {
+			t.Fatalf("third waiter error = %v, want ErrTooManyWaiters", err)
+		}
+
+		otherCell := key
+		otherCell.Cell = "cell-b"
+		otherStarted := make(chan struct{})
+		otherDone := make(chan struct{})
+		go func() {
+			defer close(otherDone)
+			_, err := coalescer.Do(context.Background(), otherCell, func(context.Context) (GenerationResponse, error) {
+				close(otherStarted)
+				return cacheableGenerationResponse(otherCell, "other"), nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+		}()
+		<-otherStarted
+		<-otherDone
+		if calls.Load() != 1 {
+			t.Fatal("an equivalent waiter started a duplicate leader")
+		}
+		close(release)
+		for i := 0; i < 3; i++ {
+			var got result
+			if i == 0 {
+				got = <-leaderResult
+			} else {
+				got = <-waiterResults
+			}
+			if got.err != nil || string(got.response.Body) != "shared" {
+				t.Fatalf("coalesced result = %q, %v", got.response.Body, got.err)
+			}
+		}
+		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("flight capacity leaked: %#v", stats)
+		}
+	})
+
+	t.Run("leader cancellation promotes exactly one healthy waiter", func(t *testing.T) {
+		coalescer, _ := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 2})
+		key := testGenerationKey(t)
+		leaderCtx, cancel := context.WithCancel(context.Background())
+		leaderStarted := make(chan struct{})
+		var calls atomic.Int32
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := coalescer.Do(leaderCtx, key, func(ctx context.Context) (GenerationResponse, error) {
+				calls.Add(1)
+				close(leaderStarted)
+				<-ctx.Done()
+				return cacheableGenerationResponse(key, "must not escape"), ctx.Err()
+			})
+			leaderDone <- err
+		}()
+		<-leaderStarted
+
+		var wg sync.WaitGroup
+		results := make(chan GenerationResponse, 2)
+		errs := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				response, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+					calls.Add(1)
+					return cacheableGenerationResponse(key, "promoted"), nil
+				})
+				results <- response
+				errs <- err
+			}()
+		}
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
+		cancel()
+		if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader error = %v, want context.Canceled", err)
+		}
+		wg.Wait()
+		close(results)
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for response := range results {
+			if string(response.Body) != "promoted" {
+				t.Fatalf("waiter received stale leader body %q", response.Body)
+			}
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("leader calls = %d, want one original and one promotion", calls.Load())
+		}
+		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("cancellation leaked capacity: %#v", stats)
+		}
+	})
+
+	t.Run("panic releases and promotes without sharing panic result", func(t *testing.T) {
+		coalescer, _ := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		key := testGenerationKey(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		panicObserved := make(chan interface{}, 1)
+		go func() {
+			defer func() { panicObserved <- recover() }()
+			_, _ = coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				close(started)
+				<-release
+				panic("leader failed")
+			})
+		}()
+		<-started
+		result := make(chan GenerationResponse, 1)
+		errResult := make(chan error, 1)
+		go func() {
+			response, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				return cacheableGenerationResponse(key, "healthy"), nil
+			})
+			result <- response
+			errResult <- err
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		close(release)
+		if recovered := <-panicObserved; recovered != "leader failed" {
+			t.Fatalf("recovered panic = %#v", recovered)
+		}
+		if err := <-errResult; err != nil {
+			t.Fatal(err)
+		}
+		if response := <-result; string(response.Body) != "healthy" {
+			t.Fatalf("promoted response = %q", response.Body)
+		}
+		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("panic leaked capacity: %#v", stats)
+		}
+	})
+
+	t.Run("flight bound and mutable result isolation", func(t *testing.T) {
+		coalescer, _ := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		key := testGenerationKey(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		leaderDone := make(chan struct{})
+		go func() {
+			defer close(leaderDone)
+			_, _ = coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				close(started)
+				<-release
+				return cacheableGenerationResponse(key, "one"), nil
+			})
+		}()
+		<-started
+		other := key
+		other.Cell = "cell-b"
+		if _, err := coalescer.Do(context.Background(), other, func(context.Context) (GenerationResponse, error) {
+			return GenerationResponse{}, nil
+		}); !errors.Is(err, ErrTooManyFlights) {
+			t.Fatalf("second flight error = %v, want ErrTooManyFlights", err)
+		}
+		close(release)
+		<-leaderDone
+
+		response := cacheableGenerationResponse(key, "original")
+		first, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+			return response, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first.Body[0] = 'X'
+		first.UpperCursors["flags"] = 99
+		if response.Body[0] != 'o' || response.UpperCursors["flags"] != 1 {
+			t.Fatal("coalescer retained mutable caller-owned result data")
+		}
+	})
+
+	t.Run("waiter cancellation does not promote or detach work", func(t *testing.T) {
+		coalescer, _ := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		key := testGenerationKey(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		leaderResult := make(chan error, 1)
+		go func() {
+			_, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				calls.Add(1)
+				close(started)
+				<-release
+				return cacheableGenerationResponse(key, "leader"), nil
+			})
+			leaderResult <- err
+		}()
+		<-started
+		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+		waiterResult := make(chan error, 1)
+		go func() {
+			_, err := coalescer.Do(waiterCtx, key, func(context.Context) (GenerationResponse, error) {
+				calls.Add(1)
+				return cacheableGenerationResponse(key, "unexpected promotion"), nil
+			})
+			waiterResult <- err
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		cancelWaiter()
+		if err := <-waiterResult; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled waiter error = %v", err)
+		}
+		if stats := coalescer.Stats(); stats.Flights != 1 || stats.Waiters != 0 {
+			t.Fatalf("waiter cancellation changed leader ownership: %#v", stats)
+		}
+		close(release)
+		if err := <-leaderResult; err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("waiter cancellation promoted %d leaders", calls.Load())
+		}
+		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("waiter cancellation leaked flights: %#v", stats)
+		}
+	})
+
+	t.Run("mounted ME routes preserve aliases encodings and bounds", func(t *testing.T) {
+		assertMountedCacheRoutes(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+	})
+}
