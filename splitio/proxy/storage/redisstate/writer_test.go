@@ -1144,6 +1144,41 @@ func TestAbortDoesNotDrainQueuedEntries(t *testing.T) {
 	assert.GreaterOrEqual(t, st.DroppedChanges, int64(1), "the queued entries are counted as dropped")
 }
 
+func TestBeginAbortRefusesChangesWithoutWaitingForTheWorker(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	gate := make(chan struct{})
+	e.client.fail = func(n int, _ wtCall) error {
+		if n == 1 {
+			wtHold(t, gate, "gate signal")
+		}
+		return nil
+	}
+	e.w.PutFlags(wtFlags("a"), nil, 1)
+	if err := e.w.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	wtWaitUntil(t, "the first write in flight", func() bool { return e.client.count() == 1 })
+
+	returned := make(chan struct{})
+	go func() {
+		e.w.BeginAbort()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(wtWaitDeadline):
+		t.Fatal("BeginAbort waited for the in-flight write")
+	}
+	assert.True(t, e.w.stopped(), "the writer refuses input as soon as BeginAbort returns")
+	before := e.w.Status().DroppedChanges
+	e.w.PutFlags(wtFlags("b"), nil, 2)
+	assert.Equal(t, before+1, e.w.Status().DroppedChanges, "a change offered after BeginAbort is refused")
+
+	close(gate)
+	e.w.Abort()
+	assert.Equal(t, 1, e.client.count(), "the refused change never reached Redis")
+}
+
 func TestAbortAfterStopIsSafe(t *testing.T) {
 	e := newWtEnv(t, wtOptions())
 	e.w.PutFlags(wtFlags("a"), nil, 1)

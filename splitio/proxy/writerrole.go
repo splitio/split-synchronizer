@@ -60,6 +60,7 @@ type roleWriter interface {
 	redisstate.SegmentWriter
 	Start(source redisstate.Source) error
 	Stop()
+	BeginAbort()
 	Abort()
 	Reset() error
 	Dead() bool
@@ -353,13 +354,16 @@ func (s *redisStateSupervisor) watch(t *term) {
 			if int64(s.deps.clock.Elapsed()) < t.deadline.Load() {
 				continue
 			}
-			// Publish the fenced state, detach the facades and start Abort before the Release. Release is
-			// synchronous and can block up to LeaseCallBound, so the writer must already refuse new and queued
-			// work while it waits. A Renew admitted just before publication may still enter Redis, but it cannot
-			// extend a lease deleted by this Release. Abort waits for the worker to exit, so it runs on its own
-			// goroutine and the watcher waits for it after the Release; the role loop may reach stepDown much later.
+			// Publish the fenced state, detach the facades and make the writer refuse work before the Release.
+			// Release is synchronous and can block up to LeaseCallBound, so admission must already be closed while
+			// it waits. Detaching is not enough: a facade call that captured the writer earlier can still enqueue,
+			// so BeginAbort closes admission on the writer itself, synchronously. A Renew admitted just before
+			// publication may still enter Redis, but it cannot extend a lease deleted by this Release. Only the
+			// join with the worker (Abort) runs on its own goroutine, and the watcher waits for it after the
+			// Release; the role loop may reach stepDown much later.
 			s.publishWriterStopped(t, "lease deadline passed, writer aborted")
 			s.detach()
+			t.w.BeginAbort()
 			aborted := make(chan struct{})
 			go func() {
 				defer close(aborted)

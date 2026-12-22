@@ -495,24 +495,29 @@ func (s *writerScript) resetCount() int {
 
 // fakeWriter is a roleWriter that records calls. Stop can be made to block with blockStop.
 type fakeWriter struct {
-	opts       redisstate.Options
-	script     *writerScript
-	startCalls atomic.Int32
-	stopCalls  atomic.Int32
-	aborts     atomic.Int32
-	puts       atomic.Int32
-	resyncs    atomic.Int32
-	dead       atomic.Bool
-	unhealthy  atomic.Bool
-	mismatch   atomic.Bool
-	abortGate  atomic.Pointer[gate]
+	opts        redisstate.Options
+	script      *writerScript
+	startCalls  atomic.Int32
+	stopCalls   atomic.Int32
+	aborts      atomic.Int32
+	beginAborts atomic.Int32
+	puts        atomic.Int32
+	resyncs     atomic.Int32
+	dead        atomic.Bool
+	unhealthy   atomic.Bool
+	mismatch    atomic.Bool
+	abortGate   atomic.Pointer[gate]
 
 	mu          sync.Mutex
 	startSource redisstate.Source
 	stopGate    *gate
 }
 
-func (w *fakeWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64)                        { w.puts.Add(1) }
+func (w *fakeWriter) PutFlags(_, _ []dtos.SplitDTO, _ int64) {
+	if w.beginAborts.Load() == 0 {
+		w.puts.Add(1)
+	}
+}
 func (w *fakeWriter) PutRuleBasedSegments(_, _ []dtos.RuleBasedSegmentDTO, _ int64) {}
 func (w *fakeWriter) PutSegment(_ string, _, _ []string, _ int64)                   {}
 
@@ -534,11 +539,14 @@ func (w *fakeWriter) Stop() {
 	}
 }
 
+func (w *fakeWriter) BeginAbort() { w.beginAborts.Add(1) }
+
 func (w *fakeWriter) Abort() {
 	w.aborts.Add(1)
 	if g := w.abortGate.Load(); g != nil {
 		<-g.ch
 	}
+	w.beginAborts.Add(1)
 	w.script.releaseHold()
 }
 func (w *fakeWriter) Reset() error { return w.script.nextReset() }
@@ -1471,6 +1479,7 @@ func TestSelfFenceRefusesWriterActivityWhileReleaseBlocks(t *testing.T) {
 	h.sup.splits.Update(flag(1), nil, 1)
 	require.Equal(t, int32(1), w.puts.Load(), "an attached facade reaches the writer before the fence")
 
+	abort := w.blockAbort()
 	hung := h.lease.blockNextRenew()
 	release := h.lease.blockNextRelease()
 	h.clock.Advance(2 * time.Second)
@@ -1478,11 +1487,14 @@ func TestSelfFenceRefusesWriterActivityWhileReleaseBlocks(t *testing.T) {
 	h.clock.Advance(2 * time.Second)
 	eventually(t, func() bool { return h.lease.releaseEntryCount() == 1 }, "watcher Release blocked")
 
-	eventually(t, func() bool { return w.aborts.Load() == 1 }, "Abort started before Release returned")
+	assert.NotZero(t, w.beginAborts.Load(), "admission is closed synchronously, before the blocking Release")
 	assert.Nil(t, h.active())
 	h.sup.splits.Update(flag(2), nil, 2)
-	assert.Equal(t, int32(1), w.puts.Load(), "no write reaches the writer after the fence while Release is blocked")
+	w.PutFlags(flag(3), nil, 3)
+	assert.Equal(t, int32(1), w.puts.Load(), "neither a facade call nor a writer reference captured before the fence enqueues while Release is blocked")
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "the worker join runs while Release is blocked")
 
+	abort.open()
 	release.open()
 	hung.open()
 }
