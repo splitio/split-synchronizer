@@ -529,7 +529,7 @@ func TestTemporaryWorkReservationsAreBounded(t *testing.T) {
 		}
 	})
 
-	t.Run("fetch permit is released across a fair wait and reacquired through the same admission", func(t *testing.T) {
+	t.Run("explicit permit release allows independent observer admission and same-admission retry reacquisition", func(t *testing.T) {
 		g := newGovernor(t)
 		admission, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: 1})
 		if err != nil {
@@ -552,31 +552,31 @@ func TestTemporaryWorkReservationsAreBounded(t *testing.T) {
 			t.Fatalf("governor contention error = %v", err)
 		}
 		releaseFetch()
-		fairTurn := make(chan struct{})
-		waitStarted := make(chan struct{})
-		waitDone := make(chan struct{})
+		retryGate := make(chan struct{})
+		retryGateReached := make(chan struct{})
+		retryCompleted := make(chan struct{})
 		go func() {
-			close(waitStarted)
-			<-fairTurn
-			close(waitDone)
+			close(retryGateReached)
+			<-retryGate
+			close(retryCompleted)
 		}()
-		<-waitStarted
+		<-retryGateReached
 		observerCtx, cancelObserver := context.WithTimeout(ctx, time.Second)
 		observer, err := admission.Acquire(observerCtx, 1)
 		cancelObserver()
 		if err != nil {
-			t.Fatalf("independent observer could not acquire during fair wait: %v", err)
+			t.Fatalf("independent observer could not acquire while retry was gated: %v", err)
 		}
 		observer()
 		select {
-		case <-waitDone:
-			t.Fatal("fair wait ended before the independent observation")
+		case <-retryCompleted:
+			t.Fatal("gated retry completed before the independent observation")
 		default:
 		}
-		close(fairTurn)
-		<-waitDone
+		close(retryGate)
+		<-retryCompleted
 		if !tracker.allow("cell-a", identity) {
-			t.Fatal("retry state did not preserve the same identity across fair wait")
+			t.Fatal("retry state did not preserve the same identity through gated retry")
 		}
 		if _, err := blocker.Complete(false); err != nil {
 			t.Fatalf("release governor blocker: %v", err)
@@ -587,7 +587,7 @@ func TestTemporaryWorkReservationsAreBounded(t *testing.T) {
 		}
 		delta, err := g.TryReserveDelta(ctx, "cell-a", 100)
 		if err != nil {
-			t.Fatalf("reservation after fair wait: %v", err)
+			t.Fatalf("reservation after gated retry: %v", err)
 		}
 		if _, err := delta.Complete(false); err != nil {
 			t.Fatalf("release delta: %v", err)

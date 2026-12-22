@@ -46,6 +46,7 @@ type GenerationSpec struct {
 	// Cursors contains the complete upper cursor for every configured scope.
 	Cursors map[string]int64
 	// HistoryFloor is the oldest cursor retained by the candidate history.
+	// -1 means no history is retained.
 	HistoryFloor int64
 	// FlagSpecVersion is the flag representation specification.
 	FlagSpecVersion string
@@ -65,6 +66,7 @@ type GenerationSnapshot struct {
 	// Cursors contains the complete published upper cursor bounds.
 	Cursors map[string]int64
 	// HistoryFloor is the oldest cursor retained by the published history.
+	// -1 means no history is retained.
 	HistoryFloor int64
 	// FlagSpecVersion is the published flag representation specification.
 	FlagSpecVersion string
@@ -78,10 +80,11 @@ type GenerationStore struct {
 	value   any
 	closeFn func() error
 
-	mu       sync.Mutex
-	holders  int
-	closed   bool
-	closeErr error
+	mu        sync.Mutex
+	holders   int
+	closed    bool
+	closeDone chan struct{}
+	closeErr  error
 }
 
 // NewGenerationStore wraps an immutable store value and its last-holder close.
@@ -102,6 +105,12 @@ func (s *GenerationStore) retain() error {
 func (s *GenerationStore) release() error {
 	s.mu.Lock()
 	if s.holders == 0 {
+		done := s.closeDone
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		s.mu.Lock()
 		err := s.closeErr
 		s.mu.Unlock()
 		return err
@@ -112,6 +121,8 @@ func (s *GenerationStore) release() error {
 		return nil
 	}
 	s.closed = true
+	done := make(chan struct{})
+	s.closeDone = done
 	closeFn := s.closeFn
 	s.mu.Unlock()
 
@@ -121,6 +132,7 @@ func (s *GenerationStore) release() error {
 	}
 	s.mu.Lock()
 	s.closeErr = err
+	close(done)
 	s.mu.Unlock()
 	return err
 }
@@ -147,14 +159,48 @@ func nilGenerationStoreValue(value any) bool {
 		return true
 	}
 	switch reflected.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.UnsafePointer, reflect.Map, reflect.Pointer, reflect.Slice:
 		return reflected.IsNil()
 	default:
 		return false
 	}
 }
 
-func newGeneration(spec GenerationSpec) (*generation, error) {
+func newGeneration(spec GenerationSpec) (_ *generation, err error) {
+	retained := make([]*GenerationStore, 0, len(spec.Stores))
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanupErrs := make([]error, 0, len(retained)+len(spec.Stores))
+		for _, held := range retained {
+			if releaseErr := held.release(); releaseErr != nil {
+				cleanupErrs = append(cleanupErrs, releaseErr)
+			}
+		}
+		visited := make(map[*GenerationStore]struct{}, len(spec.Stores))
+		for name, store := range spec.Stores {
+			if store == nil {
+				continue
+			}
+			if _, ok := visited[store]; ok {
+				continue
+			}
+			visited[store] = struct{}{}
+			if retainErr := store.retain(); retainErr != nil {
+				if !errors.Is(retainErr, ErrGenerationRetired) {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("generation: retain store %q during cleanup: %w", name, retainErr))
+				}
+				continue
+			}
+			if releaseErr := store.release(); releaseErr != nil {
+				cleanupErrs = append(cleanupErrs, releaseErr)
+			}
+		}
+		if cleanupErr := errors.Join(cleanupErrs...); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 	if spec.Identity.CellReference == "" || spec.Identity.EnvironmentID == "" || spec.Identity.Incarnation == "" {
 		return nil, errors.New("generation: complete cell, environment and incarnation identity is required")
 	}
@@ -178,16 +224,9 @@ func newGeneration(spec GenerationSpec) (*generation, error) {
 			return nil, fmt.Errorf("generation: store %q is incomplete", name)
 		}
 	}
-	retained := make([]*GenerationStore, 0, len(spec.Stores))
 	for name, store := range spec.Stores {
 		if err := store.retain(); err != nil {
-			errs := []error{fmt.Errorf("generation: retain store %q: %w", name, err)}
-			for _, held := range retained {
-				if releaseErr := held.release(); releaseErr != nil {
-					errs = append(errs, releaseErr)
-				}
-			}
-			return nil, errors.Join(errs...)
+			return nil, fmt.Errorf("generation: retain store %q: %w", name, err)
 		}
 		retained = append(retained, store)
 		g.stores[name] = store
@@ -305,6 +344,7 @@ type GenerationSet struct {
 	retired   []*generation
 	candidate *GenerationCandidate
 	closed    bool
+	closeDone chan struct{}
 	closeErr  error
 }
 
@@ -413,11 +453,17 @@ func (s *GenerationSet) publish(candidate *GenerationCandidate, next *generation
 func (s *GenerationSet) Close() error {
 	s.mu.Lock()
 	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
 		err := s.closeErr
 		s.mu.Unlock()
 		return err
 	}
 	s.closed = true
+	done := make(chan struct{})
+	s.closeDone = done
 	s.candidate = nil
 	previous := s.current
 	s.current = nil
@@ -435,6 +481,7 @@ func (s *GenerationSet) Close() error {
 	}
 	s.mu.Lock()
 	s.closeErr = err
+	close(done)
 	s.mu.Unlock()
 	return err
 }
@@ -486,9 +533,10 @@ type GenerationPin struct {
 	generation *generation
 	snapshot   GenerationSnapshot
 
-	mu         sync.Mutex
-	released   bool
-	releaseErr error
+	mu          sync.Mutex
+	released    bool
+	releaseDone chan struct{}
+	releaseErr  error
 }
 
 // Snapshot returns the complete immutable generation value for this pin.
@@ -538,15 +586,22 @@ func (p *GenerationPin) Insert(fn func() error) (err error) {
 func (p *GenerationPin) Release() error {
 	p.mu.Lock()
 	if p.released {
+		done := p.releaseDone
+		p.mu.Unlock()
+		<-done
+		p.mu.Lock()
 		err := p.releaseErr
 		p.mu.Unlock()
 		return err
 	}
 	p.released = true
+	done := make(chan struct{})
+	p.releaseDone = done
 	p.mu.Unlock()
 	err := p.generation.releasePin()
 	p.mu.Lock()
 	p.releaseErr = err
+	close(done)
 	p.mu.Unlock()
 	return err
 }

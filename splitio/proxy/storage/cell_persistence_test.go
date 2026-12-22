@@ -1,12 +1,16 @@
 package storage_test
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 )
 
@@ -14,12 +18,36 @@ func TestCellPersistenceIsolationAndAcknowledgment(t *testing.T) {
 	dir := t.TempDir()
 	pathA := filepath.Join(dir, "a.db")
 	pathB := filepath.Join(dir, "b.db")
-	dbA, err := persistent.NewBoltWrapper(pathA, nil)
+	snapshotPathA := filepath.Join(dir, "a.snapshot")
+	snapshotPathB := filepath.Join(dir, "b.snapshot")
+	registry, err := proxy.NewCellRegistry([]conf.CellConfig{
+		{Reference: "cell-a", EnvironmentID: "environment-a", BoltPath: pathA, SnapshotPath: snapshotPathA},
+		{Reference: "cell-b", EnvironmentID: "environment-b", BoltPath: pathB, SnapshotPath: snapshotPathB},
+	})
+	if err != nil {
+		t.Fatalf("construct cell registry: %v", err)
+	}
+	entryA, err := registry.Resolve("cell-a")
+	if err != nil {
+		t.Fatalf("resolve cell A: %v", err)
+	}
+	entryB, err := registry.Resolve("cell-b")
+	if err != nil {
+		t.Fatalf("resolve cell B: %v", err)
+	}
+	if entryA.BoltPath() != pathA || entryB.BoltPath() != pathB || entryA.BoltPath() == entryB.BoltPath() {
+		t.Fatalf("cell BoltPaths are not exact and isolated: A=%q B=%q", entryA.BoltPath(), entryB.BoltPath())
+	}
+	if entryA.SnapshotPath() != snapshotPathA || entryB.SnapshotPath() != snapshotPathB || entryA.SnapshotPath() == entryB.SnapshotPath() {
+		t.Fatalf("cell SnapshotPaths are not exact and isolated: A=%q B=%q", entryA.SnapshotPath(), entryB.SnapshotPath())
+	}
+
+	dbA, err := persistent.NewBoltWrapper(entryA.BoltPath(), nil)
 	if err != nil {
 		t.Fatalf("open cell A: %v", err)
 	}
 	defer dbA.Discard()
-	dbB, err := persistent.NewBoltWrapper(pathB, nil)
+	dbB, err := persistent.NewBoltWrapper(entryB.BoltPath(), nil)
 	if err != nil {
 		t.Fatalf("open cell B: %v", err)
 	}
@@ -54,7 +82,7 @@ func TestCellPersistenceIsolationAndAcknowledgment(t *testing.T) {
 	if err = dbA.Discard(); err != nil {
 		t.Fatalf("close cell A for restore: %v", err)
 	}
-	dbA, err = persistent.NewBoltWrapper(pathA, nil)
+	dbA, err = persistent.NewBoltWrapper(entryA.BoltPath(), nil)
 	if err != nil {
 		t.Fatalf("restore cell A: %v", err)
 	}
@@ -75,9 +103,9 @@ func TestCellPersistenceIsolationAndAcknowledgment(t *testing.T) {
 		t.Fatalf("failed write changed acknowledgment: A=%d B=%d", collectionA.ChangeNumber(), collectionB.ChangeNumber())
 	}
 
-	reopenedA, err := persistent.NewBoltWrapper(pathA, nil)
+	reopenedA, err := persistent.NewBoltWrapper(entryA.BoltPath(), nil)
 	if err != nil {
-		t.Fatalf("reopen exact cell A BoltPath %q: %v", pathA, err)
+		t.Fatalf("reopen exact cell A BoltPath %q: %v", entryA.BoltPath(), err)
 	}
 	defer reopenedA.Discard()
 	acknowledgedA := persistent.NewSplitChangesCollection(reopenedA, logger)
@@ -105,23 +133,49 @@ func TestCellPersistenceIsolationAndAcknowledgment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot exact cell B BoltPath: %v", err)
 	}
-	snapshotPathA := filepath.Join(dir, "a.snapshot")
-	snapshotPathB := filepath.Join(dir, "b.snapshot")
-	if err = os.WriteFile(snapshotPathA, rawA, 0o600); err != nil {
+	snapshotA, err := snapshot.New(snapshot.Metadata{Version: 1, Storage: snapshot.StorageBoltDB}, rawA)
+	if err != nil {
+		t.Fatalf("construct cell A snapshot: %v", err)
+	}
+	encodedSnapshotA, err := snapshotA.Encode()
+	if err != nil {
+		t.Fatalf("encode cell A snapshot: %v", err)
+	}
+	if err = os.WriteFile(entryA.SnapshotPath(), encodedSnapshotA, 0o600); err != nil {
 		t.Fatalf("write exact cell A SnapshotPath: %v", err)
 	}
-	if err = os.WriteFile(snapshotPathB, rawB, 0o600); err != nil {
+	persistedSnapshotA, err := snapshot.DecodeFromFile(entryA.SnapshotPath())
+	if err != nil {
+		t.Fatalf("decode exact cell A SnapshotPath: %v", err)
+	}
+	persistedDataA, err := persistedSnapshotA.Data()
+	if err != nil {
+		t.Fatalf("restore cell A snapshot data: %v", err)
+	}
+	if !bytes.Equal(persistedDataA, rawA) || bytes.Equal(persistedDataA, rawB) {
+		t.Fatal("cell A SnapshotPath did not restore its own acknowledged data")
+	}
+
+	snapshotB, err := snapshot.New(snapshot.Metadata{Version: 1, Storage: snapshot.StorageBoltDB}, rawB)
+	if err != nil {
+		t.Fatalf("construct cell B snapshot: %v", err)
+	}
+	encodedSnapshotB, err := snapshotB.Encode()
+	if err != nil {
+		t.Fatalf("encode cell B snapshot: %v", err)
+	}
+	if err = os.WriteFile(entryB.SnapshotPath(), encodedSnapshotB, 0o600); err != nil {
 		t.Fatalf("write exact cell B SnapshotPath: %v", err)
 	}
-	persistedSnapshotA, err := os.ReadFile(snapshotPathA)
-	if err != nil || string(persistedSnapshotA) != string(rawA) {
-		t.Fatalf("cell A SnapshotPath did not retain its own acknowledged bytes: %v", err)
+	persistedSnapshotB, err := snapshot.DecodeFromFile(entryB.SnapshotPath())
+	if err != nil {
+		t.Fatalf("decode exact cell B SnapshotPath: %v", err)
 	}
-	persistedSnapshotB, err := os.ReadFile(snapshotPathB)
-	if err != nil || string(persistedSnapshotB) != string(rawB) {
-		t.Fatalf("cell B SnapshotPath did not retain its own acknowledged bytes: %v", err)
+	persistedDataB, err := persistedSnapshotB.Data()
+	if err != nil {
+		t.Fatalf("restore cell B snapshot data: %v", err)
 	}
-	if string(persistedSnapshotA) == string(persistedSnapshotB) {
-		t.Fatal("exact cell snapshot paths shared or fell back to the same state")
+	if !bytes.Equal(persistedDataB, rawB) || bytes.Equal(persistedDataB, rawA) {
+		t.Fatal("cell B SnapshotPath did not restore its own acknowledged data")
 	}
 }

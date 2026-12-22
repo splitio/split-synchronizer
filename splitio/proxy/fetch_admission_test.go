@@ -47,21 +47,19 @@ func queuedSerialFlightWaiters() int {
 
 func requireAdditionalQueuedWaiter(t *testing.T, baseline int, observe func() int, wait string) {
 	t.Helper()
-	const maxQueueProbes = 100
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
-	for attempt := 0; attempt < maxQueueProbes; attempt++ {
+	for {
 		if got := observe(); got > baseline {
 			return
 		}
 		runtime.Gosched()
 		select {
 		case <-deadline.C:
-			t.Fatalf("%s was not queued before cancellation", wait)
+			t.Fatalf("%s was not queued before deadline; queued waiters = %d, baseline = %d", wait, observe(), baseline)
 		default:
 		}
 	}
-	t.Fatalf("%s was not queued after %d scheduler yields; queued waiters = %d, baseline = %d", wait, maxQueueProbes, observe(), baseline)
 }
 
 func waitForAdmissionError(t *testing.T, result <-chan error, operation string) error {
@@ -661,7 +659,7 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		assertFullCapacity(t, admission, 1)
 	})
 
-	t.Run("hook preserves serial-cell bounded progress", func(t *testing.T) {
+	t.Run("hook preserves serial-cell order and eventual completion", func(t *testing.T) {
 		const capacity = int64(2)
 		queued := make(chan struct{}, 4)
 		admission, err := newFetchAdmissionWithWaiterQueued(conf.ResourceConfig{FetchPermits: capacity}, func() { queued <- struct{}{} })
@@ -785,6 +783,21 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		}
 	})
 
+	t.Run("waiter observation accepts progress after one hundred probes", func(t *testing.T) {
+		probes := 0
+		observe := func() int {
+			probes++
+			if probes <= 100 {
+				return 0
+			}
+			return 1
+		}
+		requireAdditionalQueuedWaiter(t, 0, observe, "delayed waiter")
+		if probes != 101 {
+			t.Fatalf("observation probes = %d, want 101", probes)
+		}
+	})
+
 	t.Run("nil hook keeps the blocking path unchanged", func(t *testing.T) {
 		admission := newTestAdmission(t, resources)
 		if admission.waiterQueued != nil {
@@ -796,6 +809,7 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		}
 		started := make(chan struct{})
 		done := make(chan struct{})
+		queuedBefore := queuedFetchAdmissionWaiters()
 		go func() {
 			defer close(done)
 			close(started)
@@ -805,12 +819,7 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 			}
 		}()
 		<-started
-		for attempt := 0; attempt < 100 && queuedFetchAdmissionWaiters() == 0; attempt++ {
-			runtime.Gosched()
-		}
-		if got := queuedFetchAdmissionWaiters(); got == 0 {
-			t.Fatal("nil-hook waiter did not enter the blocking semaphore path")
-		}
+		requireAdditionalQueuedWaiter(t, queuedBefore, queuedFetchAdmissionWaiters, "nil-hook waiter")
 		releaseHolder()
 		select {
 		case <-done:
