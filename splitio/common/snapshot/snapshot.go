@@ -13,6 +13,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -23,6 +24,9 @@ const (
 	_ = iota
 	StorageBoltDB
 )
+
+// CellSnapshotMetadataSchema is the supported cell snapshot metadata schema.
+const CellSnapshotMetadataSchema = 1
 
 // ErrNonexistantFile represents an error when the snapshot passed in to be decoded is missing
 var ErrNonexistantFile = errors.New("cannot find snapshot file")
@@ -39,14 +43,139 @@ var ErrMetadataSizeRead = errors.New("snapshot metadata size cannot be decoded")
 // ErrMetadataRead represents an error when metadata cannot be decoded
 var ErrMetadataRead = errors.New("snapshot metadata cannot be decoded")
 
+// ErrCellSnapshotMetadata represents invalid, incomplete, unsupported or mismatched cell snapshot metadata.
+var ErrCellSnapshotMetadata = errors.New("invalid cell snapshot metadata")
+
+// CellSnapshotCursors contains durable cursors scoped to one cell generation.
+type CellSnapshotCursors struct {
+	Splits            int64
+	RuleBasedSegments int64
+	Segments          map[string]int64
+}
+
+// CellSnapshotMetadata identifies one complete cell generation in a snapshot.
+type CellSnapshotMetadata struct {
+	Schema          int
+	CellID          string
+	EnvironmentID   string
+	EnvironmentHash string
+	SpecVersion     string
+	FlagSets        []string
+	Generation      uint64
+	Incarnation     uint64
+	HistoryFloor    int64
+	Cursors         CellSnapshotCursors
+	Complete        bool
+	// LargeSegmentsRebuild contains serving-only cursors. Large segments must be rebuilt after restore, not treated as durable state.
+	LargeSegmentsRebuild map[string]int64
+}
+
 // Metadata represents the Snapshot metadata object.
 // Checksum and FlagSpecVersion were added after Hash. Older files decode with those fields empty.
+// Cell is nil in legacy snapshots. Multi-cell callers must reject that state through ValidateCellIdentity.
 type Metadata struct {
 	Version         uint64
 	Storage         uint64
 	Hash            string
 	Checksum        string
 	FlagSpecVersion string
+	Cell            *CellSnapshotMetadata
+}
+
+// ValidateCellIdentity requires complete cell metadata and matches its configured identity.
+func (m Metadata) ValidateCellIdentity(cellID, environmentID, environmentHash, specVersion string, flagSets []string) error {
+	if m.Cell == nil {
+		return fmt.Errorf("%w: cell metadata is missing", ErrCellSnapshotMetadata)
+	}
+	if err := validateCellSnapshotMetadata(m.Cell); err != nil {
+		return err
+	}
+	if m.FlagSpecVersion != m.Cell.SpecVersion {
+		return fmt.Errorf("%w: outer spec %q does not match cell spec %q", ErrCellSnapshotMetadata, m.FlagSpecVersion, m.Cell.SpecVersion)
+	}
+	if m.Cell.CellID != cellID {
+		return fmt.Errorf("%w: cell %q does not match %q", ErrCellSnapshotMetadata, m.Cell.CellID, cellID)
+	}
+	if m.Cell.EnvironmentID != environmentID {
+		return fmt.Errorf("%w: environment ID does not match", ErrCellSnapshotMetadata)
+	}
+	if m.Cell.EnvironmentHash != environmentHash {
+		return fmt.Errorf("%w: environment hash does not match", ErrCellSnapshotMetadata)
+	}
+	if m.Cell.SpecVersion != specVersion {
+		return fmt.Errorf("%w: spec %q does not match %q", ErrCellSnapshotMetadata, m.Cell.SpecVersion, specVersion)
+	}
+	if !sameSnapshotFlagSets(m.Cell.FlagSets, flagSets) {
+		return fmt.Errorf("%w: flag sets do not match", ErrCellSnapshotMetadata)
+	}
+	return nil
+}
+
+func sameSnapshotFlagSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sortedA := slices.Clone(a)
+	sortedB := slices.Clone(b)
+	slices.Sort(sortedA)
+	slices.Sort(sortedB)
+	return slices.Equal(sortedA, sortedB)
+}
+
+func validateCellSnapshotMetadata(cell *CellSnapshotMetadata) error {
+	if cell == nil {
+		return nil
+	}
+	if cell.Schema != CellSnapshotMetadataSchema {
+		return fmt.Errorf("%w: unsupported schema %d", ErrCellSnapshotMetadata, cell.Schema)
+	}
+	if !cell.Complete {
+		return fmt.Errorf("%w: cell state is incomplete", ErrCellSnapshotMetadata)
+	}
+	if cell.CellID == "" {
+		return fmt.Errorf("%w: cell ID is missing", ErrCellSnapshotMetadata)
+	}
+	if cell.EnvironmentID == "" {
+		return fmt.Errorf("%w: environment ID is missing", ErrCellSnapshotMetadata)
+	}
+	if cell.EnvironmentHash == "" {
+		return fmt.Errorf("%w: environment hash is missing", ErrCellSnapshotMetadata)
+	}
+	if cell.SpecVersion == "" {
+		return fmt.Errorf("%w: spec version is missing", ErrCellSnapshotMetadata)
+	}
+	if cell.Generation == 0 {
+		return fmt.Errorf("%w: generation must be positive", ErrCellSnapshotMetadata)
+	}
+	if cell.Incarnation == 0 {
+		return fmt.Errorf("%w: incarnation must be positive", ErrCellSnapshotMetadata)
+	}
+	if cell.HistoryFloor < -1 {
+		return fmt.Errorf("%w: history floor %d is invalid", ErrCellSnapshotMetadata, cell.HistoryFloor)
+	}
+	validateCursor := func(cursor int64) error {
+		if cell.HistoryFloor > cursor {
+			return fmt.Errorf("%w: history floor %d exceeds cursor %d", ErrCellSnapshotMetadata, cell.HistoryFloor, cursor)
+		}
+		return nil
+	}
+	if err := validateCursor(cell.Cursors.Splits); err != nil {
+		return err
+	}
+	if err := validateCursor(cell.Cursors.RuleBasedSegments); err != nil {
+		return err
+	}
+	for _, cursor := range cell.Cursors.Segments {
+		if err := validateCursor(cursor); err != nil {
+			return err
+		}
+	}
+	for _, cursor := range cell.LargeSegmentsRebuild {
+		if err := validateCursor(cursor); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PayloadChecksum is the SHA-256 hex digest of uncompressed snapshot bytes.
@@ -203,15 +332,22 @@ func Decode(snap []byte) (*Snapshot, error) {
 		return nil, fmt.Errorf("%w | %s", ErrMetadataSizeRead, err)
 	}
 
-	if len(snap) < int(metadataSize) {
+	remainder := snap[8:]
+	if metadataSize > uint64(len(remainder)) {
 		return nil, ErrSnapshotSize
 	}
-	metadata, err := bytesToMetadata(snap[8 : int(metadataSize)+8])
+	metadata, err := bytesToMetadata(remainder[:metadataSize])
 	if err != nil {
 		return nil, fmt.Errorf("%w | %s", ErrMetadataRead, err)
 	}
+	if err := validateCellSnapshotMetadata(metadata.Cell); err != nil {
+		return nil, err
+	}
+	if metadata.Cell != nil && metadata.FlagSpecVersion != metadata.Cell.SpecVersion {
+		return nil, fmt.Errorf("%w: outer spec %q does not match cell spec %q", ErrCellSnapshotMetadata, metadata.FlagSpecVersion, metadata.Cell.SpecVersion)
+	}
 
-	return &Snapshot{meta: *metadata, data: snap[8+int(metadataSize):]}, nil
+	return &Snapshot{meta: *metadata, data: remainder[metadataSize:]}, nil
 }
 
 func metaToBytes(meta Metadata) ([]byte, error) {

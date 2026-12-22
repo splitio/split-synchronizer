@@ -1,6 +1,14 @@
 package snapshot
 
-import "testing"
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/gob"
+	"errors"
+	"math"
+	"reflect"
+	"testing"
+)
 
 func TestSnapshot(t *testing.T) {
 	data4Test := []byte("Some Snapshot Data")
@@ -65,4 +73,261 @@ func TestSnapshot(t *testing.T) {
 	if decodedNew.Meta().Checksum != withChecksum.Checksum || decodedNew.Meta().FlagSpecVersion != "1.3" {
 		t.Error("checksum and flag spec version were not preserved")
 	}
+}
+
+type legacySnapshotMetadata struct {
+	Version         uint64
+	Storage         uint64
+	Hash            string
+	Checksum        string
+	FlagSpecVersion string
+}
+
+func completeCellSnapshotMetadata() CellSnapshotMetadata {
+	return CellSnapshotMetadata{
+		Schema:          CellSnapshotMetadataSchema,
+		CellID:          "cell-a",
+		EnvironmentID:   "environment-id",
+		EnvironmentHash: "environment-hash",
+		SpecVersion:     "1.3",
+		FlagSets:        []string{"alpha", "beta"},
+		Generation:      17,
+		Incarnation:     23,
+		HistoryFloor:    100,
+		Cursors: CellSnapshotCursors{
+			Splits:            130,
+			RuleBasedSegments: 120,
+			Segments:          map[string]int64{"segment-a": 110},
+		},
+		Complete:             true,
+		LargeSegmentsRebuild: map[string]int64{"large-segment-a": 115},
+	}
+}
+
+func encodeSnapshotForTest(t *testing.T, meta Metadata, payload []byte) []byte {
+	t.Helper()
+	snap, err := New(meta, payload)
+	if err != nil {
+		t.Fatalf("creating snapshot: %v", err)
+	}
+	encoded, err := snap.Encode()
+	if err != nil {
+		t.Fatalf("encoding snapshot: %v", err)
+	}
+	return encoded
+}
+
+func encodeRawSnapshotForTest(t *testing.T, meta any, data []byte) []byte {
+	t.Helper()
+	var metadata bytes.Buffer
+	if err := gob.NewEncoder(&metadata).Encode(meta); err != nil {
+		t.Fatalf("encoding raw metadata: %v", err)
+	}
+	encoded := make([]byte, 8+metadata.Len()+len(data))
+	binary.LittleEndian.PutUint64(encoded[:8], uint64(metadata.Len()))
+	copy(encoded[8:], metadata.Bytes())
+	copy(encoded[8+metadata.Len():], data)
+	return encoded
+}
+
+func TestCellSnapshotMetadataRoundTrip(t *testing.T) {
+	payload := []byte("cell snapshot payload")
+	cell := completeCellSnapshotMetadata()
+	encoded := encodeSnapshotForTest(t, Metadata{
+		Version:         7,
+		Storage:         StorageBoltDB,
+		Checksum:        PayloadChecksum(payload),
+		FlagSpecVersion: cell.SpecVersion,
+		Cell:            &cell,
+	}, payload)
+
+	decoded, err := Decode(encoded)
+	if err != nil {
+		t.Fatalf("decoding complete cell snapshot: %v", err)
+	}
+	got := decoded.Meta()
+	if got.Cell == nil {
+		t.Fatal("cell metadata was not preserved")
+	}
+	if !reflect.DeepEqual(*got.Cell, cell) {
+		t.Fatalf("cell metadata mismatch:\n got: %#v\nwant: %#v", *got.Cell, cell)
+	}
+	if err := got.ValidateCellIdentity(cell.CellID, cell.EnvironmentID, cell.EnvironmentHash, cell.SpecVersion, []string{"beta", "alpha"}); err != nil {
+		t.Fatalf("validating cell identity: %v", err)
+	}
+	decodedPayload, err := decoded.Data()
+	if err != nil {
+		t.Fatalf("decompressing payload: %v", err)
+	}
+	if !bytes.Equal(decodedPayload, payload) {
+		t.Fatalf("payload mismatch: got %q want %q", decodedPayload, payload)
+	}
+
+	t.Run("identity mismatches", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			cellID          string
+			environmentID   string
+			environmentHash string
+			specVersion     string
+			flagSets        []string
+		}{
+			{"cell", "other-cell", cell.EnvironmentID, cell.EnvironmentHash, cell.SpecVersion, cell.FlagSets},
+			{"environment ID", cell.CellID, "other-environment", cell.EnvironmentHash, cell.SpecVersion, cell.FlagSets},
+			{"environment hash", cell.CellID, cell.EnvironmentID, "other-hash", cell.SpecVersion, cell.FlagSets},
+			{"spec", cell.CellID, cell.EnvironmentID, cell.EnvironmentHash, "other-spec", cell.FlagSets},
+			{"flag sets", cell.CellID, cell.EnvironmentID, cell.EnvironmentHash, cell.SpecVersion, []string{"alpha", "other"}},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				err := got.ValidateCellIdentity(test.cellID, test.environmentID, test.environmentHash, test.specVersion, test.flagSets)
+				if !errors.Is(err, ErrCellSnapshotMetadata) {
+					t.Fatalf("expected stable cell metadata error, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("outer and nested spec versions must agree", func(t *testing.T) {
+		mismatched := completeCellSnapshotMetadata()
+		metadata := Metadata{FlagSpecVersion: "1.2", Cell: &mismatched}
+		t.Run("validation", func(t *testing.T) {
+			err := metadata.ValidateCellIdentity(mismatched.CellID, mismatched.EnvironmentID, mismatched.EnvironmentHash, mismatched.SpecVersion, mismatched.FlagSets)
+			if !errors.Is(err, ErrCellSnapshotMetadata) {
+				t.Fatalf("validating conflicting spec identity: %v", err)
+			}
+		})
+		t.Run("decode", func(t *testing.T) {
+			decoded, err := Decode(encodeSnapshotForTest(t, metadata, payload))
+			if !errors.Is(err, ErrCellSnapshotMetadata) {
+				t.Fatalf("decoding conflicting spec identity: %v", err)
+			}
+			if decoded != nil {
+				t.Fatal("conflicting spec identity returned servable data")
+			}
+		})
+	})
+
+	t.Run("legacy expand contract and multi-cell refusal", func(t *testing.T) {
+		legacy := legacySnapshotMetadata{
+			Version:         7,
+			Storage:         StorageBoltDB,
+			Hash:            "legacy-hash",
+			Checksum:        PayloadChecksum(payload),
+			FlagSpecVersion: "1.3",
+		}
+		compressed, err := New(Metadata{}, payload)
+		if err != nil {
+			t.Fatalf("creating compressed legacy payload: %v", err)
+		}
+		legacyDecoded, err := Decode(encodeRawSnapshotForTest(t, legacy, compressed.data))
+		if err != nil {
+			t.Fatalf("decoding legacy metadata: %v", err)
+		}
+		if legacyDecoded.Meta().Cell != nil || legacyDecoded.Meta().Hash != legacy.Hash {
+			t.Fatalf("legacy metadata was not preserved: %#v", legacyDecoded.Meta())
+		}
+		legacyPayload, err := legacyDecoded.Data()
+		if err != nil || !bytes.Equal(legacyPayload, payload) {
+			t.Fatalf("legacy payload mismatch: payload %q, error %v", legacyPayload, err)
+		}
+		if err := legacyDecoded.Meta().ValidateCellIdentity(cell.CellID, cell.EnvironmentID, cell.EnvironmentHash, cell.SpecVersion, cell.FlagSets); !errors.Is(err, ErrCellSnapshotMetadata) {
+			t.Fatalf("multi-cell validation accepted missing identity: %v", err)
+		}
+
+		expanded, err := metaToBytes(Metadata{Version: 9, Storage: StorageBoltDB, Cell: &cell})
+		if err != nil {
+			t.Fatalf("encoding expanded metadata: %v", err)
+		}
+		var contracted legacySnapshotMetadata
+		if err := gob.NewDecoder(bytes.NewReader(expanded)).Decode(&contracted); err != nil {
+			t.Fatalf("decoding expanded metadata as legacy: %v", err)
+		}
+		if contracted.Version != 9 || contracted.Storage != StorageBoltDB {
+			t.Fatalf("legacy fields were not preserved during contraction: %#v", contracted)
+		}
+	})
+
+	t.Run("partial states", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			mutate func(*CellSnapshotMetadata)
+		}{
+			{"cell ID", func(cell *CellSnapshotMetadata) { cell.CellID = "" }},
+			{"environment ID", func(cell *CellSnapshotMetadata) { cell.EnvironmentID = "" }},
+			{"environment hash", func(cell *CellSnapshotMetadata) { cell.EnvironmentHash = "" }},
+			{"spec", func(cell *CellSnapshotMetadata) { cell.SpecVersion = "" }},
+			{"generation", func(cell *CellSnapshotMetadata) { cell.Generation = 0 }},
+			{"incarnation", func(cell *CellSnapshotMetadata) { cell.Incarnation = 0 }},
+			{"completion", func(cell *CellSnapshotMetadata) { cell.Complete = false }},
+			{"history floor", func(cell *CellSnapshotMetadata) { cell.HistoryFloor = -2 }},
+			{"split cursor", func(cell *CellSnapshotMetadata) { cell.Cursors.Splits = cell.HistoryFloor - 1 }},
+			{"rule based cursor", func(cell *CellSnapshotMetadata) { cell.Cursors.RuleBasedSegments = cell.HistoryFloor - 1 }},
+			{"segment cursor", func(cell *CellSnapshotMetadata) { cell.Cursors.Segments["segment-a"] = cell.HistoryFloor - 1 }},
+			{"large segment rebuild cursor", func(cell *CellSnapshotMetadata) { cell.LargeSegmentsRebuild["large-segment-a"] = cell.HistoryFloor - 1 }},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				partial := completeCellSnapshotMetadata()
+				test.mutate(&partial)
+				decoded, err := Decode(encodeSnapshotForTest(t, Metadata{Cell: &partial, FlagSpecVersion: partial.SpecVersion}, payload))
+				if !errors.Is(err, ErrCellSnapshotMetadata) {
+					t.Fatalf("expected stable cell metadata error, got %v", err)
+				}
+				if decoded != nil {
+					t.Fatal("partial snapshot returned servable data")
+				}
+			})
+		}
+	})
+
+	t.Run("unsupported state", func(t *testing.T) {
+		unsupported := completeCellSnapshotMetadata()
+		unsupported.Schema++
+		decoded, err := Decode(encodeSnapshotForTest(t, Metadata{Cell: &unsupported, FlagSpecVersion: unsupported.SpecVersion}, payload))
+		if !errors.Is(err, ErrCellSnapshotMetadata) {
+			t.Fatalf("expected stable cell metadata error, got %v", err)
+		}
+		if decoded != nil {
+			t.Fatal("unsupported snapshot returned servable data")
+		}
+	})
+
+	t.Run("corrupt gob", func(t *testing.T) {
+		encoded := make([]byte, 11)
+		binary.LittleEndian.PutUint64(encoded[:8], 3)
+		copy(encoded[8:], []byte{1, 2, 3})
+		decoded, err := Decode(encoded)
+		if !errors.Is(err, ErrMetadataRead) {
+			t.Fatalf("expected metadata read error, got %v", err)
+		}
+		if decoded != nil {
+			t.Fatal("corrupt snapshot returned servable data")
+		}
+	})
+
+	t.Run("corrupt metadata lengths", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			metadataSize uint64
+			snapshotSize int
+		}{
+			{"metadata exceeds empty snapshot", 1, 8},
+			{"metadata exceeds snapshot", 9, 8},
+			{"size overflows int", math.MaxUint64, 8},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				encoded := make([]byte, test.snapshotSize)
+				binary.LittleEndian.PutUint64(encoded[:8], test.metadataSize)
+				decoded, err := Decode(encoded)
+				if !errors.Is(err, ErrSnapshotSize) {
+					t.Fatalf("expected snapshot size error, got %v", err)
+				}
+				if decoded != nil {
+					t.Fatal("truncated snapshot returned servable data")
+				}
+			})
+		}
+	})
 }

@@ -49,6 +49,7 @@ func TestLegacyAdminAndSnapshotGoldenReplay(t *testing.T) {
 	require.NoError(t, err)
 	expectedSnapshot, err := snapshot.Decode(expectedBytes)
 	require.NoError(t, err)
+	require.Nil(t, expectedSnapshot.Meta().Cell)
 	expectedData, err := expectedSnapshot.Data()
 	require.NoError(t, err)
 
