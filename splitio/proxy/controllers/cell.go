@@ -161,8 +161,8 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 			abortCellOverloaded(ctx)
 			return
 		}
-		prepareGenerationFlagSets(ctx, pin)
-		key, encoding, cacheable, err := generationKeyForRequest(ctx, pin)
+		selection := prepareGenerationFlagSets(ctx, pin)
+		key, encoding, cacheable, err := generationKeyForRequest(ctx, pin, selection)
 		if err != nil {
 			ctx.AbortWithStatus(http.StatusBadRequest)
 			return
@@ -248,17 +248,18 @@ func finishGenerationWrite(ctx *gin.Context, response caching.GenerationResponse
 	}
 }
 
-func prepareGenerationFlagSets(ctx *gin.Context, pin GenerationPin) {
+func prepareGenerationFlagSets(ctx *gin.Context, pin GenerationPin) []string {
 	if ctx.FullPath() != "/api/splitChanges" {
-		return
+		return nil
 	}
 	sdkPin, ok := pin.(SDKGenerationPin)
 	if !ok {
-		return
+		return nil
 	}
 	matcher := sdkPin.SDKDependencies().FlagSetMatcher
 	selection := matcher.Sanitize(requestedFlagSets(ctx))
 	ctx.Set(generationFlagSetsContextKey, selection)
+	return selection
 }
 
 func requestedFlagSets(ctx *gin.Context) []string {
@@ -277,7 +278,7 @@ func effectiveGenerationFlagSets(ctx *gin.Context) ([]string, bool) {
 	return selection, ok
 }
 
-func generationKeyForRequest(ctx *gin.Context, pin GenerationPin) (caching.GenerationKey, string, bool, error) {
+func generationKeyForRequest(ctx *gin.Context, pin GenerationPin, selection []string) (caching.GenerationKey, string, bool, error) {
 	query, err := url.ParseQuery(ctx.Request.URL.RawQuery)
 	if err != nil {
 		return caching.GenerationKey{}, "", false, err
@@ -293,7 +294,7 @@ func generationKeyForRequest(ctx *gin.Context, pin GenerationPin) (caching.Gener
 	representation := ctx.FullPath()
 	if representation == "/api/splitChanges" {
 		representation += ":" + ctx.DefaultQuery("s", "legacy")
-		if selection, ok := effectiveGenerationFlagSets(ctx); ok && len(query["sets"]) <= 1 && selection != nil {
+		if len(query["sets"]) <= 1 && selection != nil {
 			if len(selection) == 0 {
 				query.Del("sets")
 			} else {

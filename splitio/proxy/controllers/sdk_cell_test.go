@@ -431,13 +431,31 @@ func TestSDKHandlersPinResolvedGeneration(t *testing.T) {
 
 func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testing.T) {
 	t.Run("invalid effective selection falls back to pinned matcher", func(t *testing.T) {
-		runtime := newSplitCellRuntime("cell-a", 1)
-		runtime.invalidGenerationSelection = true
-		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
-		response := httptest.NewRecorder()
-		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		serve := func(invalid bool) (*testCellRuntime, cellRouterFixture, *httptest.ResponseRecorder) {
+			runtime := newSplitCellRuntime("cell-a", 1)
+			runtime.invalidGenerationSelection = invalid
+			runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a"})
+			fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1&sets=unsupported,a", "sdk-a"))
+			return runtime, fixture, response
+		}
+		_, baselineFixture, baselineResponse := serve(false)
+		runtime, fixture, response := serve(true)
+		require.Equal(t, http.StatusOK, baselineResponse.Code)
 		require.Equal(t, http.StatusOK, response.Code)
+		require.Equal(t, baselineResponse.Body.String(), response.Body.String())
 		require.Equal(t, int32(1), runtime.reads.Load())
+		_, baselineKeys := baselineFixture.observer.snapshot()
+		_, keys := fixture.observer.snapshot()
+		require.Len(t, baselineKeys, 1)
+		require.Len(t, keys, 1)
+		require.Equal(t, baselineKeys[0], keys[0])
+		require.Equal(t, "a", keys[0].Selection)
+		storage := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		require.Len(t, storage.Calls, 1)
+		require.Equal(t, "ChangesSince", storage.Calls[0].Method)
+		require.Equal(t, []string{"a"}, storage.Calls[0].Arguments.Get(1))
 		pins, releases, _ := runtime.counts()
 		require.Equal(t, 1, pins)
 		require.Equal(t, 1, releases)
