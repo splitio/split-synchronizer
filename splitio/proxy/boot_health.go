@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/splitio/go-split-commons/v10/synchronizer"
+	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 )
 
@@ -72,6 +74,22 @@ func (s *stopAwareSynchronizer) SyncAll() error {
 		return errProxyStopping
 	}
 	return s.Synchronizer.SyncAll()
+}
+
+// stopQuietLogger demotes the manager's "syncAll failed" line to Debug when the only cause is a stop in progress, so a
+// normal SIGTERM does not log an Error. Every other message passes through unchanged.
+type stopQuietLogger struct {
+	logging.LoggerInterface
+}
+
+func (l stopQuietLogger) Error(msg ...interface{}) {
+	if len(msg) == 1 {
+		if text, ok := msg[0].(string); ok && strings.HasSuffix(text, errProxyStopping.Error()) {
+			l.LoggerInterface.Debug(text)
+			return
+		}
+	}
+	l.LoggerInterface.Error(msg...)
 }
 
 // sdkAcceptListener publishes readiness only when net/http has entered its accept loop.

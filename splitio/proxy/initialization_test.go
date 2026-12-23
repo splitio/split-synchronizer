@@ -1595,7 +1595,7 @@ func TestStartAdminAnswersDuringSlowBootRead(t *testing.T) {
 	}{
 		{"/health/liveness", http.StatusOK},
 		{"/health/readiness", http.StatusServiceUnavailable},
-		{"/health/application", http.StatusInternalServerError},
+		{"/health/application", http.StatusOK},
 		{"/health/dependencies", http.StatusOK},
 	} {
 		resp, err := http.Get(base + tc.path)

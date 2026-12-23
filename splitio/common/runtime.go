@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	stdsync "sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,7 +46,7 @@ type RuntimeImpl struct {
 	shutdownHook       func()
 	shutdownHookMtx    stdsync.Mutex
 	shutdownStarted    bool
-	shutdownTransition stdsync.Once
+	shutdownTransition atomic.Bool
 	shutdownOnce       stdsync.Once
 }
 
@@ -82,19 +83,23 @@ func (r *RuntimeImpl) SetShutdownHook(hook func()) {
 		return
 	}
 	r.shutdownHookMtx.Lock()
-	defer r.shutdownHookMtx.Unlock()
 	r.shutdownHook = hook
-	if r.shutdownStarted && hook != nil {
-		r.shutdownTransition.Do(hook)
+	started := r.shutdownStarted
+	r.shutdownHookMtx.Unlock()
+	if started && hook != nil {
+		// Run outside the lock so a blocking hook cannot stall Shutdown or SetShutdownHook.
+		r.runShutdownHook(hook)
 	}
 }
 
 func (r *RuntimeImpl) beginShutdown() {
 	r.shutdownHookMtx.Lock()
-	defer r.shutdownHookMtx.Unlock()
 	r.shutdownStarted = true
-	if r.shutdownHook != nil {
-		r.shutdownTransition.Do(r.shutdownHook)
+	hook := r.shutdownHook
+	r.shutdownHookMtx.Unlock()
+	if hook != nil {
+		// Run outside the lock so a repeated signal can still reach Shutdown while the hook runs.
+		r.runShutdownHook(hook)
 	}
 }
 
@@ -180,4 +185,12 @@ func buildSlackShutdownMessage(title string, kill bool) ([]byte, []log.SlackMess
 	}
 
 	return []byte(message), attach
+}
+
+// runShutdownHook runs the hook at most once. A caller that loses the race returns at once instead of waiting for the
+// winner, so a repeated signal is never stuck behind a slow hook.
+func (r *RuntimeImpl) runShutdownHook(hook func()) {
+	if r.shutdownTransition.CompareAndSwap(false, true) {
+		hook()
+	}
 }

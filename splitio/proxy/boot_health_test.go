@@ -695,3 +695,22 @@ func writeEmptySegmentSnapshot(t *testing.T, cfg *pconf.Main) string {
 	hash := util.HashAPIKey(cfg.Apikey + cfg.FlagSpecVersion + strings.Join(cfg.FlagSetsFilter, "::"))
 	return writeTestSnapshot(t, snapshot.Metadata{Version: 1, Storage: 1, Hash: strconv.Itoa(int(hash)), FlagSpecVersion: cfg.FlagSpecVersion}, payload)
 }
+
+type recordingLogger struct {
+	logging.LoggerInterface
+	errors, debugs []string
+}
+
+func (l *recordingLogger) Error(msg ...interface{}) { l.errors = append(l.errors, fmt.Sprint(msg...)) }
+func (l *recordingLogger) Debug(msg ...interface{}) { l.debugs = append(l.debugs, fmt.Sprint(msg...)) }
+
+func TestStopQuietLoggerDemotesOnlyTheStopSentinel(t *testing.T) {
+	rec := &recordingLogger{}
+	l := stopQuietLogger{LoggerInterface: rec}
+
+	l.Error(fmt.Sprintf("error performing syncAll operation: %s", errProxyStopping))
+	l.Error(fmt.Sprintf("error performing syncAll operation: %s", errors.New("cloud unreachable")))
+
+	assert.Len(t, rec.debugs, 1)
+	assert.Equal(t, []string{"error performing syncAll operation: cloud unreachable"}, rec.errors)
+}

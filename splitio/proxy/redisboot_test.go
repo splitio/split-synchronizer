@@ -854,7 +854,7 @@ func TestBootAdminPhaseIsServed(t *testing.T) {
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port)
 
 	status, body := bootAdminGet(t, base+"/health/application")
-	assert.Equal(t, http.StatusInternalServerError, status)
+	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, false, body["healthy"])
 	redis, ok := body["redis"].(map[string]interface{})
 	require.True(t, ok, "redis section missing in %v", body)
@@ -868,7 +868,7 @@ func TestBootAdminPhaseIsServed(t *testing.T) {
 
 	b.setPhase(bootPhaseInitialSync)
 	status, body = bootAdminGet(t, base+"/health/application")
-	assert.Equal(t, http.StatusInternalServerError, status)
+	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, false, body["healthy"])
 	redis, ok = body["redis"].(map[string]interface{})
 	require.True(t, ok, "redis section missing in %v", body)

@@ -496,7 +496,9 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 	b.phase.Store(bootPhaseReading)
 	appHealth := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusOK)
+		// Legacy contract: boot stays 200 so orchestrators using this route for liveness do not restart a slow boot.
+		// /health/readiness is the boot gate.
 		body := map[string]interface{}{
 			"healthy":      false,
 			"healthySince": nil,

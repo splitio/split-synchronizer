@@ -336,7 +336,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	mstatus := make(chan int, 1)
 	syncManager, err := synchronizer.NewSynchronizerManager(
 		&stopAwareSynchronizer{Synchronizer: sync, health: bootAdminServer.health},
-		logger,
+		stopQuietLogger{LoggerInterface: logger},
 		*advanced,
 		splitAPI.AuthClient,
 		splitStorage,

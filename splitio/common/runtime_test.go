@@ -66,3 +66,26 @@ func TestKillSignalsWithoutRunningShutdownHook(t *testing.T) {
 	assert.Equal(t, syscall.SIGKILL, <-runtime.osSignals)
 	assert.Zero(t, calls.Load())
 }
+
+// A hook that blocks must not hold the hook mutex: a repeated Shutdown and SetShutdownHook still return promptly.
+func TestBlockingShutdownHookDoesNotHoldTheMutex(t *testing.T) {
+	r := &RuntimeImpl{proxy: true}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r.SetShutdownHook(func() { close(entered); <-release })
+
+	go r.beginShutdown()
+	<-entered
+
+	done := make(chan struct{})
+	go func() {
+		r.SetShutdownHook(func() {})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetShutdownHook blocked behind a running hook")
+	}
+	close(release)
+}
