@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -695,16 +694,4 @@ func TestNormalBootSmokeAndSnapshotContentIdentity(t *testing.T) {
 		require.Len(t, dto.Splits[0].Conditions[0].MatcherGroup.Matchers, 1)
 		assert.Equal(t, segName, dto.Splits[0].Conditions[0].MatcherGroup.Matchers[0].UserDefinedSegment.SegmentName)
 	})
-}
-
-// TestBaseCandidateUpgradeRollbackIntegration (T128) needs a base and a candidate binary built from recorded SHAs plus
-// localhost Redis. The upgrade, normal rollback and pre-sync export/rollback matrices are not implemented in this
-// package: without the prerequisites the test skips, and the result stays UNVERIFIED. It never reports a pass.
-func TestBaseCandidateUpgradeRollbackIntegration(t *testing.T) {
-	base := os.Getenv("FME23309_BASE_BINARY")
-	candidate := os.Getenv("FME23309_CANDIDATE_BINARY")
-	if base == "" || candidate == "" {
-		t.Skip("UNVERIFIED: FME23309_BASE_BINARY and FME23309_CANDIDATE_BINARY (with recorded SHAs) are not set")
-	}
-	t.Skip("UNVERIFIED: the base-versus-candidate upgrade and rollback matrices are not implemented in this test")
 }
