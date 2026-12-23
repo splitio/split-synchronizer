@@ -387,24 +387,27 @@ func TestCellTelemetryRegistryExistingCellUsesReadLock(t *testing.T) {
 	}
 
 	registry.mu.RLock()
+	started := make(chan struct{})
 	result := make(chan *cellTelemetry, 1)
 	go func() {
+		close(started)
 		result <- registry.cell("cell-a", true)
 	}()
+	<-started
 	select {
 	case cell := <-result:
 		registry.mu.RUnlock()
 		if cell == nil {
 			t.Fatal("existing cell lookup returned nil")
 		}
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		registry.mu.RUnlock()
 		select {
 		case <-result:
 		case <-time.After(2 * time.Second):
 			t.Error("existing cell lookup did not finish after releasing the read lock")
 		}
-		t.Fatal("existing cell lookup acquired the write lock")
+		t.Fatal("existing cell lookup did not finish while the registry read lock was held")
 	}
 }
 
