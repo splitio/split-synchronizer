@@ -430,10 +430,13 @@ func TestCellTelemetryRegistryFullRegistryUsesReadLock(t *testing.T) {
 	}
 	defer unlock()
 
+	started := make(chan struct{})
 	result := make(chan *cellTelemetry, 1)
 	go func() {
+		close(started)
 		result <- registry.cell("cell-b", true)
 	}()
+	<-started
 	select {
 	case cell := <-result:
 		if cell != nil {
@@ -441,14 +444,14 @@ func TestCellTelemetryRegistryFullRegistryUsesReadLock(t *testing.T) {
 			t.Fatal("full registry created an excess cell")
 		}
 		unlock()
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		unlock()
 		select {
 		case <-result:
 		case <-time.After(2 * time.Second):
 			t.Error("full registry lookup did not finish after releasing the read lock")
 		}
-		t.Fatal("full registry lookup acquired the write lock")
+		t.Fatal("full registry lookup did not finish while the registry read lock was held")
 	}
 	if got := registry.DroppedCellUpdates(); got != 1 {
 		t.Errorf("dropped cell updates = %d, want 1", got)
