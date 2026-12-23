@@ -1,3 +1,9 @@
+5.14.2 (Dec 23, 2026)
+- Fixed vulnerabilities:
+   - Updated golang builder image to 1.27.5-trixie (go directive in go.mod too), resolving CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049, CVE-2026-97050, CVE-2026-97053 (stdlib)
+   - Updated golang.org/x/net to v0.64.0, resolving CVE-2026-97044 and CVE-2026-97047
+   - Updated golang.org/x/crypto to v0.60.0 (required by golang.org/x/net v0.64.0)
+
 5.14.1 (Nov 20, 2026)
 - Fixed vulnerabilities:
    - Updated golang builder image to 1.26.11-trixie (go directive in go.mod too), resolving CVE-2026-97054 (stdlib)

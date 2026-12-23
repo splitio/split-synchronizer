@@ -29,7 +29,7 @@ pipeline:
                   identifier: Build_Release_Assets
                   spec:
                     connectorRef: dockerhub
-                    image: golang:1.26.10
+                    image: golang:1.27.5
                     shell: Bash
                     resources:
                       limits:
@@ -38,6 +38,7 @@ pipeline:
                     command: |-
                       apt-get update -qq && apt-get install -y -qq python3-packaging zip wget
                       mkdir -p build
+                      git fetch origin '+refs/tags/*:refs/tags/*'
                       make release_assets
               - step:
                   type: Run

@@ -100,7 +100,7 @@ def get_tags() -> List[str]:
         tag.replace('v', '') for tag in
         subprocess.check_output(['git', 'tag', '-l']).decode('utf-8').split('\n')
         if tag and re.match(_VALID_TAG_REGEX, tag)
-    ], reverse=True)
+    ], key=StrictVersion, reverse=True)
 
 
 def parse_args() -> object:
