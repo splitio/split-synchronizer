@@ -164,6 +164,7 @@ func TestGenerationCacheIsolationAndStaleInsertion(t *testing.T) {
 			{name: "negative", mutate: func(r *GenerationResponse) { r.Negative = true }},
 			{name: "non-equivalent", mutate: func(r *GenerationResponse) { r.Equivalent = false }},
 			{name: "rejected status", mutate: func(r *GenerationResponse) { r.StatusCode = http.StatusInternalServerError }},
+			{name: "gone status", mutate: func(r *GenerationResponse) { r.StatusCode = http.StatusGone }},
 			{name: "unpublished", mutate: func(r *GenerationResponse) { r.Published = false }},
 			{name: "reset", mutate: func(r *GenerationResponse) { r.Reset = true }},
 			{name: "mismatched key", mutate: func(r *GenerationResponse) { r.Key.Path = "/other" }},
