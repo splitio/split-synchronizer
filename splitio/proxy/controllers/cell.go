@@ -161,6 +161,7 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 			abortCellOverloaded(ctx)
 			return
 		}
+		prepareGenerationFlagSets(ctx, pin)
 		key, encoding, cacheable, err := generationKeyForRequest(ctx, pin)
 		if err != nil {
 			ctx.AbortWithStatus(http.StatusBadRequest)
@@ -247,6 +248,35 @@ func finishGenerationWrite(ctx *gin.Context, response caching.GenerationResponse
 	}
 }
 
+func prepareGenerationFlagSets(ctx *gin.Context, pin GenerationPin) {
+	if ctx.FullPath() != "/api/splitChanges" {
+		return
+	}
+	sdkPin, ok := pin.(SDKGenerationPin)
+	if !ok {
+		return
+	}
+	matcher := sdkPin.SDKDependencies().FlagSetMatcher
+	selection := matcher.Sanitize(requestedFlagSets(ctx))
+	ctx.Set(generationFlagSetsContextKey, selection)
+}
+
+func requestedFlagSets(ctx *gin.Context) []string {
+	if raw, ok := ctx.GetQuery("sets"); ok {
+		return strings.Split(raw, ",")
+	}
+	return nil
+}
+
+func effectiveGenerationFlagSets(ctx *gin.Context) ([]string, bool) {
+	value, ok := ctx.Get(generationFlagSetsContextKey)
+	if !ok {
+		return nil, false
+	}
+	selection, ok := value.([]string)
+	return selection, ok
+}
+
 func generationKeyForRequest(ctx *gin.Context, pin GenerationPin) (caching.GenerationKey, string, bool, error) {
 	query, err := url.ParseQuery(ctx.Request.URL.RawQuery)
 	if err != nil {
@@ -263,20 +293,11 @@ func generationKeyForRequest(ctx *gin.Context, pin GenerationPin) (caching.Gener
 	representation := ctx.FullPath()
 	if representation == "/api/splitChanges" {
 		representation += ":" + ctx.DefaultQuery("s", "legacy")
-		if sdkPin, ok := pin.(SDKGenerationPin); ok {
-			var rawSets []string
-			if fq, ok := ctx.GetQuery("sets"); ok {
-				rawSets = strings.Split(fq, ",")
-			}
-			deps := sdkPin.SDKDependencies()
-			selection := deps.FlagSetMatcher.Sanitize(rawSets)
-			ctx.Set(generationFlagSetsContextKey, selection)
-			if len(query["sets"]) <= 1 && selection != nil {
-				if len(selection) == 0 {
-					query.Del("sets")
-				} else {
-					query.Set("sets", strings.Join(selection, ","))
-				}
+		if selection, ok := effectiveGenerationFlagSets(ctx); ok && len(query["sets"]) <= 1 && selection != nil {
+			if len(selection) == 0 {
+				query.Del("sets")
+			} else {
+				query.Set("sets", strings.Join(selection, ","))
 			}
 		}
 	}

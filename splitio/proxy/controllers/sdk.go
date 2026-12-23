@@ -146,14 +146,9 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 		rbsince = -1
 	}
 
-	var rawSets []string
-	if fq, ok := ctx.GetQuery("sets"); ok {
-		rawSets = strings.Split(fq, ",")
-	}
-	var sets []string
-	if selection, ok := ctx.Get(generationFlagSetsContextKey); ok {
-		sets = selection.([]string)
-	} else {
+	rawSets := requestedFlagSets(ctx)
+	sets, ok := effectiveGenerationFlagSets(ctx)
+	if !ok {
 		sets = scoped.fsmatcher.Sanitize(rawSets)
 	}
 	if !slices.Equal(sets, rawSets) {

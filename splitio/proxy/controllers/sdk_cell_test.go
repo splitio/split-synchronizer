@@ -27,23 +27,24 @@ import (
 )
 
 type testCellRuntime struct {
-	mu                  sync.Mutex
-	identity            caching.GenerationIdentity
-	cursors             caching.CursorBounds
-	deps                SDKDependencies
-	pins                []caching.GenerationIdentity
-	releases            int
-	inserts             int
-	reads               atomic.Int32
-	onRead              func()
-	onPin               func()
-	insertErr           error
-	releaseErr          error
-	insertSkipsCallback bool
-	baseOnly            bool
-	controller          *SdkServerController
-	admission           *middleware.CellAdmission
-	insertBytes         []int64
+	mu                         sync.Mutex
+	identity                   caching.GenerationIdentity
+	cursors                    caching.CursorBounds
+	deps                       SDKDependencies
+	pins                       []caching.GenerationIdentity
+	releases                   int
+	inserts                    int
+	reads                      atomic.Int32
+	onRead                     func()
+	onPin                      func()
+	insertErr                  error
+	releaseErr                 error
+	insertSkipsCallback        bool
+	baseOnly                   bool
+	invalidGenerationSelection bool
+	controller                 *SdkServerController
+	admission                  *middleware.CellAdmission
+	insertBytes                []int64
 }
 
 type testGenerationPin struct {
@@ -281,6 +282,9 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 	})
 	api.Use(CacheGenerationResponses(cache, coalescer, logger))
 	api.Use(func(ctx *gin.Context) {
+		if configured := runtimes["cell-a"]; configured != nil && configured.invalidGenerationSelection {
+			ctx.Set(generationFlagSetsContextKey, "invalid")
+		}
 		if value, ok := ctx.Get(generationKeyContextKey); ok {
 			observer.recordKey(value.(caching.GenerationKey))
 		}
@@ -426,6 +430,19 @@ func TestSDKHandlersPinResolvedGeneration(t *testing.T) {
 }
 
 func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testing.T) {
+	t.Run("invalid effective selection falls back to pinned matcher", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		runtime.invalidGenerationSelection = true
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Equal(t, int32(1), runtime.reads.Load())
+		pins, releases, _ := runtime.counts()
+		require.Equal(t, 1, pins)
+		require.Equal(t, 1, releases)
+	})
+
 	t.Run("retired insertion serves the pinned response uncached", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
 		runtime.insertErr = ErrStaleGenerationInsertion
