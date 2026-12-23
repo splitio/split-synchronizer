@@ -27,11 +27,10 @@ func recoveryRequest() caching.RequestIdentity {
 	}
 }
 
-func recoveryResponse(t *testing.T, pin GenerationPin, request caching.RequestIdentity, body string) caching.GenerationResponse {
-	t.Helper()
+func recoveryResponse(pin GenerationPin, request caching.RequestIdentity, body string) (caching.GenerationResponse, error) {
 	key, err := caching.NewGenerationKey(pin.Identity(), request)
 	if err != nil {
-		t.Fatal(err)
+		return caching.GenerationResponse{}, err
 	}
 	return caching.GenerationResponse{
 		Key:          key,
@@ -42,7 +41,7 @@ func recoveryResponse(t *testing.T, pin GenerationPin, request caching.RequestId
 		Successful:   true,
 		Equivalent:   true,
 		Published:    true,
-	}
+	}, nil
 }
 
 func newRecoveryCache(t *testing.T) (*caching.GenerationCache, *caching.Coalescer) {
@@ -75,7 +74,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 			calls.Add(1)
 			close(started)
 			<-release
-			return recoveryResponse(t, pinA, request, "cell-a-old"), nil
+			return recoveryResponse(pinA, request, "cell-a-old")
 		}
 		type result struct {
 			response caching.GenerationResponse
@@ -97,7 +96,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 		otherResult := make(chan result, 1)
 		go func() {
 			response, err := RecoverOldSince(context.Background(), cache, coalescer, pinB, request, ResetOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
-				return recoveryResponse(t, pinB, request, "cell-b-old"), nil
+				return recoveryResponse(pinB, request, "cell-b-old")
 			})
 			otherResult <- result{response: response, err: err}
 		}()
@@ -149,7 +148,10 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 				cache, coalescer := newRecoveryCache(t)
 				request := recoveryRequest()
 				response, err := RecoverOldSince(context.Background(), cache, coalescer, pin, request, ResetOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
-					candidate := recoveryResponse(t, pin, request, "must not escape")
+					candidate, err := recoveryResponse(pin, request, "must not escape")
+					if err != nil {
+						return caching.GenerationResponse{}, err
+					}
 					tc.mutate(&candidate)
 					return candidate, nil
 				})
@@ -179,7 +181,8 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 				defer pin.Release()
 				cache, coalescer := newRecoveryCache(t)
 				request := recoveryRequest()
-				candidate := recoveryResponse(t, pin, request, "newer")
+				candidate, err := recoveryResponse(pin, request, "newer")
+				require.NoError(t, err)
 				candidate.Key.Generation++
 				started := make(chan struct{})
 				release := make(chan struct{})
@@ -242,7 +245,10 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 		cache, coalescer := newRecoveryCache(t)
 		request := recoveryRequest()
 		if _, err := RecoverOldSince(context.Background(), cache, coalescer, pin, request, FailClosedOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
-			response := recoveryResponse(t, pin, request, "newer")
+			response, err := recoveryResponse(pin, request, "newer")
+			if err != nil {
+				return caching.GenerationResponse{}, err
+			}
 			response.Key.Generation++
 			return response, nil
 		}); !errors.Is(err, ErrRecoveryGenerationMismatch) {
@@ -272,7 +278,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 				defer wg.Done()
 				response, err := RecoverOldSince(context.Background(), cache, coalescer, pin, request, ResetOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
 					calls.Add(1)
-					return recoveryResponse(t, pin, request, "healthy-old"), nil
+					return recoveryResponse(pin, request, "healthy-old")
 				})
 				responses <- response
 				errs <- err
@@ -319,7 +325,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 			calls.Add(1)
 			close(started)
 			<-release
-			return recoveryResponse(t, pin, request, "old-equivalent"), nil
+			return recoveryResponse(pin, request, "old-equivalent")
 		}
 		go func() {
 			response, err := RecoverOldSince(context.Background(), cache, coalescer, pin, request, ResetOnMismatch, loader)
@@ -386,7 +392,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 				defer wg.Done()
 				response, err := RecoverOldSince(context.Background(), cache, coalescer, pin, request, ResetOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
 					calls.Add(1)
-					return recoveryResponse(t, pin, request, "healthy-after-panic"), nil
+					return recoveryResponse(pin, request, "healthy-after-panic")
 				})
 				responses <- response
 				errs <- err
@@ -440,7 +446,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 		go func() {
 			_, err := RecoverOldSince(waiterCtx, cache, coalescer, pin, request, ResetOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
 				calls.Add(1)
-				return recoveryResponse(t, pin, request, "unexpected-old-promotion"), nil
+				return recoveryResponse(pin, request, "unexpected-old-promotion")
 			})
 			waiterDone <- err
 		}()
@@ -458,7 +464,7 @@ func TestOldSinceRecoveryCollapsesPerCell(t *testing.T) {
 		}
 		response, err := RecoverOldSince(context.Background(), cache, coalescer, pin, request, ResetOnMismatch, func(context.Context) (caching.GenerationResponse, error) {
 			calls.Add(1)
-			return recoveryResponse(t, pin, request, "fresh-old-leader"), nil
+			return recoveryResponse(pin, request, "fresh-old-leader")
 		})
 		if err != nil || response.Reset || string(response.Body) != "fresh-old-leader" || calls.Load() != 2 {
 			t.Fatalf("fresh request inherited cancelled old flight: %#v, %v, calls %d", response, err, calls.Load())
@@ -491,7 +497,10 @@ func TestOldPinResetUsesNewAdmissionPinAndFlight(t *testing.T) {
 		oldCalls.Add(1)
 		close(started)
 		<-release
-		response := recoveryResponse(t, oldPin, request, "old-payload")
+		response, err := recoveryResponse(oldPin, request, "old-payload")
+		if err != nil {
+			return caching.GenerationResponse{}, err
+		}
 		response.Reset = true
 		return response, nil
 	}

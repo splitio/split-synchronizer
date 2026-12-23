@@ -754,15 +754,19 @@ func TestRequestResyncRepairsSkippedEntityOnSameWriter(t *testing.T) {
 // must be a deliberate decision, so this test fails on it.
 func TestFingerprintMissingMidRunRecreatedByNextWrite(t *testing.T) {
 	e := newScriptEnv(t)
-	w, _ := newRealWriter(t, e, wtOptions())
+	client := &ftPurgeReadCounter{Client: e.client, purgeLastKey: e.keys.Unprefixed().PurgeLast()}
+	w, err := NewWriter(client, e.keys, wtFingerprint, wtOptions(), &wtLogger{})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
 	src := newSegDoneSource(&wtSource{flags: wtFlags("f1"), flagsCn: 1})
 	if err := w.Start(src); err != nil {
 		t.Fatal(err)
 	}
 	src.wait(t)
 	wtWaitUntil(t, "the startup resync", func() bool { return w.Status().PendingChanges == 0 })
+	wtWaitUntil(t, "the startup purge", func() bool { return client.reads.Load() >= 2 })
 
-	_, err := e.client.Del(e.keys.MetaUnprefixed())
+	_, err = e.client.Del(e.keys.MetaUnprefixed())
 	require.NoError(t, err)
 	e.seedLease(testOwner, testToken)
 	w.PutFlags([]dtos.SplitDTO{wtFlag("f2", 2, "ACTIVE")}, nil, 2)

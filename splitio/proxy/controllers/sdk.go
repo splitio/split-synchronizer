@@ -94,14 +94,14 @@ func (c *SdkServerController) Register(router gin.IRouter) {
 }
 
 func (c *SdkServerController) Memberships(ctx *gin.Context) {
-	c, ok := c.forRequest(ctx)
+	scoped, ok := c.forRequest(ctx)
 	if !ok {
 		return
 	}
 	key := ctx.Param("key")
-	segmentList, err := c.proxySegmentStorage.SegmentsFor(key)
+	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		c.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
+		scoped.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -111,7 +111,7 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 		mySegments = append(mySegments, dtos.Segment{Name: segmentName})
 	}
 
-	lsList := c.largeSegmentStorage.LargeSegmentsForUser(key)
+	lsList := scoped.largeSegmentStorage.LargeSegmentsForUser(key)
 	myLargeSegments := make([]dtos.Segment, 0, len(lsList))
 	for _, name := range lsList {
 		myLargeSegments = append(myLargeSegments, dtos.Segment{Name: name})
@@ -132,7 +132,7 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 
 // SplitChanges Returns a diff containing changes in feature flags from a certain point in time until now.
 func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
-	c, ok := c.forRequest(ctx)
+	scoped, ok := c.forRequest(ctx)
 	if !ok {
 		return
 	}
@@ -150,16 +150,16 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 	if fq, ok := ctx.GetQuery("sets"); ok {
 		rawSets = strings.Split(fq, ",")
 	}
-	sets := c.fsmatcher.Sanitize(rawSets)
+	sets := scoped.fsmatcher.Sanitize(rawSets)
 	if !slices.Equal(sets, rawSets) {
-		c.logger.Warning(fmt.Sprintf("SDK [%s] is sending flagsets unordered or with duplicates.", ctx.Request.Header.Get("SplitSDKVersion")))
+		scoped.logger.Warning(fmt.Sprintf("SDK [%s] is sending flagsets unordered or with duplicates.", ctx.Request.Header.Get("SplitSDKVersion")))
 	}
 
-	c.logger.Debug(fmt.Sprintf("SDK Fetches Feature Flags Since: %d, RBSince: %d", since, rbsince))
+	scoped.logger.Debug(fmt.Sprintf("SDK Fetches Feature Flags Since: %d, RBSince: %d", since, rbsince))
 
-	rules, err := c.fetchRulesSince(since, rbsince, sets)
+	rules, err := scoped.fetchRulesSince(since, rbsince, sets)
 	if err != nil {
-		c.logger.Error("error fetching splitChanges payload from storage: ", err)
+		scoped.logger.Error("error fetching splitChanges payload from storage: ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -167,12 +167,12 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 	sParam, _ := ctx.GetQuery("s")
 	spec, err := specs.ParseAndValidate(sParam)
 	if err != nil {
-		c.logger.Error(fmt.Sprintf("error parsing spec version: %s.", err))
+		scoped.logger.Error(fmt.Sprintf("error parsing spec version: %s.", err))
 		ctx.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
 		return
 	}
 
-	rules.FeatureFlags.Splits = c.patchUnsupportedMatchers(rules.FeatureFlags.Splits, spec)
+	rules.FeatureFlags.Splits = scoped.patchUnsupportedMatchers(rules.FeatureFlags.Splits, spec)
 
 	if spec == specs.FLAG_V1_3 {
 		ctx.JSON(http.StatusOK, rules)
@@ -191,7 +191,7 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 
 // SegmentChanges Returns a diff containing changes in feature flags from a certain point in time until now.
 func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
-	c, ok := c.forRequest(ctx)
+	scoped, ok := c.forRequest(ctx)
 	if !ok {
 		return
 	}
@@ -201,16 +201,16 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 	}
 
 	segmentName := ctx.Param("name")
-	c.logger.Debug(fmt.Sprintf("SDK Fetches Segment: %s Since: %d", segmentName, since))
-	payload, err := c.proxySegmentStorage.ChangesSince(segmentName, since)
+	scoped.logger.Debug(fmt.Sprintf("SDK Fetches Segment: %s Since: %d", segmentName, since))
+	payload, err := scoped.proxySegmentStorage.ChangesSince(segmentName, since)
 	if err != nil {
 		if errors.Is(err, storage.ErrSegmentNotFound) {
-			c.logger.Error("the following segment was requested and is not present: ", segmentName)
+			scoped.logger.Error("the following segment was requested and is not present: ", segmentName)
 			ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 			return
 		}
 
-		c.logger.Error("error fetching segmentChanges payload from storage: ", err)
+		scoped.logger.Error("error fetching segmentChanges payload from storage: ", err)
 		ctx.JSON(http.StatusInternalServerError, nil)
 		return
 	}
@@ -222,14 +222,14 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 
 // MySegments Returns a diff containing changes in feature flags from a certain point in time until now.
 func (c *SdkServerController) MySegments(ctx *gin.Context) {
-	c, ok := c.forRequest(ctx)
+	scoped, ok := c.forRequest(ctx)
 	if !ok {
 		return
 	}
 	key := ctx.Param("key")
-	segmentList, err := c.proxySegmentStorage.SegmentsFor(key)
+	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		c.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
+		scoped.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 	}
 

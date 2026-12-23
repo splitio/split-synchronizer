@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -458,29 +457,29 @@ func (c *GenerationCache) commit(key GenerationKey, response GenerationResponse,
 		}
 		victims := make([]*generationEntry, 0, 1)
 		excluded := make(map[GenerationKey]struct{})
-		cellBytes := maps.Clone(c.cellByte)
+		cellDeltas := make(map[string]int64)
 		totalBytes := c.bytes
 		entries := len(c.entries)
 		discard := func(entry *generationEntry) {
 			victims = append(victims, entry)
 			excluded[entry.key] = struct{}{}
 			entrySize := RetainedGenerationResponseSize(entry.response)
-			cellBytes[entry.key.Cell] -= entrySize
+			cellDeltas[entry.key.Cell] += entrySize
 			totalBytes -= entrySize
 			entries--
 		}
 		if existing, ok := c.entries[key]; ok {
 			discard(existing)
 		}
-		for size > c.limits.MaxCellBytes-cellBytes[key.Cell] {
-			victim := c.victimLocked(key.Cell, excluded, cellBytes)
+		for size > c.limits.MaxCellBytes-(c.cellByte[key.Cell]-cellDeltas[key.Cell]) {
+			victim := c.victimLocked(key.Cell, excluded, cellDeltas)
 			if victim == nil {
 				return nil, false
 			}
 			discard(victim)
 		}
 		for size > c.limits.MaxBytes-totalBytes || entries+1 > c.limits.MaxEntries {
-			victim := c.victimLocked("", excluded, cellBytes)
+			victim := c.victimLocked("", excluded, cellDeltas)
 			if victim == nil {
 				return nil, false
 			}
@@ -526,7 +525,7 @@ func (c *GenerationCache) finishInsertion() {
 	}
 }
 
-func (c *GenerationCache) victimLocked(cell string, excluded map[GenerationKey]struct{}, cellBytes map[string]int64) *generationEntry {
+func (c *GenerationCache) victimLocked(cell string, excluded map[GenerationKey]struct{}, cellDeltas map[string]int64) *generationEntry {
 	var oldest *generationEntry
 	var superseded *generationEntry
 	for _, entry := range c.entries {
@@ -545,7 +544,7 @@ func (c *GenerationCache) victimLocked(cell string, excluded map[GenerationKey]s
 			}
 			continue
 		}
-		if cell == "" && cellBytes[entry.key.Cell]-RetainedGenerationResponseSize(entry.response) < c.limits.ReservedCellBytes {
+		if cell == "" && c.cellByte[entry.key.Cell]-cellDeltas[entry.key.Cell]-RetainedGenerationResponseSize(entry.response) < c.limits.ReservedCellBytes {
 			continue
 		}
 		if oldest == nil || entry.sequence < oldest.sequence {

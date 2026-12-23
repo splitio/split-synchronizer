@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"strings"
@@ -9,11 +10,11 @@ import (
 )
 
 var (
-	// ErrMalformedCredentialSelector reports a missing or malformed single Bearer selector.
+	// ErrMalformedCredentialSelector reports a missing or malformed single Bearer selector in beacon admission.
 	ErrMalformedCredentialSelector = errors.New("malformed credential selector")
-	// ErrConflictingCredentialSelector reports duplicate, conflicting or mismatched selectors.
+	// ErrConflictingCredentialSelector reports duplicate, conflicting or mismatched selectors in beacon admission.
 	ErrConflictingCredentialSelector = errors.New("conflicting credential selectors")
-	// ErrCellUninitialized reports that the exact resolved cell has no initialized runtime.
+	// ErrCellUninitialized reports that a beacon's exact resolved cell has no initialized runtime.
 	ErrCellUninitialized = errors.New("resolved cell is uninitialized")
 )
 
@@ -27,13 +28,20 @@ type CellLookup func(reference string) (any, bool)
 
 // RequestResolver performs credential resolution before any cell runtime or data access.
 type RequestResolver struct {
-	registry *CredentialRegistry
+	bindings map[[sha256.Size]byte]CredentialResolution
 	lookup   CellLookup
 }
 
 // NewRequestResolver constructs an exact credential and cell resolver.
 func NewRequestResolver(registry *CredentialRegistry, lookup CellLookup) *RequestResolver {
-	return &RequestResolver{registry: registry, lookup: lookup}
+	resolver := &RequestResolver{lookup: lookup}
+	if registry != nil {
+		resolver.bindings = make(map[[sha256.Size]byte]CredentialResolution, len(registry.bindings))
+		for credential, resolution := range registry.bindings {
+			resolver.bindings[sha256.Sum256([]byte(credential))] = resolution
+		}
+	}
+	return resolver
 }
 
 // ResolveCredentials authenticates one Bearer credential and optionally enforces a route scope.
@@ -65,17 +73,10 @@ func (r *RequestResolver) ResolveCredentials(scope string) gin.HandlerFunc {
 }
 
 func (r *RequestResolver) authorize(credential, scope string) (CredentialResolution, error) {
-	if r.registry == nil {
+	if r.bindings == nil {
 		return CredentialResolution{}, ErrUnknownCredential
 	}
-	var resolved CredentialResolution
-	found := false
-	for configured, candidate := range r.registry.bindings {
-		if credentialsEqual(configured, credential) {
-			resolved = candidate
-			found = true
-		}
-	}
+	resolved, found := r.bindings[sha256.Sum256([]byte(credential))]
 	if !found {
 		return CredentialResolution{}, ErrUnknownCredential
 	}

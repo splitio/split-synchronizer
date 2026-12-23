@@ -128,6 +128,8 @@ func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedC
 	api.Use(controllers.PinResolvedGeneration(logging.NewLogger(nil)))
 	api.Use(controllers.CacheGenerationResponses(cache, coalescer, logging.NewLogger(nil)))
 	controller.Register(api)
+	// This terminal handler runs after the production middleware chain, so goneReads and unchanged cache entries
+	// verify that real cache middleware neither coalesces nor retains non-cacheable 410 responses.
 	api.GET("/testGone", func(ctx *gin.Context) {
 		if _, err := segments.ChangesSince("gone", int64(-1)); errors.Is(err, proxystorage.ErrSegmentNotFound) {
 			ctx.Status(http.StatusGone)
@@ -433,6 +435,30 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 		}
 		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
 			t.Fatalf("charge refusal leaked flight state: %#v", stats)
+		}
+	})
+
+	t.Run("charge panic preserves its cause and releases the flight", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		panicValue := errors.New("charge callback panic")
+		require.PanicsWithValue(t, panicValue, func() {
+			_, _ = coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				return cacheableGenerationResponse(key, "panic"), nil
+			}, func(int64) error {
+				panic(panicValue)
+			})
+		})
+		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("charge panic leaked flight state: %#v", stats)
+		}
+		response, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+			return cacheableGenerationResponse(key, "recovered"), nil
+		})
+		require.NoError(t, err)
+		if string(response.Body) != "recovered" {
+			t.Fatalf("subsequent flight response = %q", response.Body)
 		}
 	})
 

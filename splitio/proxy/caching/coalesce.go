@@ -151,9 +151,12 @@ func (c *Coalescer) waitOnFlight(ctx context.Context, key GenerationKey, flight 
 }
 
 func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight *generationFlight, fn func(context.Context) (GenerationResponse, error), charge func(int64) error) (GenerationResponse, error) {
+	finished := false
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			c.finish(key, flight, GenerationResponse{}, nil, true)
+			if !finished {
+				c.finish(key, flight, GenerationResponse{}, nil, true)
+			}
 			panic(recovered)
 		}
 	}()
@@ -164,9 +167,11 @@ func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight
 			err = ctx.Err()
 		}
 		c.finish(key, flight, GenerationResponse{}, nil, true)
+		finished = true
 		return GenerationResponse{}, err
 	}
 	c.finish(key, flight, response, err, false)
+	finished = true
 	cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
 	if chargeErr != nil {
 		return GenerationResponse{}, chargeErr

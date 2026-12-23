@@ -709,9 +709,17 @@ func TestChargedInsertionRefusalKeepsPinnedResponseServable(t *testing.T) {
 			api.Use(PinResolvedGeneration(logging.NewLogger(nil)))
 			api.GET("/splitChanges", func(ctx *gin.Context) {
 				permit, ok := middleware.CellPermitFromContext(ctx)
-				require.True(t, ok)
+				if !ok {
+					t.Error("cell permit missing from request context")
+					ctx.AbortWithStatus(http.StatusInternalServerError)
+					return
+				}
 				pin, ok := GenerationPinFromContext(ctx)
-				require.True(t, ok)
+				if !ok {
+					t.Error("generation pin missing from request context")
+					ctx.AbortWithStatus(http.StatusInternalServerError)
+					return
+				}
 				retained, insertErr = insertGenerationResponseCharged(pin, cache, key, response, func(size int64) error {
 					if err := permit.Charge(size); err != nil {
 						return err
@@ -1026,7 +1034,11 @@ func TestChargedCacheAndFlightResponses(t *testing.T) {
 			fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
 			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
 		}()
-		<-storageStarted
+		select {
+		case <-storageStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not reach its storage read")
+		}
 		go func() {
 			writer := httptest.NewRecorder()
 			fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
@@ -1199,7 +1211,7 @@ func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {
 	permitB.Release()
 	permitB2.Release()
 	var wg sync.WaitGroup
-	errors := make(chan int, 4)
+	statuses := make(chan int, 4)
 	for i := 0; i < 4; i++ {
 		credential := "sdk-a"
 		if i%2 == 1 {
@@ -1211,13 +1223,13 @@ func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {
 			response := httptest.NewRecorder()
 			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", credential))
 			if response.Code != http.StatusOK {
-				errors <- response.Code
+				statuses <- response.Code
 			}
 		}()
 	}
 	wg.Wait()
-	close(errors)
-	for status := range errors {
+	close(statuses)
+	for status := range statuses {
 		t.Errorf("request after stress removal status = %d", status)
 	}
 	for _, cell := range []string{"cell-a", "cell-b"} {

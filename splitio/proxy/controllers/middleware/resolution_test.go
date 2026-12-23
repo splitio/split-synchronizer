@@ -103,8 +103,8 @@ func TestRequestCredentialFailureMatrix(t *testing.T) {
 					if lookups.Load() != tc.wantLookups {
 						t.Fatalf("cell lookups = %d, want %d", lookups.Load(), tc.wantLookups)
 					}
-					if response.Code == http.StatusServiceUnavailable && response.Body.Len() != 0 {
-						t.Fatalf("uninitialized response exposed a cell payload: %q", response.Body.String())
+					if response.Body.Len() != 0 {
+						t.Fatalf("rejected response exposed a payload: %q", response.Body.String())
 					}
 				})
 			}
@@ -139,5 +139,46 @@ func forbiddenCredential(scope string) string {
 }
 
 func TestConflictingCredentialSelectorExactStatus(t *testing.T) {
-	t.Skip("OI10: API-owner exact conflicting-credential-selector HTTP status unavailable")
+	gin.SetMode(gin.TestMode)
+	registry, err := NewCredentialRegistry([]proxyconf.CredentialBinding{
+		{Credential: "all-secret", CellReference: "cell-a", Scopes: proxyconf.ValidRouteScopes()},
+		{Credential: "other-secret", CellReference: "cell-b", Scopes: proxyconf.ValidRouteScopes()},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		credentials []string
+	}{
+		{name: "duplicate selectors", credentials: []string{"all-secret", "all-secret"}},
+		{name: "conflicting selectors", credentials: []string{"all-secret", "unknown-secret"}},
+		{name: "mismatched cell selectors", credentials: []string{"all-secret", "other-secret"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dataAccess atomic.Int32
+			var lookups atomic.Int32
+			resolver := NewRequestResolver(registry, func(reference string) (any, bool) {
+				lookups.Add(1)
+				return reference, true
+			})
+			router := gin.New()
+			router.GET("/api/splitChanges", resolver.ResolveCredentials(proxyconf.ScopeSDK), resolver.BindResolvedCell(), func(ctx *gin.Context) {
+				dataAccess.Add(1)
+				ctx.Status(http.StatusNoContent)
+			})
+			request := httptest.NewRequest(http.MethodGet, "/api/splitChanges", nil)
+			for _, credential := range tc.credentials {
+				request.Header.Add("Authorization", "Bearer "+credential)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusUnauthorized || response.Body.Len() != 0 {
+				t.Fatalf("rejected response = %d, body %q; want empty 401", response.Code, response.Body.String())
+			}
+			if dataAccess.Load() != 0 || lookups.Load() != 0 {
+				t.Fatalf("rejected request accessed data or cell state: data %d, lookups %d", dataAccess.Load(), lookups.Load())
+			}
+		})
+	}
 }
