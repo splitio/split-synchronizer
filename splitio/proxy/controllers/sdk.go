@@ -150,7 +150,12 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 	if fq, ok := ctx.GetQuery("sets"); ok {
 		rawSets = strings.Split(fq, ",")
 	}
-	sets := scoped.fsmatcher.Sanitize(rawSets)
+	var sets []string
+	if selection, ok := ctx.Get(generationFlagSetsContextKey); ok {
+		sets = selection.([]string)
+	} else {
+		sets = scoped.fsmatcher.Sanitize(rawSets)
+	}
 	if !slices.Equal(sets, rawSets) {
 		scoped.logger.Warning(fmt.Sprintf("SDK [%s] is sending flagsets unordered or with duplicates.", ctx.Request.Header.Get("SplitSDKVersion")))
 	}

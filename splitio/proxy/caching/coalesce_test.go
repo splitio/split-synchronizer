@@ -26,12 +26,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// cancellationOnCompletionContext forces the flight-completion select branch while Err models cancellation immediately afterward.
+type cancellationOnCompletionContext struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *cancellationOnCompletionContext) Done() <-chan struct{} { return nil }
+func (c *cancellationOnCompletionContext) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
 type mountedCellRuntime struct {
 	identity      GenerationIdentity
 	deps          controllers.SDKDependencies
 	reads         atomic.Int32
 	failedReads   atomic.Int32
 	negativeReads atomic.Int32
+	beforeRead    func()
 	pins          atomic.Int32
 	releases      atomic.Int32
 }
@@ -76,7 +91,12 @@ func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedC
 	splits := &psmocks.ProxySplitStorageMock{}
 	splits.On("ChangesSince", int64(-1), mock.Anything).
 		Return(&dtos.SplitChangesDTO{Since: -1, Till: 1, Splits: []dtos.SplitDTO{}}, nil).
-		Run(func(mock.Arguments) { runtime.reads.Add(1) })
+		Run(func(mock.Arguments) {
+			runtime.reads.Add(1)
+			if runtime.beforeRead != nil {
+				runtime.beforeRead()
+			}
+		})
 	splits.On("ChangesSince", int64(500), mock.Anything).
 		Return(&dtos.SplitChangesDTO{}, errors.New("forced split storage failure")).
 		Run(func(mock.Arguments) { runtime.failedReads.Add(1) })
@@ -446,6 +466,48 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 		}
 	})
 
+	t.Run("cancelled promoted waiter returns before callback", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		leaderStarted := make(chan struct{})
+		leaderResult := make(chan error, 1)
+		go func() {
+			_, err := coalescer.Do(leaderCtx, key, func(ctx context.Context) (GenerationResponse, error) {
+				close(leaderStarted)
+				<-ctx.Done()
+				return GenerationResponse{}, ctx.Err()
+			})
+			leaderResult <- err
+		}()
+		<-leaderStarted
+
+		waiterCtx := &cancellationOnCompletionContext{Context: context.Background()}
+		var waiterCalls atomic.Int32
+		waiterResult := make(chan error, 1)
+		go func() {
+			_, err := coalescer.Do(waiterCtx, key, func(context.Context) (GenerationResponse, error) {
+				waiterCalls.Add(1)
+				return cacheableGenerationResponse(key, "unexpected promotion"), nil
+			})
+			waiterResult <- err
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		waiterCtx.cancelled.Store(true)
+		cancelLeader()
+		require.ErrorIs(t, <-leaderResult, context.Canceled)
+		require.ErrorIs(t, <-waiterResult, context.Canceled)
+		require.Zero(t, waiterCalls.Load(), "cancelled promoted waiter invoked its callback")
+		require.Equal(t, CoalescerStats{}, coalescer.Stats())
+
+		response, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+			return cacheableGenerationResponse(key, "healthy"), nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "healthy", string(response.Body))
+	})
+
 	t.Run("leader cancellation promotes exactly one healthy waiter", func(t *testing.T) {
 		coalescer, _ := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 2})
 		key := testGenerationKey(t)
@@ -628,6 +690,87 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
 			t.Fatalf("waiter cancellation leaked flights: %#v", stats)
 		}
+	})
+
+	t.Run("strict supported-set cache aliases", func(t *testing.T) {
+		fixture := newMountedCacheFixture(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		fixture.runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a", "c"})
+		targets := []string{
+			"/api/splitChanges?since=-1&sets=c,unsupported1,a",
+			"/api/splitChanges?since=-1&sets=a,c,unsupported2",
+			"/api/splitChanges?since=-1&sets=a,c",
+		}
+		responses := make([]*httptest.ResponseRecorder, 0, len(targets))
+		for _, target := range targets {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, mountedRequest(target))
+			require.Equal(t, http.StatusOK, response.Code)
+			responses = append(responses, response)
+		}
+		for _, response := range responses[1:] {
+			require.Equal(t, responses[0].Body.String(), response.Body.String())
+		}
+		require.Equal(t, int32(1), fixture.runtime.reads.Load())
+		require.Equal(t, 1, fixture.cache.Stats().Entries)
+	})
+
+	t.Run("strict all-unsupported cache aliases", func(t *testing.T) {
+		fixture := newMountedCacheFixture(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		fixture.runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a", "c"})
+		targets := []string{
+			"/api/splitChanges?since=-1&sets=unsupported1",
+			"/api/splitChanges?since=-1&sets=unsupported2",
+			"/api/splitChanges?since=-1",
+		}
+		responses := make([]*httptest.ResponseRecorder, 0, len(targets))
+		for _, target := range targets {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, mountedRequest(target))
+			require.Equal(t, http.StatusOK, response.Code)
+			responses = append(responses, response)
+		}
+		for _, response := range responses[1:] {
+			require.Equal(t, responses[0].Body.String(), response.Body.String())
+		}
+		require.Equal(t, int32(1), fixture.runtime.reads.Load())
+		require.Equal(t, 1, fixture.cache.Stats().Entries)
+	})
+
+	t.Run("strict aliases share flight", func(t *testing.T) {
+		fixture := newMountedCacheFixture(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		fixture.runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a", "c"})
+		readStarted := make(chan struct{}, 2)
+		releaseRead := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseRead) }) }
+		t.Cleanup(release)
+		fixture.runtime.beforeRead = func() {
+			readStarted <- struct{}{}
+			<-releaseRead
+		}
+		type requestResult struct {
+			response *httptest.ResponseRecorder
+		}
+		results := make(chan requestResult, 2)
+		serve := func(target string) {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, mountedRequest(target))
+			results <- requestResult{response: response}
+		}
+		go serve("/api/splitChanges?since=-1&sets=c,unsupported1,a")
+		require.Eventually(t, func() bool { return len(readStarted) == 1 }, 2*time.Second, time.Millisecond)
+		go serve("/api/splitChanges?since=-1&sets=a,c,unsupported2")
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		release()
+		require.Eventually(t, func() bool { return len(results) == 2 }, 2*time.Second, time.Millisecond)
+		first := <-results
+		second := <-results
+		require.Equal(t, http.StatusOK, first.response.Code)
+		require.Equal(t, http.StatusOK, second.response.Code)
+		require.Equal(t, first.response.Body.String(), second.response.Body.String())
+		require.Equal(t, int32(1), fixture.runtime.reads.Load())
+		require.Equal(t, 1, fixture.cache.Stats().Entries)
+		require.Equal(t, CoalescerStats{}, fixture.coalescer.Stats())
 	})
 
 	t.Run("mounted ME routes preserve aliases encodings and bounds", func(t *testing.T) {

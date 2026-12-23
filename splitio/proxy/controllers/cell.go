@@ -33,8 +33,9 @@ var (
 )
 
 const (
-	generationPinContextKey = "fme22954-" + "generation-pin"
-	generationKeyContextKey = "fme22954-" + "generation-key"
+	generationPinContextKey      = "fme22954-" + "generation-pin"
+	generationKeyContextKey      = "fme22954-" + "generation-key"
+	generationFlagSetsContextKey = "fme22954-" + "generation-flag-sets"
 )
 
 // SDKDependencies is the complete SDK serving view supplied by one pinned generation.
@@ -262,6 +263,22 @@ func generationKeyForRequest(ctx *gin.Context, pin GenerationPin) (caching.Gener
 	representation := ctx.FullPath()
 	if representation == "/api/splitChanges" {
 		representation += ":" + ctx.DefaultQuery("s", "legacy")
+		if sdkPin, ok := pin.(SDKGenerationPin); ok {
+			var rawSets []string
+			if fq, ok := ctx.GetQuery("sets"); ok {
+				rawSets = strings.Split(fq, ",")
+			}
+			deps := sdkPin.SDKDependencies()
+			selection := deps.FlagSetMatcher.Sanitize(rawSets)
+			ctx.Set(generationFlagSetsContextKey, selection)
+			if len(query["sets"]) <= 1 && selection != nil {
+				if len(selection) == 0 {
+					query.Del("sets")
+				} else {
+					query.Set("sets", strings.Join(selection, ","))
+				}
+			}
+		}
 	}
 	key, err := caching.NewGenerationKey(pin.Identity(), caching.RequestIdentity{
 		Route:          ctx.FullPath(),

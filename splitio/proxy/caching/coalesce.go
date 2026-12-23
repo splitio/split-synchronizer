@@ -160,6 +160,11 @@ func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight
 			panic(recovered)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		c.finish(key, flight, GenerationResponse{}, nil, true)
+		finished = true
+		return GenerationResponse{}, err
+	}
 	response, err := fn(ctx)
 	promote := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	if promote {
