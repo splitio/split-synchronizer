@@ -275,7 +275,8 @@ func (s *ProxySegmentStorageImpl) NamesAndCount() map[string]int {
 	return s.nameCountCache.NamesAndCount()
 }
 
-// RestoreStats returns the successful and undecodable records seen by the one preload pass.
+// RestoreStats returns the successful and undecodable records seen by the one preload pass. Both are RestoreUnreadable
+// when the segment collection could not be read at all.
 func (s *ProxySegmentStorageImpl) RestoreStats() (count, skipped int) {
 	return s.restoreCount, s.restoreSkips
 }
@@ -294,7 +295,7 @@ func populateCachesFromDisk(
 			return 0, 0
 		}
 		logger.Error("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
-		return -1, -1
+		return RestoreUnreadable, RestoreUnreadable
 	}
 
 	for idx := range all {

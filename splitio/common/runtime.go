@@ -47,7 +47,6 @@ type RuntimeImpl struct {
 	shutdownStarted    bool
 	shutdownTransition stdsync.Once
 	shutdownOnce       stdsync.Once
-	shutdownAnnounce   stdsync.Once
 }
 
 // NewRuntime constructs a RuntimeImpl object
@@ -130,10 +129,13 @@ func (r *RuntimeImpl) Uptime() time.Duration {
 
 // Shutdown stops sends a SIGTERM to the current process
 func (r *RuntimeImpl) Shutdown() {
-	// A stalled hook must not hide that a shutdown was received, so announce it before waiting on the hook.
-	r.shutdownAnnounce.Do(func() { r.logger.Info(" * Shutdown requested, waiting for in-flight startup work to stop") })
-	r.beginShutdown()
+	// One once-boundary owns the whole sequence, so the order is decided in one place: announce, hook, cleanup.
+	// Later callers wait here until it finishes. shutdownTransition remains only for a hook installed after the
+	// sequence has started (SetShutdownHook).
 	r.shutdownOnce.Do(func() {
+		// Announced first so a stalled hook cannot hide that a shutdown was received.
+		r.logger.Info(" * Shutdown requested")
+		r.beginShutdown()
 		r.logger.Info("\n\n * Starting graceful shutdown")
 		r.logger.Info(" * Waiting goroutines stop")
 		if r.slackWriter != nil {

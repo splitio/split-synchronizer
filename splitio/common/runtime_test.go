@@ -127,7 +127,8 @@ func (l *announceLogger) has(text string) int {
 	return n
 }
 
-// A stalled hook must not hide that a shutdown was received, and repeated callers announce it only once.
+// A stalled hook must not hide that a shutdown was received, and a repeated caller must not announce again or start
+// cleanup while the first caller is still inside the hook.
 func TestShutdownIsAnnouncedBeforeAStalledHookFinishes(t *testing.T) {
 	log := &announceLogger{LoggerInterface: logging.NewLogger(nil)}
 	r := &RuntimeImpl{proxy: true, logger: log}
@@ -137,9 +138,19 @@ func TestShutdownIsAnnouncedBeforeAStalledHookFinishes(t *testing.T) {
 
 	go r.Shutdown()
 	<-entered
-	go r.Shutdown()
+	secondReturned := make(chan struct{})
+	go func() { r.Shutdown(); close(secondReturned) }()
 
 	require.Eventually(t, func() bool { return log.has("Shutdown requested") == 1 }, 2*time.Second, 10*time.Millisecond)
-	assert.Zero(t, log.has("Starting graceful shutdown"), "cleanup logging waits for the hook")
+	// The second caller is parked on the once-boundary: give it time to misbehave, then check it did not.
+	require.Never(t, func() bool {
+		select {
+		case <-secondReturned:
+			return true
+		default:
+		}
+		return log.has("Shutdown requested") > 1 || log.has("Starting graceful shutdown") > 0
+	}, 200*time.Millisecond, 10*time.Millisecond, "a repeated caller must wait and must not announce or clean up early")
 	// The hook stays blocked on purpose: releasing it would run the cleanup body against nil collaborators.
+	_ = release
 }

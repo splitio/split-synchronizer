@@ -75,7 +75,7 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 	}
 }
 
-// RestoreCount returns active rule-based segments accepted during preload, or -1 when unreadable.
+// RestoreCount returns active rule-based segments accepted during preload, or RestoreUnreadable when unreadable.
 func (p *ProxyRuleBasedSegmentsStorageImpl) RestoreCount() int { return p.restoreCount }
 
 func (p *ProxyRuleBasedSegmentsStorageImpl) sinceIsTooOld(since int64) bool {
@@ -101,7 +101,7 @@ func snapshotFromDiskRB(
 			return -1, 0
 		}
 		logger.Error("error parsing rule-based segments from snapshot. No data will be available!: ", err)
-		return -1, -1
+		return -1, RestoreUnreadable
 	}
 
 	var filtered []dtos.RuleBasedSegmentDTO

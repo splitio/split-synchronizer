@@ -249,9 +249,20 @@ type Status struct {
 	// MaxmemoryPolicy is the maxmemory-policy Redis reported at writer start. Empty means unknown: the probe was not
 	// possible (CONFIG blocked, as on ElastiCache) or the client cannot run it. Anything but noeviction can evict the mirror.
 	MaxmemoryPolicy string `json:"maxmemoryPolicy"`
-	// MaxmemoryPolicyState distinguishes a probe that has not run from an attempted but unavailable probe.
+	// MaxmemoryPolicyState is one of MaxmemoryStateNotProbed, MaxmemoryStateUnknown or MaxmemoryStateObserved. It
+	// distinguishes a probe that has not run from an attempted but unavailable probe.
 	MaxmemoryPolicyState string `json:"maxmemoryPolicyState"`
 }
+
+// Values of Status.MaxmemoryPolicyState, part of the public observability payload.
+const (
+	// MaxmemoryStateNotProbed means no writer exists yet, or its probe has not run.
+	MaxmemoryStateNotProbed = "not-probed"
+	// MaxmemoryStateUnknown means a writer exists but the policy could not be read (CONFIG blocked or the probe failed).
+	MaxmemoryStateUnknown = "unknown"
+	// MaxmemoryStateObserved means the policy was read and is in Status.MaxmemoryPolicy.
+	MaxmemoryStateObserved = "observed"
+)
 
 // Options configures a Writer
 type Options struct {
@@ -456,7 +467,7 @@ func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logge
 		signal:      make(chan struct{}, 1),
 		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
-		stats:       Status{Healthy: true, MaxmemoryPolicyState: "not-probed"},
+		stats:       Status{Healthy: true, MaxmemoryPolicyState: MaxmemoryStateNotProbed},
 	}
 	w.wait = w.sleep
 	return w, nil
@@ -511,7 +522,7 @@ func (w *Writer) Start(source Source) error {
 // noeviction logs one Warning, because Redis can then evict mirror keys. It never fails Start.
 func (w *Writer) probeMaxmemoryPolicy() {
 	w.mtx.Lock()
-	w.stats.MaxmemoryPolicyState = "unknown"
+	w.stats.MaxmemoryPolicyState = MaxmemoryStateUnknown
 	w.mtx.Unlock()
 	reader, ok := w.client.(ConfigReader)
 	if !ok {
@@ -525,7 +536,7 @@ func (w *Writer) probeMaxmemoryPolicy() {
 	w.mtx.Lock()
 	w.stats.MaxmemoryPolicy = policy
 	if policy != "" {
-		w.stats.MaxmemoryPolicyState = "observed"
+		w.stats.MaxmemoryPolicyState = MaxmemoryStateObserved
 	}
 	w.mtx.Unlock()
 	if policy != "" && policy != "noeviction" {

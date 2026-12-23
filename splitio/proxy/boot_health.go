@@ -78,6 +78,11 @@ func (s *stopAwareSynchronizer) SyncAll() error {
 
 // stopQuietLogger demotes the manager's "syncAll failed" line to Debug when the only cause is a stop in progress, so a
 // normal SIGTERM does not log an Error. Every other message passes through unchanged.
+//
+// It depends on the text go-split-commons' manager logs: "error performing syncAll operation: <err>", one string
+// argument ending in the error text (synchronizer/manager.go). The manager has no hook for this and SyncAll cannot
+// return nil here, because startBGSync blocks on the manager's status. TestStopQuietLoggerWithTheRealManager drives
+// the real manager, so a change to that line fails a test instead of silently bringing the Error log back.
 type stopQuietLogger struct {
 	logging.LoggerInterface
 }
@@ -120,7 +125,6 @@ func serveProxySDK(api *API, health *proxyHealth, beforeServe func()) (<-chan er
 func serveProxySDKOnListener(api *API, health *proxyHealth, listener net.Listener) <-chan error {
 	result := make(chan error, 1)
 	go func() {
-		defer health.stop()
 		err := api.Serve(&sdkAcceptListener{Listener: listener, health: health})
 		health.stop()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {

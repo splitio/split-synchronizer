@@ -73,7 +73,7 @@ func (c *ProxyObservabilityController) observability(ctx *gin.Context) {
 		status := snapshot.Status
 		status.LastError = redisErrorText(code)
 		if status.MaxmemoryPolicyState == "" {
-			status.MaxmemoryPolicyState = "unknown"
+			status.MaxmemoryPolicyState = redisstate.MaxmemoryStateUnknown
 		}
 		var errorCode *string
 		if code != "" {
@@ -109,8 +109,17 @@ var redisErrorTexts = map[string]string{
 	"role_loop_stopped":    "Redis writer role loop stopped unexpectedly",
 }
 
+// redisErrorUnknownText covers a code that has no entry above, so a newly added errorCode never shows a blank lastError.
+const redisErrorUnknownText = "Redis state error"
+
 func redisErrorText(code string) string {
-	return redisErrorTexts[code]
+	if text, ok := redisErrorTexts[code]; ok {
+		return text
+	}
+	if code != "" {
+		return redisErrorUnknownText
+	}
+	return ""
 }
 
 // NewObservabilityController constructs and returns the appropriate struct dependeing on whether the app is split-proxy or split-sync

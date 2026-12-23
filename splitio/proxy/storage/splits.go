@@ -76,7 +76,11 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 	}
 }
 
-// RestoreCount returns active flags accepted during preload, or -1 when their collection was unreadable.
+// RestoreUnreadable is the restore count reported when a collection could not be read at all. It is not a count: a
+// consumer that sums restore counts or tests for zero must handle it first. Zero means readable and empty.
+const RestoreUnreadable = -1
+
+// RestoreCount returns active flags accepted during preload, or RestoreUnreadable when their collection was unreadable.
 func (p *ProxySplitStorageImpl) RestoreCount() int { return p.restoreCount }
 
 // WithRedisWriter sets the writer that mirrors flag changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
@@ -277,7 +281,7 @@ func snapshotFromDisk(
 			return -1, 0
 		}
 		logger.Error("error parsing feature flags from snapshot. No data will be available!: ", err)
-		return -1, -1
+		return -1, RestoreUnreadable
 	}
 
 	var filtered []dtos.SplitDTO

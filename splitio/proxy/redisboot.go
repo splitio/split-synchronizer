@@ -452,14 +452,16 @@ type bootAdmin struct {
 	logger       logging.LoggerInterface
 	phase        atomic.Value // current boot phase string, written by setPhase and read by the health handler
 	summary      atomic.Value // BootSummary of the boot decision, written by setSummary and read by the health handler
-	handler      atomic.Value // http.Handler, swapped atomically to the normal admin handler
+	handler      atomic.Value // bootHandler, swapped atomically to the normal admin handler
 	health       *proxyHealth
 	redisEnabled bool
 }
 
-// promote swaps in the normal admin handler on the existing socket, without a close/rebind window.
+// bootHandler is the one concrete type stored in bootAdmin.handler. atomic.Value panics when two Store calls use
+// different concrete types, and the boot mux and the promoted admin handler are different types.
 type bootHandler struct{ http.Handler }
 
+// promote swaps in the normal admin handler on the existing socket, without a close/rebind window.
 func (b *bootAdmin) promote(handler http.Handler) {
 	if b != nil {
 		b.handler.Store(bootHandler{Handler: handler})
@@ -517,6 +519,7 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health/liveness", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"live": true})
 	})
 	mux.HandleFunc("GET /health/readiness", func(w http.ResponseWriter, _ *http.Request) {
@@ -526,6 +529,7 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 	})
 	mux.HandleFunc("GET /health/application", appHealth)
 	mux.HandleFunc("GET /health/dependencies", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(hcServices.HealthDto{Status: "degraded", Items: []hcServices.ItemDto{}})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {

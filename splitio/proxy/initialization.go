@@ -364,7 +364,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	/// specified refresh period)
 	before := time.Now()
 	var initialRetry *initialSyncRetry
-	err, initialRetry = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
+	initialRetry, err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
 		bootAdminServer.health.completeInitialSync(func() {
 			bootReport.MarkInitialSyncComplete()
 			liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
@@ -734,10 +734,17 @@ func coldStartBackoff(attempt int) time.Duration {
 	return d
 }
 
-func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) (error, *initialSyncRetry) {
+func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) (*initialSyncRetry, error) {
 	launch := func() { go m.Start() }
-	await := func() bool {
-		status := <-mstatus
+	// await waits for the manager's verdict. A nil cancel waits for it alone. The warm retry passes its cancel channel so
+	// a shutdown during an in-flight attempt does not leave this goroutine parked on mstatus.
+	await := func(cancel <-chan struct{}) bool {
+		var status int
+		select {
+		case status = <-mstatus:
+		case <-cancel:
+			return false
+		}
 		switch status {
 		case synchronizer.Ready:
 			onReady()
@@ -749,7 +756,7 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 	}
 	attemptInit := func() bool {
 		launch()
-		return await()
+		return await(nil)
 	}
 
 	if attemptInit() { // succeeded at first try
@@ -764,12 +771,12 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 				return nil, nil
 			}
 		}
-		return errUnrecoverable, nil
+		return nil, errUnrecoverable
 	}
 
 	retry := &initialSyncRetry{cancel: make(chan struct{})}
-	retry.attempt = func() bool { return retry.unlessStopped(launch) && await() }
-	return errRetrying, retry
+	retry.attempt = func() bool { return retry.unlessStopped(launch) && await(retry.cancel) }
+	return retry, errRetrying
 }
 
 // initialSyncRetry defers warm retries until the SDK socket is bound. Stop prevents future attempts and backoff sleeps,

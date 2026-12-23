@@ -442,15 +442,38 @@ func TestProxyObservabilityWithoutRedisStateUnchanged(t *testing.T) {
 }
 
 func TestProxyObservabilityUsesFixedRedisErrors(t *testing.T) {
-	for code, want := range redisErrorTexts {
+	want := map[string]string{
+		"redis_unavailable":    "Redis is unavailable",
+		"lease_acquire_failed": "Cannot acquire the Redis writer lease",
+		"redis_read_only":      "Redis endpoint is read-only",
+		"environment_mismatch": "Redis state belongs to another environment",
+		"writer_start_failed":  "Redis writer could not start",
+		"writer_unhealthy":     "Redis writes are degraded",
+		"lease_self_fenced":    "Redis writer self-fenced",
+		"lease_lost":           "Redis writer lease was lost",
+		"lease_renew_failed":   "Redis writer lease renewal failed",
+		"writer_stopped":       "Redis writer stopped unexpectedly",
+		"role_loop_stopped":    "Redis writer role loop stopped unexpectedly",
+	}
+	require.Len(t, redisErrorTexts, len(want), "a new errorCode needs a literal expectation here")
+	for code, text := range want {
 		t.Run(code, func(t *testing.T) {
 			reporter := &fixedErrorReporter{code: code}
-			state := proxyObservabilityBody(t, reporter)["redisState"].(map[string]interface{})
-			if state["lastError"] != want || state["errorCode"] != code {
-				t.Errorf("safe error = %v, want %s/%s", state, code, want)
-			}
+			raw, err := json.Marshal(proxyObservabilityBody(t, reporter)["redisState"])
+			require.NoError(t, err)
+			var state map[string]interface{}
+			require.NoError(t, json.Unmarshal(raw, &state))
+			assert.Equal(t, text, state["lastError"])
+			assert.Equal(t, code, state["errorCode"])
+			assert.NotContains(t, string(raw), "192.0.2.10", "the raw LastError must never reach the response")
 		})
 	}
+}
+
+func TestProxyObservabilityUnknownErrorCodeStillHasText(t *testing.T) {
+	state := proxyObservabilityBody(t, &fixedErrorReporter{code: "a_future_code"})["redisState"].(map[string]interface{})
+	assert.Equal(t, redisErrorUnknownText, state["lastError"])
+	assert.Equal(t, "a_future_code", state["errorCode"])
 }
 
 type fixedErrorReporter struct{ code string }

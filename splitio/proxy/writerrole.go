@@ -260,6 +260,12 @@ func (s *redisStateSupervisor) reportAcquireError(err error) {
 	}
 }
 
+// detailedLeaseClient is the optional lease capability that also reports the owner seen in the same EVAL. A lease
+// client without it still works, but the observability payload then has no owner observation for a refused acquire.
+type detailedLeaseClient interface {
+	AcquireDetailed(context.Context, redisstate.Keys, string, string, time.Duration, bool, bool) (redisstate.AcquireResult, error)
+}
+
 var errWriterFactory = errors.New("redis writer factory failed")
 
 // term is one lease term: one lease token and one Writer.
@@ -293,6 +299,8 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 	fingerprint := util.ConfigFingerprint(s.cfg.Apikey, s.cfg.FlagSpecVersion, s.cfg.FlagSetsFilter)
 
 	sent := s.deps.clock.Elapsed()
+	// The lease runs from when the request left, so take the wall clock before the call, not after the reply.
+	sentWall := s.deps.clock.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -303,9 +311,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 		}
 	}()
 	var token int64
-	if detailed, ok := s.deps.lease.(interface {
-		AcquireDetailed(context.Context, redisstate.Keys, string, string, time.Duration, bool, bool) (redisstate.AcquireResult, error)
-	}); ok {
+	if detailed, ok := s.deps.lease.(detailedLeaseClient); ok {
 		var result redisstate.AcquireResult
 		result, err = detailed.AcquireDetailed(ctx, keys, s.owner, fingerprint, s.leaseTTL, s.newTerm, s.resetPending)
 		token = result.Token
@@ -331,7 +337,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 	}
 	t := &term{token: token, keys: keys, w: w, moved: make(chan struct{}, 1), fenced: make(chan struct{}), done: make(chan struct{})}
 	t.deadline.Store(int64(sent + s.leaseTTL - s.leaseTTL/3))
-	s.setLease(token, s.deps.clock.Now())
+	s.setLease(token, sentWall)
 	// The fence is the term number. It carries no host name or process id, so it is safe to log and lets an operator
 	// match this term with /admin/observability and with the pod logs.
 	s.logger.Info(fmt.Sprintf("redis state: lease acquired, fence %d", token))
@@ -427,6 +433,7 @@ func (s *redisStateSupervisor) publishWriterStopped(t *term, reason, code string
 // renewOnce renews the lease and returns nil when the lease is still ours at this token.
 func (s *redisStateSupervisor) renewOnce(t *term) (lost bool, err error) {
 	sentElapsed := s.deps.clock.Elapsed()
+	sentWall := s.deps.clock.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	fence, err := s.deps.lease.Renew(ctx, t.keys, s.owner, s.leaseTTL)
@@ -445,7 +452,7 @@ func (s *redisStateSupervisor) renewOnce(t *term) (lost bool, err error) {
 		default:
 		}
 		s.lastRenew = sentElapsed
-		s.setLeaseUnlessFenced(t, s.deps.clock.Now())
+		s.setLeaseUnlessFenced(t, sentWall)
 	}
 	return false, nil
 }

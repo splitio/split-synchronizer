@@ -73,7 +73,7 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// No snapshot and error: the cold start makes coldStartMaxAttempts attempts before it is unrecoverable
 	complete := make(chan struct{}, 1)
 	sm.failAll = true
-	err, retry := startBGSync(sm, sm.c, false, func() { complete <- struct{}{} })
+	retry, err := startBGSync(sm, sm.c, false, func() { complete <- struct{}{} })
 	if retry != nil {
 		t.Fatal("cold start must not create a background retry")
 	}
@@ -94,7 +94,7 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// Snapshot and error
 	sm.failAll = false
 	atomic.StoreInt64(&sm.execCount, 0)
-	err, retry = startBGSync(sm, sm.c, true, func() { complete <- struct{}{} })
+	retry, err = startBGSync(sm, sm.c, true, func() { complete <- struct{}{} })
 	if err != errRetrying {
 		t.Error("should be a retrying error. Got: ", err)
 	}
@@ -2431,5 +2431,39 @@ func TestBootPeekFailureThenRedisFullReadFailsExits2(t *testing.T) {
 	}
 	if !logger.has("redis state holds no entities") {
 		t.Errorf("expected the empty redis state to fall back\nlogs:\n%s", logger.dump())
+	}
+}
+
+// firstFailsThenSilentManager reports Error on its first Start and never answers afterwards.
+type firstFailsThenSilentManager struct {
+	synchronizer.Manager
+	status chan int
+	starts atomic.Int64
+}
+
+func (m *firstFailsThenSilentManager) Start() {
+	if m.starts.Add(1) == 1 {
+		m.status <- synchronizer.Error
+	}
+}
+
+// A shutdown during an in-flight warm retry attempt must release the goroutine waiting on the manager's verdict.
+func TestWarmRetryAttemptReturnsWhenStoppedWhileAwaitingTheManager(t *testing.T) {
+	status := make(chan int, 1)
+	manager := &firstFailsThenSilentManager{status: status}
+	retry, err := startBGSync(manager, status, true, func() { t.Error("onReady must not run after a stop") })
+	require.Equal(t, errRetrying, err)
+	require.NotNil(t, retry)
+
+	attempted := make(chan bool, 1)
+	go func() { attempted <- retry.attempt() }()
+	require.Eventually(t, func() bool { return manager.starts.Load() == 2 }, 2*time.Second, 5*time.Millisecond, "the attempt must be in flight")
+
+	retry.Stop()
+	select {
+	case ok := <-attempted:
+		assert.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the retry attempt stayed parked on the manager status after Stop")
 	}
 }

@@ -415,7 +415,7 @@ func (s *redisStateSupervisor) Snapshot() redisstate.StateSnapshot {
 			snapshot.Status = holder.w.Status()
 		} else {
 			s.mtx.Lock()
-			snapshot.Status = redisstate.Status{LastError: s.lastErr, EnvironmentMismatch: s.mismatch, MaxmemoryPolicyState: "not-probed"}
+			snapshot.Status = redisstate.Status{LastError: s.lastErr, EnvironmentMismatch: s.mismatch, MaxmemoryPolicyState: redisstate.MaxmemoryStateNotProbed}
 			s.mtx.Unlock()
 		}
 
@@ -428,9 +428,9 @@ func (s *redisStateSupervisor) Snapshot() redisstate.StateSnapshot {
 			snapshot.Role = redisRoleWaiting
 		}
 		if snapshot.Status.MaxmemoryPolicyState == "" {
-			snapshot.Status.MaxmemoryPolicyState = "not-probed"
+			snapshot.Status.MaxmemoryPolicyState = redisstate.MaxmemoryStateNotProbed
 			if holder != nil {
-				snapshot.Status.MaxmemoryPolicyState = "unknown"
+				snapshot.Status.MaxmemoryPolicyState = redisstate.MaxmemoryStateUnknown
 			}
 		}
 		if snapshot.Role == redisRoleWriter {

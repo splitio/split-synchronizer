@@ -88,40 +88,38 @@ func TestProxyHealthStopIsSticky(t *testing.T) {
 }
 
 func TestProxyGracefulShutdownDuringHookInstallationClearsReadiness(t *testing.T) {
-	for _, mode := range []string{"online", "offline"} {
-		t.Run(mode, func(t *testing.T) {
-			manager := &blockingSyncManager{entered: make(chan struct{}), release: make(chan struct{})}
-			runtime := common.NewRuntime(true, manager, logging.NewLogger(nil), "test", nil, nil, newStaticAppMonitor(), newStaticServicesMonitor())
-			health := &proxyHealth{}
-			health.setReady()
-			router := gin.New()
-			adminControllers.NewShutdownController(runtime).Register(router.Group("/shutdown"))
-			response := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodGet, "/shutdown/stop/graceful", nil)
-			responseDone := make(chan struct{})
-			go func() {
-				router.ServeHTTP(response, request)
-				close(responseDone)
-			}()
+	t.Run("hook installed during an early graceful stop", func(t *testing.T) {
+		manager := &blockingSyncManager{entered: make(chan struct{}), release: make(chan struct{})}
+		runtime := common.NewRuntime(true, manager, logging.NewLogger(nil), "test", nil, nil, newStaticAppMonitor(), newStaticServicesMonitor())
+		health := &proxyHealth{}
+		health.setReady()
+		router := gin.New()
+		adminControllers.NewShutdownController(runtime).Register(router.Group("/shutdown"))
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/shutdown/stop/graceful", nil)
+		responseDone := make(chan struct{})
+		go func() {
+			router.ServeHTTP(response, request)
+			close(responseDone)
+		}()
 
-			select {
-			case <-manager.entered:
-			case <-time.After(time.Second):
-				t.Fatal("graceful shutdown did not reach manager cleanup")
-			}
-			// The old startup order promoted this handler before installing the hook. Installing during an early
-			// graceful stop must still clear readiness and must synchronize access to the hook.
-			runtime.SetShutdownHook(health.stop)
-			assert.False(t, health.Ready(), "the early graceful stop must not miss readiness clearing")
-			close(manager.release)
-			select {
-			case <-responseDone:
-			case <-time.After(time.Second):
-				t.Fatal("graceful shutdown response did not finish")
-			}
-			assert.Equal(t, http.StatusOK, response.Code)
-		})
-	}
+		select {
+		case <-manager.entered:
+		case <-time.After(time.Second):
+			t.Fatal("graceful shutdown did not reach manager cleanup")
+		}
+		// The old startup order promoted this handler before installing the hook. Installing during an early
+		// graceful stop must still clear readiness and must synchronize access to the hook.
+		runtime.SetShutdownHook(health.stop)
+		assert.False(t, health.Ready(), "the early graceful stop must not miss readiness clearing")
+		close(manager.release)
+		select {
+		case <-responseDone:
+		case <-time.After(time.Second):
+			t.Fatal("graceful shutdown response did not finish")
+		}
+		assert.Equal(t, http.StatusOK, response.Code)
+	})
 }
 
 type initialSyncCompleter interface {
@@ -362,7 +360,7 @@ func TestProxyStopClearsReadinessWhileInitialSyncTelemetryIsBlocked(t *testing.T
 func TestInitialSyncRetryStopBeforeAttemptDoesNotStartManager(t *testing.T) {
 	status := make(chan int, 1)
 	manager := &failingStartManager{status: status}
-	err, retry := startBGSync(manager, status, true, func() {})
+	retry, err := startBGSync(manager, status, true, func() {})
 	require.ErrorIs(t, err, errRetrying)
 	require.Equal(t, int64(1), manager.starts.Load())
 
@@ -713,4 +711,24 @@ func TestStopQuietLoggerDemotesOnlyTheStopSentinel(t *testing.T) {
 
 	assert.Len(t, rec.debugs, 1)
 	assert.Equal(t, []string{"error performing syncAll operation: cloud unreachable"}, rec.errors)
+}
+
+// Drives the real sync manager, so a change to the line it logs on a failed first sync fails here instead of silently
+// bringing back an Error entry on every normal SIGTERM.
+func TestStopQuietLoggerWithTheRealManager(t *testing.T) {
+	rec := &recordingLogger{LoggerInterface: logging.NewLogger(nil)}
+	health := &proxyHealth{}
+	status := make(chan int, 1)
+	manager, err := synchronizer.NewSynchronizerManager(&stopAwareSynchronizer{Synchronizer: &countingSynchronizer{}, health: health},
+		stopQuietLogger{LoggerInterface: rec}, conf.AdvancedConfig{}, nil, nil, status, nil, dtos.Metadata{}, nil, nil)
+	require.NoError(t, err)
+
+	health.stop()
+	manager.Stop()
+	manager.Start()
+
+	assert.Equal(t, synchronizer.Error, <-status)
+	assert.Empty(t, rec.errors, "an expected stop must not be logged at error")
+	require.Len(t, rec.debugs, 1)
+	assert.Contains(t, rec.debugs[0], errProxyStopping.Error())
 }
