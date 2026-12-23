@@ -732,3 +732,17 @@ func TestStopQuietLoggerWithTheRealManager(t *testing.T) {
 	require.Len(t, rec.debugs, 1)
 	assert.Contains(t, rec.debugs[0], errProxyStopping.Error())
 }
+
+// A typed-nil readiness must answer 503, not panic into a 500 on every probe.
+func TestReadinessRouteWithATypedNilHealthAnswers503(t *testing.T) {
+	var health *proxyHealth
+	router := gin.New()
+	adminControllers.NewHealthCheckController(logging.NewLogger(nil), newStaticAppMonitor(), newStaticServicesMonitor()).
+		WithProxyProbes(health).Register(router)
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/readiness", nil))
+
+	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.JSONEq(t, `{"ready":false}`, response.Body.String())
+}

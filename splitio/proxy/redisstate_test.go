@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1255,3 +1257,12 @@ func TestStopRedisStateTimeoutWarnsAboutLease(t *testing.T) {
 type stopFunc func()
 
 func (f stopFunc) Stop() { f() }
+
+// Typed errors are matched structurally, without relying on the message text; plain-string errors still match by text.
+func TestIsRedisUnavailableMatchesTypedErrors(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ETIMEDOUT} {
+		wrapped := fmt.Errorf("redis: %w", &os.SyscallError{Syscall: "connect", Err: errno})
+		assert.True(t, isRedisUnavailable(wrapped), errno.Error())
+	}
+	assert.True(t, isRedisUnavailable(errors.New("dial: connection refused")), "a plain-string error is still matched by text")
+}

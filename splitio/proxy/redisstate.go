@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -247,6 +248,13 @@ func isRedisUnavailable(err error) bool {
 	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
+	// Typed errors first. The text below is the fallback for errors that arrive as plain strings (go-redis and the dial
+	// helpers format some of them with %s, which drops the syscall error), so both are needed.
+	for _, errno := range []syscall.Errno{syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ETIMEDOUT} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
 	text := strings.ToLower(err.Error())
 	return strings.Contains(text, redisSentinelsUnreachable) || strings.Contains(text, "connection refused") ||
 		strings.Contains(text, "connection reset") || strings.Contains(text, "i/o timeout") || strings.Contains(text, "no route to host")
@@ -402,50 +410,39 @@ const (
 	redisErrRoleLoopStopped = "role_loop_stopped"
 )
 
-// Snapshot returns a coherent role/lease view and writer counters from that same term.
+// Snapshot returns a coherent role/lease view and writer counters from that same term. It reads everything in one
+// critical section: the writer's own lock is only ever taken inside s.mtx, never the other way round, so a term change
+// cannot land between the role and the counters.
 func (s *redisStateSupervisor) Snapshot() redisstate.StateSnapshot {
-	for {
-		s.mtx.Lock()
-		snapshot := redisstate.StateSnapshot{Role: s.role, ErrorCode: s.errorCode, Lease: s.lease}
-		generation := s.generation
-		holder := s.writer.Load()
-		s.mtx.Unlock()
-
-		if holder != nil {
-			snapshot.Status = holder.w.Status()
-		} else {
-			s.mtx.Lock()
-			snapshot.Status = redisstate.Status{LastError: s.lastErr, EnvironmentMismatch: s.mismatch, MaxmemoryPolicyState: redisstate.MaxmemoryStateNotProbed}
-			s.mtx.Unlock()
-		}
-
-		s.mtx.Lock()
-		if generation != s.generation {
-			s.mtx.Unlock()
-			continue
-		}
-		if snapshot.Role == "" {
-			snapshot.Role = redisRoleWaiting
-		}
-		if snapshot.Status.MaxmemoryPolicyState == "" {
-			snapshot.Status.MaxmemoryPolicyState = redisstate.MaxmemoryStateNotProbed
-			if holder != nil {
-				snapshot.Status.MaxmemoryPolicyState = redisstate.MaxmemoryStateUnknown
-			}
-		}
-		if snapshot.Role == redisRoleWriter {
-			switch {
-			case snapshot.Status.EnvironmentMismatch:
-				snapshot.ErrorCode = redisErrMismatch
-			case !snapshot.Status.Healthy:
-				snapshot.ErrorCode = redisErrWriterUnhealthy
-			default:
-				snapshot.ErrorCode = ""
-			}
-		}
-		s.mtx.Unlock()
-		return snapshot
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	snapshot := redisstate.StateSnapshot{Role: s.role, ErrorCode: s.errorCode, Lease: s.lease}
+	holder := s.writer.Load()
+	if holder != nil {
+		snapshot.Status = holder.w.Status()
+	} else {
+		snapshot.Status = redisstate.Status{LastError: s.lastErr, EnvironmentMismatch: s.mismatch, MaxmemoryPolicyState: redisstate.MaxmemoryStateNotProbed}
 	}
+	if snapshot.Role == "" {
+		snapshot.Role = redisRoleWaiting
+	}
+	if snapshot.Status.MaxmemoryPolicyState == "" {
+		snapshot.Status.MaxmemoryPolicyState = redisstate.MaxmemoryStateNotProbed
+		if holder != nil {
+			snapshot.Status.MaxmemoryPolicyState = redisstate.MaxmemoryStateUnknown
+		}
+	}
+	if snapshot.Role == redisRoleWriter {
+		switch {
+		case snapshot.Status.EnvironmentMismatch:
+			snapshot.ErrorCode = redisErrMismatch
+		case !snapshot.Status.Healthy:
+			snapshot.ErrorCode = redisErrWriterUnhealthy
+		default:
+			snapshot.ErrorCode = ""
+		}
+	}
+	return snapshot
 }
 
 // The only texts /health/dependencies can show for the Redis mirror. That route has no authentication, so it never

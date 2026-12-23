@@ -221,12 +221,11 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		return err
 	}
 	dbInstance := boot.dbInstance
-	keepBootDB := false
+	// Released on every return, including after serving: a temporary database must not outlive the process, and the SDK
+	// server has stopped using it by the time start returns.
 	defer func() {
-		if !keepBootDB {
-			if err := dbInstance.Discard(); err != nil {
-				logger.Warning(fmt.Sprintf("error discarding the offline boot database: %v", err))
-			}
+		if err := dbInstance.Discard(); err != nil {
+			logger.Warning(fmt.Sprintf("error discarding the offline boot database: %v", err))
 		}
 	}()
 	splitStorage := boot.splitStorage
@@ -345,7 +344,6 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return err
 	}
-	keepBootDB = true
 	shutdownDone := make(chan struct{})
 	go func() {
 		rtm.Block()
