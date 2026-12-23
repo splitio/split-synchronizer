@@ -96,17 +96,17 @@ type redisStateBody struct {
 }
 
 var redisErrorTexts = map[string]string{
-	"redis_unavailable":    "Redis is unavailable",
-	"lease_acquire_failed": "Cannot acquire the Redis writer lease",
-	"redis_read_only":      "Redis endpoint is read-only",
-	"environment_mismatch": "Redis state belongs to another environment",
-	"writer_start_failed":  "Redis writer could not start",
-	"writer_unhealthy":     "Redis writes are degraded",
-	"lease_self_fenced":    "Redis writer self-fenced",
-	"lease_lost":           "Redis writer lease was lost",
-	"lease_renew_failed":   "Redis writer lease renewal failed",
-	"writer_stopped":       "Redis writer stopped unexpectedly",
-	"role_loop_stopped":    "Redis writer role loop stopped unexpectedly",
+	"redis-unavailable":    "Redis is unavailable",
+	"lease-acquire-failed": "Cannot acquire the Redis writer lease",
+	"redis-read-only":      "Redis endpoint is read-only",
+	"environment-mismatch": "Redis state belongs to another environment",
+	"writer-start-failed":  "Redis writer could not start",
+	"writer-unhealthy":     "Redis writes are degraded",
+	"lease-self-fenced":    "Redis writer self-fenced",
+	"lease-lost":           "Redis writer lease was lost",
+	"lease-renew-failed":   "Redis writer lease renewal failed",
+	"writer-stopped":       "Redis writer stopped unexpectedly",
+	"role-loop-stopped":    "Redis writer role loop stopped unexpectedly",
 }
 
 // redisErrorUnknownText covers a code that has no entry above, so a newly added errorCode never shows a blank lastError.
