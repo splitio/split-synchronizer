@@ -8,6 +8,7 @@ import (
 
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestProxyShutdownHookIsSynchronized(t *testing.T) {
@@ -67,25 +68,34 @@ func TestKillSignalsWithoutRunningShutdownHook(t *testing.T) {
 	assert.Zero(t, calls.Load())
 }
 
-// A hook that blocks must not hold the hook mutex: a repeated Shutdown and SetShutdownHook still return promptly.
-func TestBlockingShutdownHookDoesNotHoldTheMutex(t *testing.T) {
+// The hook runs outside the hook mutex, and a second Shutdown still waits for it before the cleanup body starts.
+func TestShutdownHookRunsOutsideTheMutexAndLaterCallersWait(t *testing.T) {
 	r := &RuntimeImpl{proxy: true}
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	r.SetShutdownHook(func() { close(entered); <-release })
 
-	go r.beginShutdown()
+	first := make(chan struct{})
+	go func() { r.beginShutdown(); close(first) }()
 	<-entered
 
-	done := make(chan struct{})
-	go func() {
-		r.SetShutdownHook(func() {})
-		close(done)
-	}()
+	require.True(t, r.shutdownHookMtx.TryLock(), "the hook must not run while the mutex is held")
+	r.shutdownHookMtx.Unlock()
+
+	second := make(chan struct{})
+	go func() { r.beginShutdown(); close(second) }()
 	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("SetShutdownHook blocked behind a running hook")
+	case <-second:
+		t.Fatal("a second caller must wait for the running hook")
+	case <-time.After(100 * time.Millisecond):
 	}
+
 	close(release)
+	for _, c := range []chan struct{}{first, second} {
+		select {
+		case <-c:
+		case <-time.After(2 * time.Second):
+			t.Fatal("callers did not return after the hook finished")
+		}
+	}
 }
