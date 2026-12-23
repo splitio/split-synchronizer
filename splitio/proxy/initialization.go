@@ -102,6 +102,20 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		}
 		defer bootAdminServer.stop()
 	}
+	// Getting initial config data
+	advanced := cfg.BuildAdvancedConfig()
+	advanced.FlagSetsFilter = cfg.FlagSetsFilter
+	advanced.AuthSpecVersion = cfg.FlagSpecVersion
+	advanced.FlagsSpecVersion = cfg.FlagSpecVersion
+	common.LogStreamingForceHTTP1(logger, advanced.StreamingEnabled, advanced.StreamingForceHTTP1)
+	metadata := util.GetMetadata(cfg.IPAddressEnabled, true)
+
+	// Setup fetchers & recorders
+	splitAPI := api.NewSplitAPI(cfg.Apikey, *advanced, logger, metadata)
+
+	// The boot report holder is shared with the early Redis-sink storages, which report pending segment rebuilds into it.
+	bootReport := &redisstate.BootReportHolder{}
+
 	// With redis enabled the in-memory db and the storages exist before the read, so the reader restores each segment
 	// into them as it goes instead of holding every segment in memory. They are thrown away unless redis wins.
 	var dbInstance *persistent.BoltDBWrapper
@@ -114,7 +128,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 		}
-		splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, false)
+		splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, false,
+			storage.WithSegmentUpstreamFallback(splitAPI.SegmentFetcher), storage.WithSegmentPendingStatusObserver(bootReport))
 		sink = storage.NewRedisRestoreSink(splitStorage, ruleBasedStorage, segmentStorage)
 	}
 	discardBootDB := func() {
@@ -160,7 +175,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	var bootOpts []bootOption
 	if snapUsable && redisRead {
-		bootOpts = append(bootOpts, withSnapshotCN(peek.changeNumber))
+		bootOpts = append(bootOpts, withSnapshotSource(func() (bootSourceVector, error) { return peek.snapshotSource(false) }))
 	}
 	boot, err := resolveRedisBootInto(cfg, logger, newBootReadClient, sink, bootOpts...)
 	if err != nil {
@@ -170,6 +185,12 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		// The snapshot file could not be opened: it is not usable, the redis decision above stands.
 		snapUsable = false
 		snapErr = peek.err
+	}
+	if boot.Source == BootSourceCold && snapUsable {
+		// Strict selection found the snapshot and the redis state incomparable or both unusable. Neither local source
+		// is served: the boot starts empty and rebuilds from the cloud.
+		snapUsable = false
+		peek.remove()
 	}
 	if boot.Source == BootSourceSnapshotFile && !snapUsable {
 		// A configured but missing, ignored or unopenable snapshot file restores nothing: the effective source is cold, for
@@ -226,25 +247,15 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// We need it fairly early since it's passed to the synchronizers, so that they can evict entries when a change is processed
 	httpCache := caching.MakeProxyCache()
 
-	// Getting initial config data
-	advanced := cfg.BuildAdvancedConfig()
-	advanced.FlagSetsFilter = cfg.FlagSetsFilter
-	advanced.AuthSpecVersion = cfg.FlagSpecVersion
-	advanced.FlagsSpecVersion = cfg.FlagSpecVersion
-	common.LogStreamingForceHTTP1(logger, advanced.StreamingEnabled, advanced.StreamingForceHTTP1)
-	metadata := util.GetMetadata(cfg.IPAddressEnabled, true)
-
 	// FlagSetsFilter
 	flagSetsFilter := flagsets.NewFlagSetFilter(cfg.FlagSetsFilter)
-
-	// Setup fetchers & recorders
-	splitAPI := api.NewSplitAPI(cfg.Apikey, *advanced, logger, metadata)
 
 	// Proxy storages already implement the observable interface, so no need to wrap them
 	// Redis boots set splitStorage earlier (sink setup) and restore into it, so this branch runs only for non-Redis boots.
 	if splitStorage == nil {
 		preloadFromDisk := haveLocalState
-		splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, preloadFromDisk)
+		splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, preloadFromDisk,
+			storage.WithSegmentUpstreamFallback(splitAPI.SegmentFetcher), storage.WithSegmentPendingStatusObserver(bootReport))
 	}
 	if err := applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage); err != nil {
 		return err
@@ -254,7 +265,6 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 	// The boot report is shown after boot by the admin observability and health routes. It is always set on this
 	// path, whatever the boot source.
-	bootReport := &redisstate.BootReportHolder{}
 	bootReport.Set(newBootReport(boot, haveLocalState, bootStart, splitStorage, ruleBasedStorage, segmentStorage))
 	// In lease mode the writer source stays closed until this process completes its first cloud sync, whatever the
 	// boot source (D11). The writer acquires the lease only after the gate opens, so a stale snapshot or Bolt boot never
@@ -311,10 +321,14 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		nil)
 
 	// setup feature flags, segments & local telemetry API interactions
+	segmentUpdater, err := caching.NewCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, splitAPI.SegmentFetcher, logger, localTelemetryStorage, httpCache,
+		appMonitor)
+	if err != nil {
+		return common.NewInitError(fmt.Errorf("error instantiating the segment synchronizer: %w", err), common.ExitTaskInitialization)
+	}
 	workers := synchronizer.Workers{
-		SplitUpdater: caching.NewCacheAwareSplitSync(splitStorage, ruleBasedStorage, splitAPI.SplitFetcher, logger, localTelemetryStorage, httpCache, appMonitor, flagSetsFilter, advanced.FlagsSpecVersion, ruleBuilder),
-		SegmentUpdater: caching.NewCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, splitAPI.SegmentFetcher, logger, localTelemetryStorage, httpCache,
-			appMonitor),
+		SplitUpdater:   caching.NewCacheAwareSplitSync(splitStorage, ruleBasedStorage, splitAPI.SplitFetcher, logger, localTelemetryStorage, httpCache, appMonitor, flagSetsFilter, advanced.FlagsSpecVersion, ruleBuilder),
+		SegmentUpdater: segmentUpdater,
 		TelemetryRecorder: telemetry.NewTelemetrySynchronizer(localTelemetryStorage, telemetryRecorder, splitStorage, segmentStorage, logger,
 			metadata, localTelemetryStorage),
 		LargeSegmentUpdater: caching.NewCacheAwareLargeSegmentSync(splitStorage, largeSegmentStorage, splitAPI.LargeSegmentFetcher, logger, localTelemetryStorage, httpCache, appMonitor),
@@ -442,6 +456,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSpecVersion:   cfg.FlagSpecVersion,
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
+
+		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage, bootReport),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -582,23 +598,6 @@ type snapshotPeek struct {
 	err     error // why the snapshot file cannot be opened, nil otherwise
 }
 
-// changeNumber writes the payload to a temporary file and returns the snapshot's highest flag change number. A write
-// failure is an init error (exit ErrorDB); a file that cannot be opened is remembered in err and returned.
-func (p *snapshotPeek) changeNumber() (int64, error) {
-	path, werr := snapshot.WritePayloadToTmpFile(p.payload)
-	p.path = path
-	if werr != nil {
-		return 0, common.NewInitError(fmt.Errorf("error writing temporary snapshot file: %w", werr), common.ExitErrorDB)
-	}
-	cn, perr := peekSnapshotFlagCN(path, p.logger)
-	if perr != nil {
-		p.logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", perr))
-		p.err = perr
-		return 0, perr
-	}
-	return cn, nil
-}
-
 // remove deletes the temporary copy unless it is kept. A failure is logged, not fatal (Windows cannot remove an open file).
 func (p *snapshotPeek) remove() {
 	if p.path == "" || p.keep {
@@ -617,40 +616,6 @@ type errCountLogger struct {
 }
 
 func (l *errCountLogger) Error(msg ...interface{}) { l.errors++ }
-
-// peekSnapshotFlagCN opens the snapshot database read-only and returns its highest flag change number, archived flags
-// included, like the storage does at preload: 0 or more for a readable bucket, -1 when the flags cannot be read. An
-// error means the database cannot be opened. The database is closed before return, so the real open can reuse the path.
-func peekSnapshotFlagCN(path string, logger logging.LoggerInterface) (int64, error) {
-	db, err := persistent.NewBoltWrapper(path, &bolt.Options{ReadOnly: true, Timeout: time.Second})
-	if err != nil {
-		return -1, err
-	}
-	defer func() {
-		if cerr := db.Discard(); cerr != nil {
-			logger.Warning(fmt.Sprintf("error closing the snapshot database after reading its change number: %v", cerr))
-		}
-	}()
-	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil)}
-	all, err := persistent.NewSplitChangesCollection(db, counter).FetchAll()
-	if err != nil {
-		if !errors.Is(err, persistent.ErrorBucketNotFound) {
-			logger.Warning(fmt.Sprintf("snapshot flags unreadable, comparing as -1: %v", err))
-		}
-		return -1, nil
-	}
-	if counter.errors > 0 {
-		logger.Warning(fmt.Sprintf("%d feature flags in the snapshot file could not be decoded, comparing as -1", counter.errors))
-		return -1, nil
-	}
-	var cn int64
-	for i := range all {
-		if all[i].ChangeNumber > cn {
-			cn = all[i].ChangeNumber
-		}
-	}
-	return cn, nil
-}
 
 // loadBootSnapshot decodes and checks the configured snapshot file and returns its payload. It logs nothing. A missing
 // file is returned wrapping snapshot.ErrNonexistantFile.
@@ -768,4 +733,100 @@ func getServicesCountersConfig(advanced conf.AdvancedConfig) []hcServicesCounter
 	streamingConfig := hcServicesCounter.DefaultConfig("Streaming", fmt.Sprintf("%s://%s", streamingURL.Scheme, streamingURL.Host), "/health")
 
 	return append(cfgs, telemetryConfig, authConfig, apiConfig, eventsConfig, streamingConfig)
+}
+
+// onlineSnapshotExportGuard refuses a snapshot export while any restore cap is active or any segment rebuild marker is
+// pending. Every cap is installed before the admin server starts, so only lifting can change the answer afterwards.
+func onlineSnapshotExportGuard(
+	splitStorage *storage.ProxySplitStorageImpl,
+	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
+	segmentStorage *storage.ProxySegmentStorageImpl,
+	bootReport *redisstate.BootReportHolder,
+) func() bool {
+	return func() bool {
+		if splitStorage.RestoreCapActive() || ruleBasedStorage.RestoreCapActive() || segmentStorage.RestoreCapActive() {
+			return true
+		}
+		return bootReport.BootReport().PendingSegmentRebuildCount > 0
+	}
+}
+
+// peekSnapshotSource opens the snapshot database read-only once and returns its source vector for the strict
+// complete-source comparison: flag and rule-based-segment cursors, the segments they reference, each stored segment's
+// committed cursor and, for offline boots, any inherited rebuild marker or history floor. Any record that cannot be
+// decoded makes the source ineligible. An error means the database cannot be opened. The database is closed before
+// return, so the real open can reuse the path.
+func peekSnapshotSource(path string, logger logging.LoggerInterface, offline bool) (bootSourceVector, error) {
+	db, err := persistent.NewBoltWrapper(path, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	if err != nil {
+		return bootSourceVector{}, err
+	}
+	defer func() {
+		if cerr := db.Discard(); cerr != nil {
+			logger.Warning(fmt.Sprintf("error closing the snapshot database after reading its sources: %v", cerr))
+		}
+	}()
+
+	counter := &errCountLogger{LoggerInterface: logging.NewLogger(nil)}
+	metadata := bootSnapshotMetadata{flagCursor: bootNoCursor, ruleBasedSegmentCursor: bootNoCursor}
+	unreadable := false
+
+	flags, err := persistent.NewSplitChangesCollection(db, counter).FetchAll()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		unreadable = true
+	}
+	for i := range flags {
+		if flags[i].ChangeNumber > metadata.flagCursor {
+			metadata.flagCursor = flags[i].ChangeNumber
+		}
+	}
+	metadata.flags = flags
+
+	ruleBased, err := persistent.NewRBChangesCollection(db, counter).FetchAll()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		unreadable = true
+	}
+	for i := range ruleBased {
+		if ruleBased[i].ChangeNumber > metadata.ruleBasedSegmentCursor {
+			metadata.ruleBasedSegmentCursor = ruleBased[i].ChangeNumber
+		}
+	}
+	metadata.ruleBasedSegments = ruleBased
+
+	segments := persistent.NewSegmentChangesCollection(db, counter)
+	items, err := segments.FetchAll()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		unreadable = true
+	}
+	metadata.segments = items
+	metadata.rebuilds = make(map[string]persistent.SegmentRebuildState, len(items))
+	for _, item := range items {
+		metadata.rebuilds[item.Name] = segments.SegmentRebuildState(item.Name)
+	}
+	for _, name := range segments.PendingSegmentRebuilds() {
+		metadata.rebuilds[name] = segments.SegmentRebuildState(name)
+	}
+
+	source := bootSnapshotSource(metadata, offline)
+	if unreadable || counter.errors > 0 {
+		source.ineligible = true
+	}
+	return source, nil
+}
+
+// snapshotSource writes the payload to a temporary file and returns the snapshot's source vector. A write failure is
+// an init error (exit ErrorDB); a file that cannot be opened is remembered in err and returned.
+func (p *snapshotPeek) snapshotSource(offline bool) (bootSourceVector, error) {
+	path, werr := snapshot.WritePayloadToTmpFile(p.payload)
+	p.path = path
+	if werr != nil {
+		return bootSourceVector{}, common.NewInitError(fmt.Errorf("error writing temporary snapshot file: %w", werr), common.ExitErrorDB)
+	}
+	source, perr := peekSnapshotSource(path, p.logger, offline)
+	if perr != nil {
+		p.logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", perr))
+		p.err = perr
+		return bootSourceVector{}, perr
+	}
+	return source, nil
 }

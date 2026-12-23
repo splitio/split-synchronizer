@@ -509,7 +509,7 @@ type roleHarness struct {
 func newRoleHarness(t *testing.T, forceFresh, gateOpen bool) *roleHarness {
 	t.Helper()
 	cfg := redisStateTestConfig(t)
-	cfg.Storage.Redis.LeaseTtlMs = 6000
+	cfg.Storage.Redis.LeaseTTLMs = 6000
 	cfg.Initialization.ForceFreshStartup = forceFresh
 
 	logs := &syncBuffer{}
@@ -1158,7 +1158,7 @@ func TestProductionWriterReadsMaxmemoryPolicy(t *testing.T) {
 func TestTwoSupervisorsOneRedisSingleWriter(t *testing.T) {
 	startRequireRedis(t)
 	cfg := redisStateTestConfig(t)
-	cfg.Storage.Redis.LeaseTtlMs = 300
+	cfg.Storage.Redis.LeaseTTLMs = 300
 	cfg.Storage.Redis.Connection.Prefix = "t-twosup-" + strings.ReplaceAll(t.Name(), "/", "-")
 	opts, err := common.ParseRedisOptions(&cfg.Storage.Redis.Connection)
 	require.NoError(t, err)

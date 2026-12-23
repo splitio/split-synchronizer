@@ -490,10 +490,9 @@ func (r *Reader) deliverSegment(res segmentRead, sink RestoreSink, retain bool, 
 // after both scans; a change means a writer touched the segment meanwhile (torn read: retried, then skipped). It is
 // safe to run concurrently for different segments: it only reads meta and uses the redis client.
 //
-// Contract: the stored cursor is <= the data (a writer that lands between reading meta and scanning leaves cursor <=
-// data), and the data may be a mix of change N and N+1 when a writer overlaps the scans; the cursor re-check and the
-// cardinality check below detect most overlaps, the rest is repaired by the first sync because the cursor is never
-// ahead of the data.
+// Contract: any active or tombstone score above the reread committed cursor is a torn read, including an apparent
+// mix of change N and N+1. Bounded retries allow an in-flight writer to commit; terminal exhaustion skips the whole
+// segment and delivers neither its entries nor its cursor.
 func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name string) segmentRead {
 	field := r.keys.SegmentCursorField(name)
 	cursor, err := storedCursorOf(meta, field)
@@ -534,6 +533,13 @@ func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name 
 		}
 		if activeCard != int64(len(active)) || removedCard != int64(len(removed)) {
 			return tornf("segment %s changed size while it was read", name)
+		}
+		for _, entries := range []map[string]int64{active, removed} {
+			for _, changeNumber := range entries {
+				if changeNumber > cursor {
+					return tornf("segment %s has entries above committed cursor %d while it was read", name, cursor)
+				}
+			}
 		}
 		resolveBothSets(active, removed)
 		seg = SegmentState{Name: name, Active: active, Removed: removed, ChangeNumber: cursor}

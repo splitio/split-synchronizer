@@ -1,6 +1,9 @@
 package caching
 
 import (
+	"fmt"
+	"time"
+
 	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
@@ -92,6 +95,7 @@ type CacheAwareSegmentSynchronizer struct {
 	splitStorage   storage.SplitStorage
 	segmentStorage storage.SegmentStorage
 	cacheFlusher   gincache.CacheFlusher
+	rebuild        *cursorAdvancingSegmentFetcher
 }
 
 // NewCacheAwareSegmentSync constructs a new cache-aware segment sync
@@ -104,12 +108,45 @@ func NewCacheAwareSegmentSync(
 	runtimeTelemetry storage.TelemetryRuntimeProducer,
 	cacheFlusher gincache.CacheFlusher,
 	appMonitor application.MonitorProducerInterface,
-) *CacheAwareSegmentSynchronizer {
+) (*CacheAwareSegmentSynchronizer, error) {
+	return newCacheAwareSegmentSync(splitStorage, segmentStorage, ruleBasedStorage, segmentFetcher, logger, runtimeTelemetry, cacheFlusher, appMonitor, time.Sleep)
+}
+
+func newCacheAwareSegmentSync(
+	splitStorage storage.SplitStorage,
+	segmentStorage storage.SegmentStorage,
+	ruleBasedStorage storage.RuleBasedSegmentsStorage,
+	segmentFetcher service.SegmentFetcher,
+	logger logging.LoggerInterface,
+	runtimeTelemetry storage.TelemetryRuntimeProducer,
+	cacheFlusher gincache.CacheFlusher,
+	appMonitor application.MonitorProducerInterface,
+	sleep func(time.Duration),
+) (*CacheAwareSegmentSynchronizer, error) {
+	rebuildStorage, err := requireSegmentRebuildStorage(segmentStorage)
+	if err != nil {
+		return nil, fmt.Errorf("cache-aware segment sync requires rebuild support: %w", err)
+	}
+	rebuild := newCursorAdvancingSegmentFetcher(segmentFetcher, rebuildStorage, sleep)
 	return &CacheAwareSegmentSynchronizer{
-		wrapped:        segment.NewSegmentUpdater(splitStorage, segmentStorage, ruleBasedStorage, segmentFetcher, logger, runtimeTelemetry, appMonitor),
+		wrapped:        segment.NewSegmentUpdater(splitStorage, segmentStorage, ruleBasedStorage, rebuild, logger, runtimeTelemetry, appMonitor),
 		cacheFlusher:   cacheFlusher,
 		splitStorage:   splitStorage,
 		segmentStorage: segmentStorage,
+		rebuild:        rebuild,
+	}, nil
+}
+
+// evictRebuildStale evicts the normal and gzip mySegments entries of every key a published rebuild removed locally.
+// It runs only after the wrapped sync returns, so nothing is evicted before the authenticated publication.
+func (c *CacheAwareSegmentSynchronizer) evictRebuildStale(name string) {
+	if c.rebuild == nil {
+		return
+	}
+	for _, key := range c.rebuild.takePublished(name) {
+		for _, entry := range MakeMySegmentsEntries(key) {
+			c.cacheFlusher.Evict(entry)
+		}
 	}
 }
 
@@ -117,6 +154,7 @@ func NewCacheAwareSegmentSync(
 func (c *CacheAwareSegmentSynchronizer) SynchronizeSegment(name string, till *int64) (*segment.UpdateResult, error) {
 	previous, _ := c.segmentStorage.ChangeNumber(name)
 	result, err := c.wrapped.SynchronizeSegment(name, till)
+	c.evictRebuildStale(name)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +186,7 @@ func (c *CacheAwareSegmentSynchronizer) SynchronizeSegments() (map[string]segmen
 	}
 
 	results, err := c.wrapped.SynchronizeSegments()
+	c.evictRebuildStale("")
 	if err != nil {
 		return nil, err
 	}

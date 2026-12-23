@@ -254,7 +254,7 @@ func TestReader_CursorFromMetaNotMaxItem(t *testing.T) {
 	s.hash(k.Meta(), map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "5", k.SegmentCursorField("s1"): "3"})
 	s.hash(k.FlagData(), map[string]string{"f1": rdFlagJSON(t, "f1", statusActive, 9, "s1")})
 	s.scores(k.FlagIndex(), map[string]int64{"f1": 9})
-	s.scores(k.SegmentActive("s1"), map[string]int64{"k1": 8})
+	s.scores(k.SegmentActive("s1"), map[string]int64{"k1": 2})
 
 	state, segs, err := rdRead(context.Background(), s.reader())
 	require.NoError(t, err)
@@ -396,7 +396,7 @@ func TestReader_SegmentLargerThanOnePage(t *testing.T) {
 		FingerprintField:                rdFp,
 		k.FlagCursorField():             "10",
 		k.RuleBasedSegmentCursorField(): "20",
-		k.SegmentCursorField("big"):     "40",
+		k.SegmentCursorField("big"):     "44",
 	})
 	s.hash(k.FlagData(), map[string]string{"f1": rdFlagJSON(t, "f1", statusActive, 10, "big")})
 	s.scores(k.FlagIndex(), map[string]int64{"f1": 10})
@@ -597,6 +597,7 @@ func TestReader_MinusOneCursorIsSkippedWithoutScan(t *testing.T) {
 	t.Run("key in both sets resolves by change number and does not skip", func(t *testing.T) {
 		s := newRdFixture(t)
 		s.seedValid()
+		s.hash(s.keys.Meta(), map[string]string{s.keys.SegmentCursorField("s2"): "32"})
 		s.scores(s.keys.SegmentTombstones("s2"), map[string]int64{"k9": 32})
 
 		state, segs, err := rdRead(context.Background(), s.reader())

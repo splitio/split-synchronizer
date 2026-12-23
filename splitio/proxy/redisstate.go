@@ -80,10 +80,10 @@ func stopRedisState(writer interface{ Stop() }, logger logging.LoggerInterface, 
 // Upper bounds for the remaining settings. Chunk size, purge batch and stop timeout use redisstate.Max* so they
 // match the limits NewWriter enforces.
 const (
-	// redisStateMinLeaseTtlMs is 3 x the lease call bound. It is kept independent of redis.connection timeouts.
-	redisStateMinLeaseTtlMs = int64(3 * redisstate.LeaseCallBound / time.Millisecond)
-	// redisStateMaxLeaseTtlMs keeps the ms to Duration conversion far from int64 overflow.
-	redisStateMaxLeaseTtlMs     = 3600000
+	// redisStateMinLeaseTTLMs is 3 x the lease call bound. It is kept independent of redis.connection timeouts.
+	redisStateMinLeaseTTLMs = int64(3 * redisstate.LeaseCallBound / time.Millisecond)
+	// redisStateMaxLeaseTTLMs keeps the ms to Duration conversion far from int64 overflow.
+	redisStateMaxLeaseTTLMs     = 3600000
 	redisStateMaxPendingChanges = 10000000
 	redisStateMaxWriteAttempts  = 100
 	redisStateMaxBackoffMs      = 3600000
@@ -99,8 +99,8 @@ func validateRedisStateSettings(cfg *pconf.RedisState) error {
 		return common.NewInitError(fmt.Errorf("invalid redis state configuration: "+format, args...), common.ExitInvalidConfiguration)
 	}
 	switch {
-	case cfg.LeaseTtlMs < redisStateMinLeaseTtlMs || cfg.LeaseTtlMs > redisStateMaxLeaseTtlMs:
-		return invalid("leaseTtlMs must be %d..%d, got %d", redisStateMinLeaseTtlMs, redisStateMaxLeaseTtlMs, cfg.LeaseTtlMs)
+	case cfg.LeaseTTLMs < redisStateMinLeaseTTLMs || cfg.LeaseTTLMs > redisStateMaxLeaseTTLMs:
+		return invalid("leaseTtlMs must be %d..%d, got %d", redisStateMinLeaseTTLMs, redisStateMaxLeaseTTLMs, cfg.LeaseTTLMs)
 	case cfg.ChunkSize <= 0 || cfg.ChunkSize > redisstate.MaxChunkSize:
 		return invalid("chunkSize must be 1..%d, got %d", redisstate.MaxChunkSize, cfg.ChunkSize)
 	case cfg.PurgeBatch <= 0 || cfg.PurgeBatch > redisstate.MaxPurgeBatch:
@@ -219,7 +219,7 @@ func newRedisStateSupervisor(cfg *pconf.Main, logger logging.LoggerInterface, sp
 		gate:         gate,
 		deps:         deps,
 		owner:        newLeaseOwner(),
-		leaseTTL:     time.Duration(cfg.Storage.Redis.LeaseTtlMs) * time.Millisecond,
+		leaseTTL:     time.Duration(cfg.Storage.Redis.LeaseTTLMs) * time.Millisecond,
 		resetPending: cfg.Initialization.ForceFreshStartup,
 		standby:      true, // not a fault before the role loop reports its first state
 		stop:         make(chan struct{}),

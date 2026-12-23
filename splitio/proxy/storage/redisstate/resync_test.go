@@ -1251,7 +1251,7 @@ func newMidRewriteWriter(t *testing.T, e *scriptEnv) (*Writer, *midRewriteClient
 	w, err := NewWriter(c, e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
-	_, err = w.writeSegment("s", []segmentKey{{key: "a", cn: 5}}, nil, 5, false)
+	_, err = w.writeSegment("s", []segmentKey{{key: "a", cn: 5}}, nil, 5)
 	require.NoError(t, err)
 	require.Equal(t, "5", e.dump()[e.keys.Meta()].Fields[e.keys.SegmentCursorField("s")])
 	return w, c
@@ -1271,7 +1271,7 @@ func TestResyncSegmentStopMidRewriteFreezesLiveChange(t *testing.T) {
 	require.ErrorIs(t, err, errStopped)
 
 	w.resyncPass = false
-	_, err = w.writeSegment("s", []segmentKey{{key: "z", cn: 10}}, nil, 10, false)
+	_, err = w.writeSegment("s", []segmentKey{{key: "z", cn: 10}}, nil, 10)
 	require.NoError(t, err)
 	assert.Equal(t, noCursor, c.lastCursor(), "the live change carries no cursor over a partial rewrite")
 	cursor, perr := ParseCursor(e.dump()[e.keys.Meta()].Fields[field])
@@ -1296,7 +1296,7 @@ func TestResyncSegmentDroppedMidRewriteFreezesLiveChange(t *testing.T) {
 	c.refuse = false
 	c.mu.Unlock()
 	w.resyncPass = false
-	_, err = w.writeSegment("s", []segmentKey{{key: "z", cn: 10}}, nil, 10, false)
+	_, err = w.writeSegment("s", []segmentKey{{key: "z", cn: 10}}, nil, 10)
 	require.NoError(t, err)
 	assert.Equal(t, noCursor, c.lastCursor(), "the live change sends neither its own cursor nor the stale last one")
 	cursor, perr := ParseCursor(e.dump()[e.keys.Meta()].Fields[field])

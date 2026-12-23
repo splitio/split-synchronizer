@@ -113,6 +113,23 @@ func TestFetchSegmentTornThenStableIsRestored(t *testing.T) {
 	assert.Equal(t, 2, rdCountCalls(s.fake, "ZCard "+s.keys.SegmentActive("s1")))
 }
 
+func TestReaderAboveCursorEntriesRetryThenSkip(t *testing.T) {
+	s := newRdFixture(t)
+	seedSegmentS1(t, s)
+	s.hash(s.keys.Meta(), map[string]string{s.keys.SegmentCursorField("s1"): "10"})
+	s.scores(s.keys.SegmentActive("s1"), map[string]int64{"committed": 10, "partial-active": 11})
+	s.scores(s.keys.SegmentTombstones("s1"), map[string]int64{"partial-removal": 11})
+
+	state, segs, err := rdRead(context.Background(), s.reader())
+	require.NoError(t, err)
+	assert.Empty(t, segs, "an above-cursor generation must not reach the restore sink")
+	assert.Equal(t, []string{"s1"}, state.SkippedSegments)
+	assert.Contains(t, state.SkipReasons["s1"], "above committed cursor")
+	assert.Contains(t, state.SkipReasons["s1"], "while it was read")
+	assert.NotContains(t, state.SegmentCursors, "s1")
+	assert.Equal(t, tornReadAttempts, rdCountCalls(s.fake, "ZCard "+s.keys.SegmentActive("s1")))
+}
+
 func TestFetchSegmentCardinalityMatchesRestores(t *testing.T) {
 	s := newRdFixture(t)
 	seedSegmentS1(t, s)

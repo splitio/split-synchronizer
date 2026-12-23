@@ -3,6 +3,8 @@ package optimized
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 )
 
@@ -79,4 +81,25 @@ func TestMySegmentsRemoveOnly(t *testing.T) {
 	if len(storage.SegmentsForUser("test")) != 0 {
 		t.Error("key should not have the segment after remove")
 	}
+}
+
+func TestMySegmentsKeysForSegmentReturnsActiveFullSet(t *testing.T) {
+	cache := NewMySegmentsCache()
+	if err := cache.Update("alpha", set.NewSet("user-1", "user-2", "removed"), set.NewSet()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Update("beta", set.NewSet("user-2"), set.NewSet()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Update("alpha", set.NewSet(), set.NewSet("removed")); err != nil {
+		t.Fatal(err)
+	}
+	assert.ElementsMatch(t, []string{"user-1", "user-2"}, cache.KeysForSegment("alpha"))
+	assert.ElementsMatch(t, []string{"user-2"}, cache.KeysForSegment("beta"))
+	assert.Empty(t, cache.KeysForSegment("missing"))
+
+	err := cache.Update("alpha", set.NewSet("must-not-appear", 42), set.NewSet(7))
+	assert.Error(t, err)
+	assert.ElementsMatch(t, []string{"user-1", "user-2"}, cache.KeysForSegment("alpha"), "invalid updates must not partially mutate membership")
+	assert.Empty(t, cache.SegmentsForUser("must-not-appear"))
 }

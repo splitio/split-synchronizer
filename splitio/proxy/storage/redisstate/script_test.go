@@ -717,7 +717,7 @@ func TestResetAfterPartialSegmentWriteLeavesNoKeys(t *testing.T) {
 	opts.Owner, opts.Token = testOwner, testToken
 	w, err := NewWriter(rc, e.keys, testFp, opts, logging.NewLogger(nil))
 	require.Nil(t, err)
-	_, err = w.writeSegment("seg.one", []segKey{{"k1", 1}, {"k2", 1}}, nil, 1, false)
+	_, err = w.writeSegment("seg.one", []segKey{{"k1", 1}, {"k2", 1}}, nil, 1)
 	require.ErrorIs(t, err, errDropped, "an unclassified failure on chunk 2 drops the change")
 	require.Len(t, rc.calls, 1, "exactly chunk 1 reached Redis")
 	assert.Equal(t, noCursor, rc.calls[0].cursor, "chunk 1 carries no real cursor")
@@ -976,7 +976,7 @@ func TestSegmentTieAcrossChunks(t *testing.T) {
 	opts.Owner, opts.Token = testOwner, testToken
 	w, err := NewWriter(rc, e.keys, testFp, opts, logging.NewLogger(nil))
 	require.Nil(t, err)
-	_, err = w.writeSegment("seg.chunk", []segKey{{"k4", 5}, {"k5", 5}}, []segKey{{"k4", 5}}, 5, false)
+	_, err = w.writeSegment("seg.chunk", []segKey{{"k4", 5}, {"k5", 5}}, []segKey{{"k4", 5}}, 5)
 	require.Nil(t, err)
 	require.Len(t, rc.calls, 3, "one Eval per chunk")
 	assert.Equal(t, segEval{cursor: noCursor, adds: []string{"k4"}}, rc.calls[0], "chunk 1 is the first add, no real cursor")
@@ -1124,7 +1124,7 @@ func TestScriptPurgeRetentionBoundary(t *testing.T) {
 // TestClassifyMisconfIsTransient checks that a MISCONF reply (Redis refuses writes after a failed background save) is
 // retried like the other server-state errors instead of being dropped as unknown.
 func TestClassifyMisconfIsTransient(t *testing.T) {
-	err := errors.New("MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled.")
+	err := errors.New("MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled")
 	assert.Equal(t, errTransient, classify(err))
 }
 

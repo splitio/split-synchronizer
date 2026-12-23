@@ -37,7 +37,7 @@ func redisStateTestConfig(t *testing.T) *pconf.Main {
 	cfg.FlagSpecVersion = "1.2"
 	cfg.Storage.Redis.Enabled = true
 	cfg.Storage.Redis.RetentionHours = 168
-	cfg.Storage.Redis.LeaseTtlMs = 6000
+	cfg.Storage.Redis.LeaseTTLMs = 6000
 	cfg.Storage.Redis.WriteMaxAttempts = 3
 	cfg.Storage.Redis.WriteBackoffMaxMs = 1000
 	cfg.Storage.Redis.MaxPendingChanges = 1000
@@ -280,7 +280,7 @@ func TestLeaseTtlValidation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := redisStateTestConfig(t)
-			cfg.Storage.Redis.LeaseTtlMs = tc.ttl
+			cfg.Storage.Redis.LeaseTTLMs = tc.ttl
 
 			err := validateRedisStateSettings(&cfg.Storage.Redis)
 			if !tc.wantErr {

@@ -2149,7 +2149,7 @@ func TestClassifyRedisErrors(t *testing.T) {
 		{"lua wrapped READONLY wins over lua error", "ERR user_script:1: READONLY You can't write against a read only replica. script: 0753be4445ca355585f921a9dcf10d124588b3b9, on @user_script:1.", errConfig},
 		{"lua wrapped BUSY", "ERR Error running script (call to f_1a2b): @user_script:1: BUSY Redis is busy running a script.", errTransient},
 		{"lua wrapped WRONGTYPE is permanent", "ERR user_script:1: WRONGTYPE Operation against a key holding the wrong kind of value script: 691ad66b169ddb9e0d5fb480aeb7c7887a2c4b59, on @user_script:1.", errPermanent},
-		{"NOAUTH is transient", "NOAUTH Authentication required.", errTransient},
+		{"NOAUTH is transient", "NOAUTH Authentication required", errTransient},
 		{"unlisted text is unknown", "something Redis has never said", errUnknown},
 	}
 	for _, c := range cases {
@@ -2165,7 +2165,7 @@ func TestWrongTypeMetaFailsRound(t *testing.T) {
 	meta := e.w.keys.Meta()
 	e.client.fail = func(n int, c wtCall) error {
 		if n <= opts.MaxAttempts && slices.Contains(c.keys, meta) {
-			return errors.New("ERR user_script:1: PROXY_META_WRONGTYPE script: 0, on @user_script:1.")
+			return errors.New("ERR user_script:1: PROXY_META_WRONGTYPE script: 0, on @user_script:1")
 		}
 		return nil
 	}
@@ -2434,8 +2434,8 @@ func TestClassifyClusterErrorsAndEchoedMarkers(t *testing.T) {
 	}{
 		{errors.New("MOVED 3999 127.0.0.1:6381"), errTransient},
 		{errors.New("ASK 3999 127.0.0.1:6381"), errTransient},
-		{errors.New("NOREPLICAS Not enough good replicas to write."), errTransient},
-		{errors.New("EXECABORT Transaction discarded because of previous errors."), errTransient},
+		{errors.New("NOREPLICAS Not enough good replicas to write"), errTransient},
+		{errors.New("EXECABORT Transaction discarded because of previous errors"), errTransient},
 		{errors.New("ERR max number of clients reached"), errTransient},
 		{errors.New("redis: connection pool timeout"), errTransient},
 		{errors.New("ERR max number of clients reached, try later"), errUnknown},
@@ -2460,7 +2460,7 @@ func TestClassifyTablePinnedToRealErrorStrings(t *testing.T) {
 		{"direct WRONGTYPE", "WRONGTYPE Operation against a key holding the wrong kind of value", errPermanent},
 		{"lua WRONGTYPE", "ERR user_script:1: WRONGTYPE Operation against a key holding the wrong kind of value script: 691ad66b169ddb9e0d5fb480aeb7c7887a2c4b59, on @user_script:1.", errPermanent},
 		{"proxy bad args", "ERR PROXY_BAD_ARGS", errPermanent},
-		{"proxy meta wrongtype", "ERR user_script:1: PROXY_META_WRONGTYPE script: 0, on @user_script:1.", errTransient},
+		{"proxy meta wrongtype", "ERR user_script:1: PROXY_META_WRONGTYPE script: 0, on @user_script:1", errTransient},
 		{"proxy data wrongtype", "ERR user_script:1: PROXY_DATA_WRONGTYPE script: 0, on @user_script:1.", errPermanent},
 		{"proxy data wrongtype reply", "PROXY_DATA_WRONGTYPE", errPermanent},
 		{"lua runtime error", "ERR user_script:1: boom script: 82903a0434f1503e152f89c03c9acd881a0e8150, on @user_script:1.", errPermanent},
@@ -2473,9 +2473,9 @@ func TestClassifyTablePinnedToRealErrorStrings(t *testing.T) {
 		{"[quoted] LOADING", "LOADING Redis is loading the dataset in memory", errTransient},
 		{"[quoted] CLUSTERDOWN", "CLUSTERDOWN The cluster is down", errTransient},
 		{"[quoted] MOVED", "MOVED 3999 127.0.0.1:6381", errTransient},
-		{"[quoted] NOREPLICAS", "NOREPLICAS Not enough good replicas to write.", errTransient},
+		{"[quoted] NOREPLICAS", "NOREPLICAS Not enough good replicas to write", errTransient},
 		{"[quoted] CROSSSLOT", "CROSSSLOT Keys in request don't hash to the same slot", errPermanent},
-		{"[quoted] NOAUTH", "NOAUTH Authentication required.", errTransient},
+		{"[quoted] NOAUTH", "NOAUTH Authentication required", errTransient},
 		{"[quoted] MISCONF", "MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk.", errTransient},
 		{"[quoted] WRONGPASS", "WRONGPASS invalid username-password pair or user is disabled.", errUnknown},
 		{"[quoted] unlisted", "ERR something Redis has never said", errUnknown},
@@ -4485,7 +4485,7 @@ func TestCursorOnlyRefusalIsLoggedAndFreezes(t *testing.T) {
 	e := newWtEnv(t, wtOptions())
 	e.client.fail = func(int, wtCall) error { return errors.New("PROXY_BAD_ARGS cursor") }
 	field := e.w.keys.FlagCursorField()
-	refused, err := e.w.writeEntities("flag write", FlagScript, e.w.keys.FlagKeys(), field, nil, 5, nil)
+	refused, err := e.w.writeEntities("flag write", e.w.keys.FlagKeys(), field, nil, 5, nil)
 	require.NoError(t, err)
 	assert.True(t, refused)
 	assert.Contains(t, e.log.errorText(), "PROXY_BAD_ARGS", "the refusal of the cursor-only call is logged with the Redis text")
@@ -4584,10 +4584,7 @@ func ftStartRedis(t *testing.T) *ftServer {
 	admin := goredis.NewClient(&goredis.Options{Addr: fmt.Sprintf("127.0.0.1:%d", port), MaxRetries: -1, ReadTimeout: 30 * time.Second})
 	t.Cleanup(func() { _ = admin.Close() })
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if admin.Ping(context.Background()).Err() == nil {
-			break
-		}
+	for admin.Ping(context.Background()).Err() != nil {
 		require.True(t, time.Now().Before(deadline), "own redis-server did not start")
 		time.Sleep(20 * time.Millisecond)
 	}

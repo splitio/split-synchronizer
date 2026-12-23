@@ -45,7 +45,8 @@ func parseRedisOptions(cfg *conf.Redis, strict bool) (*config.RedisConfig, error
 		TLSConfig:    tlsCfg,
 	}
 
-	if cfg.SentinelReplication {
+	switch {
+	case cfg.SentinelReplication:
 		if !strict {
 			redisCfg.SentinelAddresses = strings.Split(cfg.SentinelAddresses, ",")
 			redisCfg.SentinelMaster = cfg.SentinelMaster
@@ -59,7 +60,7 @@ func parseRedisOptions(cfg *conf.Redis, strict bool) (*config.RedisConfig, error
 		if redisCfg.SentinelMaster == "" {
 			return nil, errors.New("sentinel master must not be empty")
 		}
-	} else if cfg.ClusterMode {
+	case cfg.ClusterMode:
 		redisCfg.ClusterKeyHashTag = cfg.ClusterKeyHashTag
 		if !strict {
 			redisCfg.ClusterNodes = strings.Split(cfg.ClusterNodes, ",")
@@ -69,7 +70,7 @@ func parseRedisOptions(cfg *conf.Redis, strict bool) (*config.RedisConfig, error
 		if len(redisCfg.ClusterNodes) == 0 {
 			return nil, errors.New("cluster nodes must not be empty")
 		}
-	} else {
+	default:
 		if strict && (cfg.Port < 1 || cfg.Port > 65535) {
 			return nil, fmt.Errorf("redis port must be 1..65535, got %d", cfg.Port)
 		}
@@ -166,7 +167,7 @@ func parseTLSConfig(opt *conf.Redis, strict bool) (*tls.Config, error) {
 	if len(opt.TLSCACertificates) > 0 {
 		certPool := x509.NewCertPool()
 		for _, cacert := range opt.TLSCACertificates {
-			pemData, err := os.ReadFile(cacert)
+			pemData, err := os.ReadFile(cacert) //nolint:gosec // The CA certificate path is explicit operator configuration.
 			if err != nil {
 				return nil, fmt.Errorf("failed to load root certificate: %w", err)
 			}
@@ -178,7 +179,7 @@ func parseTLSConfig(opt *conf.Redis, strict bool) (*tls.Config, error) {
 		cfg.RootCAs = certPool
 	}
 
-	cfg.InsecureSkipVerify = opt.TLSSkipNameValidation
+	cfg.InsecureSkipVerify = opt.TLSSkipNameValidation //nolint:gosec // Explicit user option; strict mode verifies the chain in VerifyConnection.
 	if strict && opt.TLSSkipNameValidation {
 		// InsecureSkipVerify also turns the chain check off, so the chain is verified here without a host name
 		cfg.VerifyConnection = verifyChainWithoutName(cfg.RootCAs)
@@ -197,7 +198,7 @@ func parseTLSConfig(opt *conf.Redis, strict bool) (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{certPair}
 	} else if opt.TLSClientKey != opt.TLSClientCertificate {
 		// If they aren't both set, and they aren't equal, it means that only one is set, which is invalid.
-		return nil, errors.New("You must provide either both client certificate and client private key, or none")
+		return nil, errors.New("you must provide either both client certificate and client private key, or none")
 	}
 
 	return &cfg, nil

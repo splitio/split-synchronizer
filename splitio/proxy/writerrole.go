@@ -516,10 +516,7 @@ func (s *redisStateSupervisor) startWriter(t *term) error {
 	s.splits.WithRedisWriter(t.w)
 	s.rbs.WithRedisWriter(t.w)
 	s.segments.WithRedisWriter(t.w)
-	if err := t.w.Start(s.gate.wrap(storage.NewRedisStateSource(s.splits, s.rbs, s.segments))); err != nil {
-		return err
-	}
-	return nil
+	return t.w.Start(s.gate.wrap(storage.NewRedisStateSource(s.splits, s.rbs, s.segments)))
 }
 
 // errTermFenced is the start result of a term whose stopped state was already published (self-fence or step down).

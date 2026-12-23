@@ -55,9 +55,9 @@ func TestIsTransientTyped(t *testing.T) {
 		{"ASK reply wrapped", fmt.Errorf("cmd: %w", f4bRedisErr("ASK 3999 127.0.0.1:6381")), true},
 		{"pool timeout", errors.New("redis: connection pool timeout"), true},
 		{"WRONGTYPE is not transient", f4bRedisErr("WRONGTYPE Operation against a key holding the wrong kind of value"), false},
-		{"NOAUTH is not transient", f4bRedisErr("NOAUTH Authentication required."), false},
+		{"NOAUTH is not transient", f4bRedisErr("NOAUTH Authentication required"), false},
 		{"NOPERM is not transient", f4bRedisErr("NOPERM this user has no permissions"), false},
-		{"auth text without redis type is not transient", errors.New("NOAUTH Authentication required."), false},
+		{"auth text without redis type is not transient", errors.New("NOAUTH Authentication required"), false},
 		{"other redis error is not transient", f4bRedisErr("ERR syntax error"), false},
 		{"plain error", errors.New("boom"), false},
 	}

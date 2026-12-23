@@ -18,18 +18,10 @@ const (
 	FencedMarker = "PROXY_FENCED"
 )
 
-// wrongTypeMarker is the Redis error for a key that holds another type. Retrying can not fix it, so the writer treats
-// it like a refused chunk: the entity is isolated, skipped instead of stalling the queue.
-const wrongTypeMarker = "WRONGTYPE"
-
 // ErrorHasMarker reports whether err carries the given script refusal marker
 func ErrorHasMarker(err error, marker string) bool {
 	return err != nil && strings.Contains(err.Error(), marker)
 }
-
-// maxIntDigits bounds the digits isint accepts: Lua numbers are doubles, which hold integers exactly up to 2^53
-// (16 digits), so a longer number would be stored rounded.
-const maxIntDigits = 15
 
 // luaPrelude defines the helpers every script shares: isint accepts only optionally signed decimal integers of at most
 // 15 digits (so "1.5", "1e3", "" and numbers a double would round are refused) and nowMs reads the Redis clock, so the

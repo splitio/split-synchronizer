@@ -190,8 +190,15 @@ func restoreSegment(s *ProxySegmentStorageImpl, st redisstate.SegmentState) erro
 		return errSegmentCollectionNotRestorable
 	}
 	item := persistent.SegmentChangesItem{
-		Name: st.Name,
-		Keys: make(map[string]persistent.SegmentKey, len(st.Active)+len(st.Removed)),
+		Name:               st.Name,
+		Keys:               make(map[string]persistent.SegmentKey, len(st.Active)+len(st.Removed)),
+		ExactCursorPresent: true,
+		ExactCursor:        st.ChangeNumber,
+	}
+	if s.upstream != nil && st.ChangeNumber >= 0 {
+		item.FloorPresent = true
+		item.Floor = st.ChangeNumber
+		item.FloorOrigin = persistent.SegmentFloorOriginRestoredCursor
 	}
 	added := set.NewSet()
 	for key, cn := range st.Active {

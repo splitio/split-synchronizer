@@ -82,7 +82,7 @@ type RedisState struct {
 	ChunkSize          int64      `json:"chunkSize" s-cli:"redis-state-chunk-size" s-def:"1000" s-desc:"Entities written per Redis script call (1 to 10000)"`
 	PurgeBatch         int64      `json:"purgeBatch" s-cli:"redis-state-purge-batch" s-def:"500" s-desc:"Expired entries removed per Redis purge script call (1 to 5000)"`
 	StopTimeoutMs      int64      `json:"stopTimeoutMs" s-cli:"redis-state-stop-timeout-ms" s-def:"10000" s-desc:"Maximum time to drain queued Redis writes on shutdown (1 to 60000); the process manager grace period must exceed it plus the other shutdown stops"`
-	LeaseTtlMs         int64      `json:"leaseTtlMs" s-cli:"redis-state-lease-ttl-ms" s-def:"15000" s-desc:"Lease time to live in milliseconds (6000 to 3600000). The renew interval is a third of it. A proxy that cannot renew stops writing before the lease expires; lower values fail over faster"`
+	LeaseTTLMs         int64      `json:"leaseTtlMs" s-cli:"redis-state-lease-ttl-ms" s-def:"15000" s-desc:"Lease time to live in milliseconds (6000 to 3600000). The renew interval is a third of it. A proxy that cannot renew stops writing before the lease expires; lower values fail over faster"`
 	OfflineFingerprint string     `json:"offlineFingerprint" s-cli:"redis-state-offline-fingerprint" s-def:"" s-desc:"Offline mode only: the fingerprint of the environment that wrote the Redis state (copy it from the redis state writer log line of the online proxy). It is derived from the API key, flag spec version and flag sets, so treat it as sensitive"`
 	Connection         conf.Redis `json:"connection" s-nested:"true"`
 }

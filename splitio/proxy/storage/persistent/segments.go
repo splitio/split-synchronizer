@@ -22,8 +22,16 @@ type SegmentKey struct {
 
 // SegmentChangesItem represents an SplitChanges service response
 type SegmentChangesItem struct {
-	Name string
-	Keys map[string]SegmentKey
+	Name               string
+	Keys               map[string]SegmentKey
+	ExactCursorPresent bool
+	ExactCursor        int64
+	FloorPresent       bool
+	Floor              int64
+	FloorOrigin        string
+	RebuildGeneration  int64
+	RebuildTill        int64
+	RebuildDigest      string
 }
 
 type SegmentChangesCollection interface {
@@ -35,10 +43,13 @@ type SegmentChangesCollection interface {
 
 // SegmentChangesCollectionImpl represents a collection of SplitChangesItem
 type SegmentChangesCollectionImpl struct {
-	collection   CollectionWrapper
-	segmentsTill map[string]int64
-	logger       logging.LoggerInterface
-	mutex        sync.RWMutex
+	collection     CollectionWrapper
+	segmentsTill   map[string]int64
+	logger         logging.LoggerInterface
+	mutex          sync.RWMutex
+	rebuilds       CollectionWrapper
+	rebuildMarkers map[string]SegmentRebuildMarker
+	floors         map[string]SegmentHistoryFloor
 }
 
 func (c *SegmentChangesCollectionImpl) initialize() error {
@@ -49,55 +60,74 @@ func (c *SegmentChangesCollectionImpl) initialize() error {
 	}
 
 	tills := make(map[string]int64)
+	floors := make(map[string]SegmentHistoryFloor)
 	for _, segment := range all {
-		var cn int64 // 0
-		for _, key := range segment.Keys {
-			if key.ChangeNumber > cn {
-				cn = key.ChangeNumber
-			}
+		tills[segment.Name] = segmentCursor(segment)
+		if segment.FloorPresent {
+			floors[segment.Name] = segmentHistoryFloor(segment)
 		}
-		tills[segment.Name] = cn
 	}
 
 	c.segmentsTill = tills
+	c.floors = floors
 	return nil
 }
 
 // NewSegmentChangesCollection returns an instance of SegmentChangesCollection
 func NewSegmentChangesCollection(db DBWrapper, logger logging.LoggerInterface) *SegmentChangesCollectionImpl {
 	collection := &SegmentChangesCollectionImpl{
-		collection:   &BoltDBCollectionWrapper{db: db, name: segmentChangesCollectionName, logger: logger},
-		segmentsTill: make(map[string]int64, 0),
-		logger:       logger,
+		collection:     &BoltDBCollectionWrapper{db: db, name: segmentChangesCollectionName, logger: logger},
+		segmentsTill:   make(map[string]int64, 0),
+		logger:         logger,
+		rebuilds:       &BoltDBCollectionWrapper{db: db, name: segmentRebuildCollectionName, logger: logger},
+		rebuildMarkers: make(map[string]SegmentRebuildMarker),
+		floors:         make(map[string]SegmentHistoryFloor),
 	}
 	collection.initialize()
+	if err := collection.initializeRebuildMarkers(); err != nil {
+		logger.Error("error initializing segment rebuild markers:", err)
+	}
 	return collection
 }
 
 // Update persists a segmentChanges update
 func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, cn int64) error {
+	return c.update(name, toAdd, toRemove, cn, false)
+}
+
+func (c *SegmentChangesCollectionImpl) update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, cn int64, deferClear bool) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	segmentItem, err := c.fetch(name)
-	if err != nil && !errors.Is(err, ErrorKeyNotFound) && !errors.Is(err, ErrorBucketNotFound) {
-		// The record cannot be read and applying a delta on top of it is not possible. Drop it and forget the change
-		// number so the next fetch starts from -1 and rebuilds the segment from a full snapshot. This update is not applied.
-		c.logger.Error(fmt.Sprintf("segment %s is unreadable, dropping it so it is rebuilt from a full snapshot: %s", name, err))
-		if delErr := c.collection.Delete([]byte(name)); delErr != nil {
-			// the caller skips its own log for ErrSegmentUnreadable, so the failed drop is logged here
-			c.logger.Error(fmt.Sprintf("segment %s could not be dropped: %s", name, delErr))
-			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v): %w", name, delErr, err, ErrSegmentUnreadable)
+	marker, rebuilding := c.rebuildMarkers[name]
+	var segmentItem *SegmentChangesItem
+	var err error
+	if rebuilding {
+		segmentItem = &SegmentChangesItem{Name: name, Keys: make(map[string]SegmentKey, toAdd.Size()+toRemove.Size())}
+	} else {
+		segmentItem, err = c.fetch(name)
+		if errors.Is(err, ErrSegmentUnreadable) {
+			c.logger.Error(fmt.Sprintf("segment %s is unreadable, preparing a full rebuild: %s", name, err))
+			if _, markerErr := c.ensureSegmentRebuildMarker(name); markerErr != nil {
+				return fmt.Errorf("persisting rebuild marker for segment %s: %w (read error: %v): %w", name, markerErr, err, ErrSegmentUnreadable)
+			}
+			if delErr := c.collection.Delete([]byte(name)); delErr != nil {
+				c.logger.Error(fmt.Sprintf("segment %s could not be dropped: %s", name, delErr))
+				return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v): %w", name, delErr, err, ErrSegmentUnreadable)
+			}
+			delete(c.segmentsTill, name)
+			return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w", name, err)
 		}
-		delete(c.segmentsTill, name)
-		return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w: %w", name, err, ErrSegmentUnreadable)
-	}
-	if segmentItem == nil {
-		segmentItem = &SegmentChangesItem{}
-		segmentItem.Name = name
-		segmentItem.Keys = make(map[string]SegmentKey, toAdd.Size()+toRemove.Size())
+		if err != nil && !errors.Is(err, ErrorKeyNotFound) && !errors.Is(err, ErrorBucketNotFound) {
+			return fmt.Errorf("error reading segment %s before update: %w", name, err)
+		}
+		if segmentItem == nil {
+			segmentItem = &SegmentChangesItem{Name: name, Keys: make(map[string]SegmentKey, toAdd.Size()+toRemove.Size())}
+		}
 	}
 
+	added := make([]string, 0, toAdd.Size())
+	removed := make([]string, 0, toRemove.Size())
 	for _, removedKey := range toRemove.List() {
 		strKey, ok := removedKey.(string)
 		if !ok {
@@ -105,14 +135,9 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 			continue
 		}
 		c.logger.Debug("Removing", strKey, "from", name)
-		segmentItem.Keys[strKey] = SegmentKey{
-			Name:         strKey,
-			Removed:      true,
-			ChangeNumber: cn,
-		}
-
+		removed = append(removed, strKey)
+		segmentItem.Keys[strKey] = SegmentKey{Name: strKey, Removed: true, ChangeNumber: cn}
 	}
-
 	for _, addedKey := range toAdd.List() {
 		strKey, ok := addedKey.(string)
 		if !ok {
@@ -120,16 +145,30 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 			continue
 		}
 		c.logger.Debug("Adding", strKey, "in", name)
-		segmentItem.Keys[strKey] = SegmentKey{
-			Name:         strKey,
-			Removed:      false,
-			ChangeNumber: cn,
-		}
+		added = append(added, strKey)
+		segmentItem.Keys[strKey] = SegmentKey{Name: strKey, Removed: false, ChangeNumber: cn}
 	}
 
-	err = c.collection.SaveAs([]byte(name), segmentItem)
-	if err != nil {
+	segmentItem.ExactCursorPresent = true
+	segmentItem.ExactCursor = cn
+	if rebuilding {
+		segmentItem.FloorPresent = true
+		segmentItem.Floor = cn
+		segmentItem.FloorOrigin = SegmentFloorOriginRebuild
+		segmentItem.RebuildGeneration = marker.Generation
+		segmentItem.RebuildTill = cn
+		segmentItem.RebuildDigest = SegmentRebuildDigest(name, added, removed)
+	}
+	if err = c.collection.SaveAs([]byte(name), segmentItem); err != nil {
 		return fmt.Errorf("error saving segment changes to bolt: %w", err)
+	}
+	if rebuilding {
+		c.floors[name] = segmentHistoryFloor(*segmentItem)
+		if !deferClear {
+			if err := c.clearSegmentRebuildMarkerLocked(name, marker.Generation); err != nil {
+				return fmt.Errorf("error clearing rebuild marker for segment %s: %w", name, err)
+			}
+		}
 	}
 	c.segmentsTill[name] = cn
 	return nil
@@ -142,17 +181,11 @@ func (c *SegmentChangesCollectionImpl) Restore(item SegmentChangesItem) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	var till int64
-	for _, key := range item.Keys {
-		if key.ChangeNumber > till {
-			till = key.ChangeNumber
-		}
-	}
-
 	if err := c.collection.SaveAs([]byte(item.Name), &item); err != nil {
 		return fmt.Errorf("error restoring segment changes to bolt: %w", err)
 	}
-	c.segmentsTill[item.Name] = till
+	c.segmentsTill[item.Name] = segmentCursor(item)
+	c.updateFloorViewLocked(item)
 	return nil
 }
 
@@ -185,7 +218,7 @@ func decodeSegmentItem(name string, item []byte) (*SegmentChangesItem, error) {
 	var q SegmentChangesItem
 	errq := dec.Decode(&q)
 	if errq != nil {
-		return nil, fmt.Errorf("decoding segment %s: %w", name, errq)
+		return nil, fmt.Errorf("decoding segment %s: %w: %w", name, errq, ErrSegmentUnreadable)
 	}
 	return &q, nil
 }
@@ -224,6 +257,9 @@ func (c *SegmentChangesCollectionImpl) FetchAll() ([]SegmentChangesItem, error) 
 func (c *SegmentChangesCollectionImpl) ChangeNumber(segment string) int64 {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
+	if _, pending := c.rebuildMarkers[segment]; pending {
+		return -1
+	}
 	value, exists := c.segmentsTill[segment]
 	if exists {
 		return value

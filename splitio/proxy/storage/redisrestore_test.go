@@ -18,14 +18,15 @@ import (
 
 	"context"
 	"fmt"
-	goredis "github.com/redis/go-redis/v9"
-	config "github.com/splitio/go-split-commons/v10/conf"
-	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"os"
 	"runtime"
 	"strconv"
 	"syscall"
 	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+	config "github.com/splitio/go-split-commons/v10/conf"
+	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 )
 
 // restoreFromRedisState applies a collected BootState through the sink the same way ReadInto does: flags and
@@ -78,7 +79,7 @@ type restoreStores struct {
 	writes *redisWriteCounter
 }
 
-func newRestoreStores(t *testing.T) restoreStores {
+func newRestoreStores(t *testing.T, options ...ProxySegmentStorageOption) restoreStores {
 	t.Helper()
 	logger := logging.NewLogger(nil)
 	dbw, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "state.db"), nil)
@@ -89,7 +90,7 @@ func newRestoreStores(t *testing.T) restoreStores {
 		db:     dbw,
 		splits: NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), false),
 		rbs:    NewProxyRuleBasedSegmentsStorage(dbw, logger, false),
-		segs:   NewProxySegmentStorage(dbw, logger, false),
+		segs:   NewProxySegmentStorage(dbw, logger, false, options...),
 		writes: &redisWriteCounter{},
 	}
 	st.splits.WithRedisWriter(st.writes)
@@ -283,6 +284,57 @@ func TestSkippedSegmentHasNoCursorSoFirstSyncFetchesIt(t *testing.T) {
 	names := st.splits.SegmentNames()
 	assert.True(t, names.Has("s1"), "flag segment s1 must be in SegmentNames")
 	assert.True(t, names.Has("s2"), "flag segment s2 must be in SegmentNames so the first sync reaches it")
+}
+
+func TestRestoreAboveCursorSegmentNeverReachesSDK(t *testing.T) {
+	for _, online := range []bool{false, true} {
+		for _, cursor := range []int64{0, 10} {
+			t.Run(fmt.Sprintf("online=%t cursor=%d", online, cursor), func(t *testing.T) {
+				var options []ProxySegmentStorageOption
+				if online {
+					options = append(options, WithSegmentUpstreamFallback(&fakeUpstreamSegmentFetcher{}))
+				}
+				st := newRestoreStores(t, options...)
+				sibling := redisstate.SegmentState{Name: "sibling", Active: map[string]int64{"member": cursor}, ChangeNumber: cursor}
+				partial := redisstate.SegmentState{
+					Name: "partial", ChangeNumber: 10,
+					Active: map[string]int64{"partial-active": 11}, Removed: map[string]int64{"partial-removal": 11},
+				}
+				state := redisstate.BootState{
+					Status: redisstate.BootValid, Segments: []redisstate.SegmentState{sibling, partial},
+					SegmentCursors: map[string]int64{"sibling": cursor}, SkippedSegments: []string{"partial"},
+					SkipReasons: map[string]string{"partial": "above committed cursor"},
+				}
+				require.NoError(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+
+				collection := st.segs.db.(*persistent.SegmentChangesCollectionImpl)
+				item, err := collection.Fetch("sibling")
+				require.NoError(t, err)
+				assert.True(t, item.ExactCursorPresent)
+				assert.Equal(t, cursor, item.ExactCursor)
+				assert.Equal(t, online, item.FloorPresent)
+				if online {
+					assert.Equal(t, cursor, item.Floor)
+					assert.Equal(t, persistent.SegmentFloorOriginRestoredCursor, item.FloorOrigin)
+				} else {
+					assert.Empty(t, item.FloorOrigin)
+				}
+				assert.Zero(t, item.RebuildGeneration)
+				assert.Empty(t, item.RebuildDigest)
+				membership, err := st.segs.SegmentsFor("member")
+				require.NoError(t, err)
+				assert.Contains(t, membership, "sibling")
+
+				changes, err := st.segs.ChangesSince("partial", -1)
+				assert.Nil(t, changes)
+				assert.ErrorIs(t, err, ErrSegmentNotFound)
+				partialCursor, err := st.segs.ChangeNumber("partial")
+				require.NoError(t, err)
+				assert.Equal(t, int64(-1), partialCursor)
+				assert.NotContains(t, state.SegmentCursors, "partial")
+			})
+		}
+	}
 }
 
 func TestRestoreAppliesCommittedCursors(t *testing.T) {

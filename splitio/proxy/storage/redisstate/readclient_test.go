@@ -1,10 +1,14 @@
 package redisstate
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"fmt"
+	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -272,4 +276,205 @@ func TestReadClientCallReturnsAtContextDeadline(t *testing.T) {
 	_, err = rc.HGetAll(ctx, "k")
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 5*time.Second, "the call must end near the 300 ms deadline, not at the 30 s socket timeout")
+}
+
+func TestRedisReadClientConfigGetCommandAndContext(t *testing.T) {
+	for _, protocol := range []int{2, 3} {
+		t.Run(fmt.Sprintf("RESP%d", protocol), func(t *testing.T) {
+			t.Run("noeviction and exact command", func(t *testing.T) {
+				srv := newConfigRESPserver(t, configValueReply(protocol, "noeviction"), false)
+				rc := newConfigRESPclient(t, srv.ln.Addr().String(), protocol)
+				got, err := rc.ConfigGet(context.Background(), "maxmemory-policy")
+				require.NoError(t, err)
+				assert.Equal(t, "noeviction", got)
+				assert.Equal(t, []string{"config", "get", "maxmemory-policy"}, srv.configCommand(t))
+			})
+
+			t.Run("absent parameter", func(t *testing.T) {
+				srv := newConfigRESPserver(t, configValueReply(protocol, ""), false)
+				rc := newConfigRESPclient(t, srv.ln.Addr().String(), protocol)
+				got, err := rc.ConfigGet(context.Background(), "maxmemory-policy")
+				require.NoError(t, err)
+				assert.Empty(t, got)
+				assert.Equal(t, []string{"config", "get", "maxmemory-policy"}, srv.configCommand(t))
+			})
+
+			t.Run("redis error", func(t *testing.T) {
+				srv := newConfigRESPserver(t, "-ERR config denied\r\n", false)
+				rc := newConfigRESPclient(t, srv.ln.Addr().String(), protocol)
+				got, err := rc.ConfigGet(context.Background(), "maxmemory-policy")
+				require.Error(t, err)
+				assert.Empty(t, got)
+				assert.Contains(t, err.Error(), "config denied")
+				assert.Equal(t, []string{"config", "get", "maxmemory-policy"}, srv.configCommand(t))
+			})
+
+			t.Run("already cancelled context", func(t *testing.T) {
+				srv := newConfigRESPserver(t, configValueReply(protocol, "noeviction"), false)
+				rc := newConfigRESPclient(t, srv.ln.Addr().String(), protocol)
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				got, err := rc.ConfigGet(ctx, "maxmemory-policy")
+				assert.Empty(t, got)
+				assert.ErrorIs(t, err, context.Canceled)
+			})
+
+			t.Run("deadline interrupts stalled reply", func(t *testing.T) {
+				srv := newConfigRESPserver(t, "", true)
+				rc := newConfigRESPclient(t, srv.ln.Addr().String(), protocol)
+				ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				got, err := rc.ConfigGet(ctx, "maxmemory-policy")
+				assert.Empty(t, got)
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Less(t, time.Since(start), 2*time.Second)
+				assert.Equal(t, []string{"config", "get", "maxmemory-policy"}, srv.configCommand(t))
+			})
+		})
+	}
+}
+
+func configValueReply(protocol int, value string) string {
+	if value == "" {
+		if protocol == 3 {
+			return "%0\r\n"
+		}
+		return "*0\r\n"
+	}
+	kind := "*2"
+	if protocol == 3 {
+		kind = "%1"
+	}
+	return fmt.Sprintf("%s\r\n$16\r\nmaxmemory-policy\r\n$%d\r\n%s\r\n", kind, len(value), value)
+}
+
+const configHelloRESP3 = "%7\r\n" +
+	"$6\r\nserver\r\n$5\r\nredis\r\n" +
+	"$7\r\nversion\r\n$5\r\n9.0.0\r\n" +
+	"$5\r\nproto\r\n:3\r\n" +
+	"$2\r\nid\r\n:1\r\n" +
+	"$4\r\nmode\r\n$10\r\nstandalone\r\n" +
+	"$4\r\nrole\r\n$6\r\nmaster\r\n" +
+	"$7\r\nmodules\r\n*0\r\n"
+
+type configRESPserver struct {
+	ln       net.Listener
+	commands chan []string
+	done     chan struct{}
+	stall    bool
+}
+
+func newConfigRESPserver(t *testing.T, reply string, stall bool) *configRESPserver {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := &configRESPserver{ln: ln, commands: make(chan []string, 8), done: make(chan struct{}), stall: stall}
+	go s.serve(reply)
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case <-s.done:
+		case <-time.After(2 * time.Second):
+			t.Error("CONFIG RESP server did not stop")
+		}
+	})
+	return s
+}
+
+func (s *configRESPserver) serve(reply string) {
+	defer close(s.done)
+	conn, err := s.ln.Accept()
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	reader := bufio.NewReader(conn)
+	for {
+		cmd, err := readRESPcommand(reader)
+		if err != nil {
+			return
+		}
+		s.commands <- cmd
+		var out string
+		switch strings.ToLower(cmd[0]) {
+		case "hello":
+			out = configHelloRESP3
+		case "config":
+			if s.stall {
+				continue
+			}
+			out = reply
+		default:
+			out = "+OK\r\n"
+		}
+		if _, err := conn.Write([]byte(out)); err != nil {
+			return
+		}
+	}
+}
+
+func (s *configRESPserver) configCommand(t *testing.T) []string {
+	t.Helper()
+	for {
+		select {
+		case cmd := <-s.commands:
+			if strings.EqualFold(cmd[0], "config") {
+				return cmd
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("CONFIG command was not received")
+			return nil
+		}
+	}
+}
+
+func readRESPcommand(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	if len(line) < 3 || line[0] != '*' {
+		return nil, fmt.Errorf("expected RESP array, got %q", line)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+	if err != nil {
+		return nil, err
+	}
+	parts := make([]string, n)
+	for i := range parts {
+		line, err = r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		if len(line) < 3 || line[0] != '$' {
+			return nil, fmt.Errorf("expected RESP bulk string, got %q", line)
+		}
+		size, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, size+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		parts[i] = string(buf[:size])
+	}
+	return parts, nil
+}
+
+func newConfigRESPclient(t *testing.T, addr string, protocol int) *RedisReadClient {
+	t.Helper()
+	rc := &RedisReadClient{client: goredis.NewClient(&goredis.Options{
+		Addr:                  addr,
+		Protocol:              protocol,
+		DisableIdentity:       true,
+		MaxRetries:            0,
+		DialTimeout:           time.Second,
+		ReadTimeout:           time.Second,
+		WriteTimeout:          time.Second,
+		ContextTimeoutEnabled: true,
+	})}
+	t.Cleanup(func() { _ = rc.Close() })
+	return rc
 }

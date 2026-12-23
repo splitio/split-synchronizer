@@ -2,6 +2,7 @@ package optimized
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -13,6 +14,7 @@ type MySegmentsCache interface {
 	Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet) error
 	SegmentsForUser(key string) []string
 	KeyCount() int
+	KeysForSegment(segment string) []string
 }
 
 // MySegmentsCacheImpl implements the MySegmentsCache interface
@@ -36,6 +38,20 @@ func (m *MySegmentsCacheImpl) KeyCount() int {
 	return len(m.mySegments)
 }
 
+// KeysForSegment returns a snapshot of every active member of segment.
+func (m *MySegmentsCacheImpl) KeysForSegment(segment string) []string {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	keys := make([]string, 0)
+	for key, segments := range m.mySegments {
+		if m.isInSegment(segment, segments) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // SegmentsForUser returns the list of segments a certain user belongs to
 func (m *MySegmentsCacheImpl) SegmentsForUser(key string) []string {
 	m.mutex.RLock()
@@ -56,29 +72,27 @@ func (m *MySegmentsCacheImpl) Update(name string, toAdd *set.ThreadUnsafeSet, to
 
 	invalidAdded := []string{}
 	invalidRemoved := []string{}
-	for _, removedKey := range toRemove.List() {
-		strKey, ok := removedKey.(string)
-		if !ok {
-			invalidRemoved = append(invalidRemoved, fmt.Sprintf("%T::%+v", removedKey, removedKey))
-			continue
+	for _, key := range toAdd.List() {
+		if _, ok := key.(string); !ok {
+			invalidAdded = append(invalidAdded, fmt.Sprintf("%T::%+v", key, key))
 		}
-		m.removeSegmentForUser(strKey, name)
 	}
-
-	for _, addedKey := range toAdd.List() {
-		strKey, ok := addedKey.(string)
-		if !ok {
-			invalidAdded = append(invalidAdded, fmt.Sprintf("%T::%+v", addedKey, addedKey))
-			continue
+	for _, key := range toRemove.List() {
+		if _, ok := key.(string); !ok {
+			invalidRemoved = append(invalidRemoved, fmt.Sprintf("%T::%+v", key, key))
 		}
-		m.addSegmentToUser(strKey, name)
 	}
-
 	if len(invalidAdded) > 0 || len(invalidRemoved) > 0 {
 		return fmt.Errorf("invalid added and removed keys found: %s // %s",
 			strings.Join(invalidAdded, ","), strings.Join(invalidRemoved, ","))
 	}
 
+	for _, removedKey := range toRemove.List() {
+		m.removeSegmentForUser(removedKey.(string), name)
+	}
+	for _, addedKey := range toAdd.List() {
+		m.addSegmentToUser(addedKey.(string), name)
+	}
 	return nil
 }
 

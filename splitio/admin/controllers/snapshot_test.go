@@ -10,6 +10,7 @@ import (
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
+	proxyStorage "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -130,10 +131,12 @@ func TestDownloadProxySnapshotContentIDGolden(t *testing.T) {
 
 // plainSnapshotter only implements storage.Snapshotter, without content id support
 type plainSnapshotter struct {
-	data []byte
+	data  []byte
+	calls int
 }
 
 func (p *plainSnapshotter) GetRawSnapshot() ([]byte, error) {
+	p.calls++
 	return p.data, nil
 }
 
@@ -190,9 +193,9 @@ func (f *fakeContentSnapshotter) GetRawSnapshotWithContentID(flagSpecVersion str
 	return f.data, f.id, nil
 }
 
-func serveSnapshot(t *testing.T, db storage.Snapshotter) *httptest.ResponseRecorder {
+func serveSnapshot(t *testing.T, db storage.Snapshotter, guards ...SnapshotExportGuard) *httptest.ResponseRecorder {
 	t.Helper()
-	ctrl := NewSnapshotController(logging.NewLogger(nil), db, "123456", "1.3", nil)
+	ctrl := NewSnapshotController(logging.NewLogger(nil), db, "123456", "1.3", nil, guards...)
 
 	resp := httptest.NewRecorder()
 	ctx, router := gin.CreateTestContext(resp)
@@ -246,4 +249,111 @@ func TestDownloadSnapshotEmptyContentIDOmitsHeader(t *testing.T) {
 	snapRes, err := snapshot.Decode(resp.Body.Bytes())
 	assert.Nil(t, err)
 	assert.Equal(t, "123456", snapRes.Meta().Hash)
+}
+
+func restoreCapGuard(splits *proxyStorage.ProxySplitStorageImpl, rbs *proxyStorage.ProxyRuleBasedSegmentsStorageImpl, segments *proxyStorage.ProxySegmentStorageImpl, pending *bool) SnapshotExportGuard {
+	return func() bool {
+		return *pending || splits.RestoreCapActive() || rbs.RestoreCapActive() || segments.RestoreCapActive()
+	}
+}
+
+func TestSnapshotExportRefusedForEveryActiveRestoreCap(t *testing.T) {
+	for _, source := range []string{"redis", "snapshot-bolt"} {
+		for _, mode := range []string{"online", "offline"} {
+			for _, capName := range []string{"flag", "rbs", "segment-a", "segment-b"} {
+				t.Run(source+"/"+mode+"/"+capName, func(t *testing.T) {
+					splits := &proxyStorage.ProxySplitStorageImpl{}
+					rbs := &proxyStorage.ProxyRuleBasedSegmentsStorageImpl{}
+					segments := &proxyStorage.ProxySegmentStorageImpl{}
+					pending := false
+					switch capName {
+					case "flag":
+						splits.CapServedTill(10)
+					case "rbs":
+						rbs.CapServedTill(20)
+					case "segment-a":
+						segments.CapServedTill("a", 30)
+					case "segment-b":
+						segments.CapServedTill("b", 40)
+					}
+					snapshotter := &plainSnapshotter{data: []byte("payload")}
+					resp := serveSnapshot(t, snapshotter, restoreCapGuard(splits, rbs, segments, &pending))
+					assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+					assert.JSONEq(t, `{"error":"snapshot export is temporarily unavailable"}`, resp.Body.String())
+					assert.Zero(t, snapshotter.calls, "refusal must happen before snapshot generation")
+				})
+			}
+		}
+	}
+
+	t.Run("pending marker refuses then clear exports", func(t *testing.T) {
+		splits := &proxyStorage.ProxySplitStorageImpl{}
+		rbs := &proxyStorage.ProxyRuleBasedSegmentsStorageImpl{}
+		segments := &proxyStorage.ProxySegmentStorageImpl{}
+		pending := true
+		guard := restoreCapGuard(splits, rbs, segments, &pending)
+		snapshotter := &plainSnapshotter{data: []byte("payload")}
+		resp := serveSnapshot(t, snapshotter, guard)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		assert.Zero(t, snapshotter.calls)
+		pending = false
+		resp = serveSnapshot(t, snapshotter, guard)
+		assert.Equal(t, http.StatusOK, resp.Code)
+		assert.Equal(t, 1, snapshotter.calls)
+	})
+
+	t.Run("active observation remains refused after concurrent lift", func(t *testing.T) {
+		splits := &proxyStorage.ProxySplitStorageImpl{}
+		rbs := &proxyStorage.ProxyRuleBasedSegmentsStorageImpl{}
+		segments := &proxyStorage.ProxySegmentStorageImpl{}
+		pending := false
+		splits.CapServedTill(10)
+		rbs.CapServedTill(20)
+		segments.CapServedTill("segment", 30)
+		baseGuard := restoreCapGuard(splits, rbs, segments, &pending)
+		observed := make(chan struct{})
+		release := make(chan struct{})
+		guard := func() bool {
+			active := baseGuard()
+			if active {
+				close(observed)
+				<-release
+			}
+			return active
+		}
+		snapshotter := &plainSnapshotter{data: []byte("payload")}
+		done := make(chan struct{})
+		var resp *httptest.ResponseRecorder
+		go func() {
+			defer close(done)
+			resp = serveSnapshot(t, snapshotter, guard)
+		}()
+		select {
+		case <-observed:
+		case <-done:
+			t.Fatal("export returned without observing the active guard")
+		}
+		splits.LiftServedTillCap()
+		rbs.LiftServedTillCap()
+		segments.LiftServedTillCaps()
+		close(release)
+		<-done
+		assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		assert.Zero(t, snapshotter.calls)
+	})
+}
+
+func TestSnapshotExportRefusedWhenGuardTripsAfterReadingBytes(t *testing.T) {
+	calls := 0
+	guard := func() bool {
+		calls++
+		return calls > 1
+	}
+	snapshotter := &plainSnapshotter{data: []byte("payload")}
+	resp := serveSnapshot(t, snapshotter, guard)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+	assert.JSONEq(t, `{"error":"snapshot export is temporarily unavailable"}`, resp.Body.String())
+	assert.Equal(t, 1, snapshotter.calls, "the bytes were read once before the second check")
+	assert.Equal(t, 2, calls, "the guard is checked before and after reading the bytes")
+	assert.Empty(t, resp.Header().Get("Content-Disposition"), "no export headers on a refusal")
 }

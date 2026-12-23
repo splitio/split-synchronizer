@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +38,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
+	bolt "go.etcd.io/bbolt"
 )
 
 type syncManagerMock struct {
@@ -661,7 +664,10 @@ func isolatedStartTest(t *testing.T) bool {
 	if os.Getenv(startChildEnv) == t.Name() {
 		return true
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	// A hung child must fail with its output instead of stalling the whole package until the go test timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
@@ -2353,4 +2359,490 @@ func TestBootPeekFailureThenRedisFullReadFailsExits2(t *testing.T) {
 	if !logger.has("redis state holds no entities") {
 		t.Errorf("expected the empty redis state to fall back\nlogs:\n%s", logger.dump())
 	}
+}
+
+// bootSiblingFailClient fails the reads of one segment key with a terminal, non-retryable error.
+type bootSiblingFailClient struct {
+	*bootPopulatedClient
+	failKey string
+}
+
+func (f *bootSiblingFailClient) ZCard(ctx context.Context, key string) (int64, error) {
+	if key == f.failKey {
+		return 0, errors.New("ERR injected")
+	}
+	return f.bootPopulatedClient.ZCard(ctx, key)
+}
+
+func (f *bootSiblingFailClient) ZScan(ctx context.Context, key string, cursor uint64, match int64) ([]string, uint64, error) {
+	if key == f.failKey {
+		return nil, 0, errors.New("ERR injected")
+	}
+	return f.bootPopulatedClient.ZScan(ctx, key, cursor, match)
+}
+
+func TestBootDiscardsPrivateCandidateAfterSiblingReadFailure(t *testing.T) {
+	cases := []struct {
+		name     string
+		offline  bool
+		snapshot bool
+	}{
+		{name: "online with snapshot", offline: false, snapshot: true},
+		{name: "online without snapshot", offline: false, snapshot: false},
+		{name: "offline with snapshot", offline: true, snapshot: true},
+		{name: "offline without snapshot", offline: true, snapshot: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := bootTestConfig("")
+			if tc.snapshot {
+				cfg.Initialization.Snapshot = "/nonexistent/boot-snapshot.json"
+			}
+			cfg.Offline = tc.offline
+			if tc.offline {
+				cfg.Storage.Redis.OfflineFingerprint = bootTestFingerprint(cfg)
+			}
+
+			base := bootPopulatedRedis(t, cfg, 0)
+			client := &bootSiblingFailClient{
+				bootPopulatedClient: base,
+				failKey:             bootTestKeys(t, cfg).SegmentActive("s2"),
+			}
+
+			origOpen := newBootReadClient
+			newBootReadClient = func(*pconf.Main) (bootReadClient, error) { return client, nil }
+			t.Cleanup(func() { newBootReadClient = origOpen })
+
+			origApply := applyCommittedCursors
+			applied := 0
+			applyCommittedCursors = func(redisstate.BootState, *storage.ProxySplitStorageImpl, *storage.ProxyRuleBasedSegmentsStorageImpl, *storage.ProxySegmentStorageImpl) error {
+				applied++
+				return nil
+			}
+			t.Cleanup(func() { applyCommittedCursors = origApply })
+
+			sink := &bootRecordingSink{}
+			decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, newBootReadClient, sink)
+
+			// The sibling segment reached the private sink before the failing read on s2.
+			assert.Equal(t, []string{"s1"}, sink.segments, "sibling segment must be restored before the failure")
+
+			// The read failure is not a sink failure, so the boot falls back instead of failing.
+			if assert.NoError(t, err) {
+				assert.NotEqual(t, BootSourceRedis, decision.Source, "a discarded redis candidate must not go live")
+				if tc.snapshot {
+					assert.Equal(t, BootSourceSnapshotFile, decision.Source)
+				} else {
+					assert.Equal(t, BootSourceCold, decision.Source)
+				}
+			}
+			assert.Equal(t, 0, applied, "no committed cursor may be applied from a discarded candidate")
+			assert.Equal(t, 1, client.closes, "the read client must be closed exactly once")
+
+			if tc.offline && !tc.snapshot {
+				boot, _, offErr := bootOfflineRedis(&bootTestLogger{}, cfg, nil)
+				if boot != nil {
+					boot.dbInstance.Discard()
+				}
+				assertInvalidConfiguration(t, offErr)
+			}
+		})
+	}
+}
+
+// bootSourceFlagS1 is an active flag whose matcher references segment s1.
+func bootSourceFlagS1(cn int64) dtos.SplitDTO {
+	return dtos.SplitDTO{
+		Name:         "f",
+		Status:       "ACTIVE",
+		ChangeNumber: cn,
+		Conditions:   []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"s1"})}}},
+	}
+}
+
+// bootSourceSnapshot writes a Bolt payload file holding flag f (cn 10, references s1) plus what populate adds, and
+// returns its path. peekSnapshotSource reads this payload file directly, as production does after decoding a snapshot.
+func bootSourceSnapshot(t *testing.T, populate func(t *testing.T, db persistent.DBWrapper)) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "payload.db")
+	db, err := persistent.NewBoltWrapper(dbPath, nil)
+	if err != nil {
+		t.Fatalf("bolt payload: %v", err)
+	}
+	persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).Update([]dtos.SplitDTO{bootSourceFlagS1(10)}, nil, 10)
+	populate(t, db)
+	if err := db.Discard(); err != nil {
+		t.Fatalf("close bolt payload: %v", err)
+	}
+	return dbPath
+}
+
+func bootSourceRestoreS1(t *testing.T, db persistent.DBWrapper, item persistent.SegmentChangesItem) {
+	t.Helper()
+	if err := persistent.NewSegmentChangesCollection(db, logging.NewLogger(nil)).Restore(item); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bootSourceCorruptS1 stores an undecodable record under the segment bucket for s1.
+func bootSourceCorruptS1(t *testing.T, db persistent.DBWrapper) {
+	t.Helper()
+	var encoded bytes.Buffer
+	if err := gob.NewEncoder(&encoded).Encode("corrupt"); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte("SEGMENT_CHANGES_COLLECTION"))
+		if err != nil {
+			return err
+		}
+		return bucket.Put([]byte("s1"), encoded.Bytes())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bootSourceCorruptRecord stores an undecodable record under key in the named bucket.
+func bootSourceCorruptRecord(t *testing.T, db persistent.DBWrapper, bucket string, key string) {
+	t.Helper()
+	var encoded bytes.Buffer
+	if err := gob.NewEncoder(&encoded).Encode("corrupt"); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucket))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), encoded.Bytes())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBootSourceValidationRejectsUnreadableOrIncomplete(t *testing.T) {
+	complete := func(t *testing.T, db persistent.DBWrapper) {
+		bootSourceRestoreS1(t, db, persistent.SegmentChangesItem{Name: "s1", ExactCursorPresent: true, ExactCursor: 30})
+	}
+	pending := func(t *testing.T, db persistent.DBWrapper) {
+		complete(t, db)
+		if _, err := persistent.NewSegmentChangesCollection(db, logging.NewLogger(nil)).EnsureSegmentRebuild("s1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	floor := func(t *testing.T, db persistent.DBWrapper) {
+		bootSourceRestoreS1(t, db, persistent.SegmentChangesItem{
+			Name: "s1", ExactCursorPresent: true, ExactCursor: 30,
+			FloorPresent: true, Floor: 5, FloorOrigin: persistent.SegmentFloorOriginRebuild,
+		})
+	}
+	noop := func(t *testing.T, db persistent.DBWrapper) {}
+	corrupt := func(t *testing.T, db persistent.DBWrapper) { bootSourceCorruptS1(t, db) }
+	corruptFlag := func(t *testing.T, db persistent.DBWrapper) {
+		bootSourceCorruptRecord(t, db, "SPLIT_CHANGES_COLLECTION", "bad")
+	}
+	corruptRuleBased := func(t *testing.T, db persistent.DBWrapper) {
+		bootSourceCorruptRecord(t, db, "RULE_BASED_SEGMENTS_CHANGES_COLLECTION", "bad")
+	}
+	restoredCursorFloor := func(t *testing.T, db persistent.DBWrapper) {
+		bootSourceRestoreS1(t, db, persistent.SegmentChangesItem{
+			Name: "s1", ExactCursorPresent: true, ExactCursor: 30,
+			FloorPresent: true, Floor: 30, FloorOrigin: persistent.SegmentFloorOriginRestoredCursor,
+		})
+	}
+	rebuildFloor := func(gen int64, digest string, till int64) func(t *testing.T, db persistent.DBWrapper) {
+		return func(t *testing.T, db persistent.DBWrapper) {
+			bootSourceRestoreS1(t, db, persistent.SegmentChangesItem{
+				Name: "s1", ExactCursorPresent: true, ExactCursor: 30,
+				FloorPresent: true, Floor: 5, FloorOrigin: persistent.SegmentFloorOriginRebuild,
+				RebuildGeneration: gen, RebuildDigest: digest, RebuildTill: till,
+			})
+		}
+	}
+
+	cases := []struct {
+		name           string
+		offline        bool
+		populate       func(t *testing.T, db persistent.DBWrapper)
+		wantIneligible bool
+		wantEligible   bool
+	}{
+		{name: "undecodable segment record", populate: corrupt, wantIneligible: true},
+		{name: "undecodable segment record offline", offline: true, populate: corrupt, wantIneligible: true},
+		{name: "undecodable flag record", populate: corruptFlag, wantIneligible: true},
+		{name: "undecodable flag record offline", offline: true, populate: corruptFlag, wantIneligible: true},
+		{name: "undecodable rule-based segment record", populate: corruptRuleBased, wantIneligible: true},
+		{name: "undecodable rule-based segment record offline", offline: true, populate: corruptRuleBased, wantIneligible: true},
+		{name: "restored-cursor floor offline", offline: true, populate: restoredCursorFloor, wantIneligible: true},
+		{name: "restored-cursor floor online is eligible", populate: restoredCursorFloor, wantEligible: true},
+		{name: "flag references missing segment", populate: noop},
+		{name: "pending rebuild offline", offline: true, populate: pending, wantIneligible: true},
+		{name: "pending rebuild online is not ineligible", populate: pending, wantEligible: true},
+		{name: "rebuild-origin floor offline", offline: true, populate: floor, wantIneligible: true},
+		{name: "rebuild floor without digest online", populate: rebuildFloor(1, "", 5)},
+		{name: "rebuild floor without digest offline", offline: true, populate: rebuildFloor(1, "", 5), wantIneligible: true},
+		{name: "rebuild floor generation 0 online", populate: rebuildFloor(0, "d", 5)},
+		{name: "rebuild floor generation 0 offline", offline: true, populate: rebuildFloor(0, "d", 5), wantIneligible: true},
+		{name: "rebuild floor till differs from floor online", populate: rebuildFloor(1, "d", 6)},
+		{name: "rebuild floor till differs from floor offline", offline: true, populate: rebuildFloor(1, "d", 6), wantIneligible: true},
+		{name: "consistent rebuild floor online", populate: rebuildFloor(1, "d", 5), wantEligible: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := bootSourceSnapshot(t, tc.populate)
+			v, err := peekSnapshotSource(path, logging.NewLogger(nil), tc.offline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.ineligible != tc.wantIneligible {
+				t.Fatalf("ineligible = %v, want %v", v.ineligible, tc.wantIneligible)
+			}
+			if v.eligible() != tc.wantEligible {
+				t.Fatalf("eligible() = %v, want %v", v.eligible(), tc.wantEligible)
+			}
+			if v.eligible() {
+				return
+			}
+			good := bootSourceFixture(10, 20, map[string]int64{"s1": 30})
+			if got := selectBootSource(good, v); got != BootSourceRedis {
+				t.Fatalf("selectBootSource chose %v over complete Redis, want %v", got, BootSourceRedis)
+			}
+			bad := bootSourceFixture(10, 20, map[string]int64{"s1": 30})
+			bad.ineligible = true
+			if got := selectBootSource(bad, v); got != BootSourceCold {
+				t.Fatalf("two ineligible sources selected %v, want %v", got, BootSourceCold)
+			}
+		})
+	}
+}
+
+// bootStrictOnlineRun boots from a populated Redis client (lag 0) against snap, optionally mutating Redis first.
+func bootStrictOnlineRun(t *testing.T, snap bootSourceVector, mutate func(client *bootPopulatedClient, keys redisstate.Keys)) BootDecision {
+	t.Helper()
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	client := bootPopulatedRedis(t, cfg, 0)
+	if mutate != nil {
+		mutate(client, bootTestKeys(t, cfg))
+	}
+	open := func(*pconf.Main) (bootReadClient, error) { return client, nil }
+	decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, &bootRecordingSink{}, withSnapshotSource(func() (bootSourceVector, error) { return snap, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decision
+}
+
+func TestOnlineBootSelectsStrictFreshestCompleteSource(t *testing.T) {
+	const redisReason = "redis state is the complete selected boot source"
+	ineligibleSnap := bootSourceFixture(11, 21, map[string]int64{"s1": 31, "s2": 32})
+	ineligibleSnap.ineligible = true
+	cases := []struct {
+		name       string
+		snap       bootSourceVector
+		mutate     func(client *bootPopulatedClient, keys redisstate.Keys)
+		wantSource BootSource
+		wantReason string
+	}{
+		{
+			name:       "redis newer",
+			snap:       bootSourceFixture(9, 19, map[string]int64{"s1": 29, "s2": 30}),
+			wantSource: BootSourceRedis,
+			wantReason: redisReason,
+		},
+		{
+			name:       "snapshot newer",
+			snap:       bootSourceFixture(11, 21, map[string]int64{"s1": 31, "s2": 32}),
+			wantSource: BootSourceSnapshotFile,
+			wantReason: reasonRedisNotNewer,
+		},
+		{
+			name:       "tie selects snapshot",
+			snap:       bootSourceFixture(10, 20, map[string]int64{"s1": 30, "s2": 31}),
+			wantSource: BootSourceSnapshotFile,
+			wantReason: reasonRedisNotNewer,
+		},
+		{
+			name:       "snapshot ineligible selects complete redis",
+			snap:       ineligibleSnap,
+			wantSource: BootSourceRedis,
+			wantReason: redisReason,
+		},
+		{
+			name: "redis ineligible selects complete snapshot",
+			snap: bootSourceFixture(9, 19, map[string]int64{"s1": 29, "s2": 30}),
+			mutate: func(client *bootPopulatedClient, keys redisstate.Keys) {
+				delete(client.hashes[keys.Meta()], keys.SegmentCursorField("s2"))
+				delete(client.zsets, keys.SegmentActive("s2"))
+			},
+			wantSource: BootSourceSnapshotFile,
+			wantReason: reasonRedisNotNewer,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := bootStrictOnlineRun(t, tc.snap, tc.mutate)
+			if d.Source != tc.wantSource {
+				t.Fatalf("Source = %v, want %v", d.Source, tc.wantSource)
+			}
+			if d.Reason != tc.wantReason {
+				t.Fatalf("Reason = %q, want %q", d.Reason, tc.wantReason)
+			}
+			if (d.State != nil) != (tc.wantSource == BootSourceRedis) {
+				t.Fatalf("State set = %v, want %v", d.State != nil, tc.wantSource == BootSourceRedis)
+			}
+		})
+	}
+}
+
+func TestOnlineBootIncomparableSourcesRequiresCloudRebuild(t *testing.T) {
+	cases := []struct {
+		name string
+		snap bootSourceVector
+	}{
+		{name: "opposing cursors", snap: bootSourceFixture(9, 21, map[string]int64{"s1": 30, "s2": 31})},
+		{name: "disjoint segment references", snap: bootSourceFixture(9, 19, map[string]int64{"s3": 5})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := bootStrictOnlineRun(t, tc.snap, nil)
+			if d.Source != BootSourceCold {
+				t.Fatalf("Source = %v, want %v", d.Source, BootSourceCold)
+			}
+			if d.State != nil {
+				t.Fatal("incomparable boot selected a Redis candidate")
+			}
+			if !strings.Contains(d.Reason, "strictly dominates") {
+				t.Fatalf("Reason = %q, want a no-dominant-source reason", d.Reason)
+			}
+		})
+	}
+}
+
+// incomparableBootFake serves a redis boot state older than the snapshot (flags till 5, snapshot change number 10)
+// that references user-defined segment s1, so strict source selection cannot choose the snapshot.
+func incomparableBootFake(t *testing.T, cfg *pconf.Main) *bootPopulatedClient {
+	t.Helper()
+	keys := bootTestKeys(t, cfg)
+	f := &bootPopulatedClient{hashes: map[string]map[string]string{}, zsets: map[string][]string{}, metaKey: keys.Meta()}
+	f.hashes[keys.Meta()] = map[string]string{
+		redisstate.FingerprintField:        bootTestFingerprint(cfg),
+		keys.FlagCursorField():             "5",
+		keys.RuleBasedSegmentCursorField(): "-1",
+		keys.SegmentCursorField("s1"):      "7",
+	}
+	f.hashes[keys.FlagData()] = map[string]string{"f1": bootFlagJSON(t, "f1", 5, "s1")}
+	f.setScores(keys.FlagIndex(), map[string]int64{"f1": 5})
+	f.setScores(keys.SegmentActive("s1"), map[string]int64{"k1": 7})
+	orig := newBootReadClient
+	newBootReadClient = func(*pconf.Main) (bootReadClient, error) { return f, nil }
+	t.Cleanup(func() { newBootReadClient = orig })
+	return f
+}
+
+func TestOnlineBootIncomparableSourcesStartsEmptyFromCloud(t *testing.T) {
+	t.Run("cloud_up", func(t *testing.T) {
+		startRequireRedis(t)
+		if !isolatedStartTest(t) {
+			return
+		}
+		var mu sync.Mutex
+		var sinces []string
+		cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			since := r.URL.Query().Get("since")
+			mu.Lock()
+			sinces = append(sinces, since)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"splits":[],"since":%s,"till":%s}`, since, since)
+		}))
+		defer cloud.Close()
+
+		cfg := startTestConfig(t, cloud.URL, startTestPrefix(t))
+		cfg.Server.ClientApikeys = []string{"startTestClientKey-0123456789abcdef"}
+		snap := writeStartSnapshotCN(t, cfg, "", 10)
+		cfg.Initialization.Snapshot = snap
+		incomparableBootFake(t, cfg)
+
+		logger := &startTestLogger{}
+		done := startInBackground(logger, cfg)
+		waitForStartLog(t, done, logger, "Synchronizer tasks started", 60*time.Second)
+
+		mu.Lock()
+		got := append([]string(nil), sinces...)
+		mu.Unlock()
+		if len(got) == 0 || got[0] != "-1" {
+			t.Fatalf("first splitChanges since = %v, want first request since=-1\nlogs:\n%s", got, logger.dump())
+		}
+		if !logger.has("source=cold") {
+			t.Errorf("logs do not contain source=cold\nlogs:\n%s", logger.dump())
+		}
+		if _, serr := os.Stat(snap); serr != nil {
+			t.Errorf("the configured snapshot file must be left untouched (stat err = %v)", serr)
+		}
+
+		url := fmt.Sprintf("http://127.0.0.1:%d/api/splitChanges?since=-1", cfg.Server.Port)
+		var status int
+		var body string
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			req, rerr := http.NewRequest(http.MethodGet, url, nil)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			req.Header.Set("Authorization", "Bearer "+cfg.Server.ClientApikeys[0])
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				b := new(strings.Builder)
+				buf := make([]byte, 4096)
+				for {
+					n, rerr := resp.Body.Read(buf)
+					b.Write(buf[:n])
+					if rerr != nil {
+						break
+					}
+				}
+				_ = resp.Body.Close()
+				status, body = resp.StatusCode, b.String()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("proxy splitChanges not reachable: %v\nlogs:\n%s", err, logger.dump())
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if status != http.StatusOK {
+			t.Fatalf("proxy splitChanges status = %d, want 200: %s", status, body)
+		}
+		if strings.Contains(body, "snapFlag") {
+			t.Errorf("proxy served the snapshot flag after cold boot: %s", body)
+		}
+	})
+
+	t.Run("cloud_down", func(t *testing.T) {
+		startRequireRedis(t)
+		cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+		snap := writeStartSnapshotCN(t, cfg, "", 10)
+		cfg.Initialization.Snapshot = snap
+		incomparableBootFake(t, cfg)
+
+		logger := &startTestLogger{}
+		done := startInBackground(logger, cfg)
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(60 * time.Second):
+			t.Fatalf("start did not return within 60s\nlogs:\n%s", logger.dump())
+		}
+		assertStartExit(t, err, common.ExitTaskInitialization, logger)
+		if _, serr := os.Stat(snap); serr != nil {
+			t.Errorf("the configured snapshot file must be left untouched (stat err = %v)", serr)
+		}
+	})
 }

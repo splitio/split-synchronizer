@@ -1,14 +1,20 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -20,8 +26,10 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
 	goredis "github.com/redis/go-redis/v9"
+	config "github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	commonsflagsets "github.com/splitio/go-split-commons/v10/flagsets"
+	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/stretchr/testify/assert"
 )
@@ -235,6 +243,31 @@ func writeOfflineBoltSnapshot(t *testing.T, flagSpec string) string {
 	}, payload)
 }
 
+// writeOfflineBoltSnapshotWith writes a snapshot of a Bolt database filled by populate, with the payload checksum offline
+// mode requires.
+func writeOfflineBoltSnapshotWith(t *testing.T, flagSpec string, populate func(t *testing.T, db persistent.DBWrapper)) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "payload.db")
+	db, err := persistent.NewBoltWrapper(dbPath, nil)
+	if err != nil {
+		t.Fatalf("bolt payload: %v", err)
+	}
+	populate(t, db)
+	if err := db.Discard(); err != nil {
+		t.Fatalf("close bolt payload: %v", err)
+	}
+	payload, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read bolt payload: %v", err)
+	}
+	return writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Checksum:        snapshot.PayloadChecksum(payload),
+		FlagSpecVersion: flagSpec,
+	}, payload)
+}
+
 func TestOfflineRedisBootReadOnly(t *testing.T) {
 	logger := logging.NewLogger(nil)
 
@@ -272,29 +305,149 @@ func TestOfflineRedisBootReadOnly(t *testing.T) {
 		assertInvalidConfiguration(t, err)
 	})
 
-	t.Run("usable snapshot is served and redis is not read", func(t *testing.T) {
+	t.Run("newer snapshot is served over redis", func(t *testing.T) {
 		fp := seedOfflineRedis(t, "offlinesnap")
-		opens := countBootReads(t)
 		cfg := offlineRedisCfg(t, "offlinesnap", fp)
-		cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+		cfg.Initialization.Snapshot = writeOfflineBoltSnapshotWith(t, cfg.FlagSpecVersion, func(t *testing.T, db persistent.DBWrapper) {
+			persistent.NewSplitChangesCollection(db, logger).Update([]dtos.SplitDTO{startTestFlag("snapFlag", 5)}, nil, 5)
+		})
+		rec := recordOfflineBootReads(t)
 		boot, err := bootOffline(logger, cfg)
 		if err != nil {
 			t.Fatalf("expected the snapshot to boot, got %v", err)
 		}
 		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
 		assert.Equal(t, BootSourceSnapshotFile, boot.source)
-		assert.Equal(t, int32(0), opens.Load())
+		assert.NotNil(t, boot.splitStorage.Split("snapFlag"))
+		assertOfflineBootReadOnly(t, rec, cfg)
 	})
 }
 
-// TestOfflineRedisBootServesRealTill: offline never runs a first sync, so the till cap set from the committed cursor
-// must not stay. An item above the cursor is served with its own change number as the till.
+// TestOfflineRedisBootServesRealTill: redis holds an item above its committed cursor and there is no usable snapshot.
+// Offline never runs a first sync to advance the till, so the boot must fail with ExitInvalidConfiguration rather than
+// serve the item with till 5.
 func TestOfflineRedisBootServesRealTill(t *testing.T) {
+	fp := seedOfflineRedisAboveCursor(t, "offlineabove")
+	_, err := bootOffline(logging.NewLogger(nil), offlineRedisCfg(t, "offlineabove", fp))
+	assertInvalidConfiguration(t, err)
+}
+
+// seedOfflineRedisWithRBS seeds the redis state of namespace with flag startFlag at change number 3 and rule based
+// segment rbsOffline at change number 4, and returns the offline fingerprint of the seed.
+func seedOfflineRedisWithRBS(t *testing.T, namespace string) string {
+	t.Helper()
 	seed := redisStateTestConfig(t)
-	seed.Storage.Redis.Namespace = "offlineabove"
-	keys := startSeedRedisFlags(t, seed)
+	seed.Storage.Redis.Namespace = namespace
+	startSeedRedisFlags(t, seed)
 	fp := util.ConfigFingerprint(seed.Apikey, seed.FlagSpecVersion, seed.FlagSetsFilter)
 
+	logger := logging.NewLogger(nil)
+	redisCfg := &config.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp", Prefix: seed.Storage.Redis.Connection.Prefix}
+	wclient, err := commonsredis.NewRedisClient(redisCfg, logger)
+	if err != nil {
+		t.Fatalf("writer redis client: %v", err)
+	}
+	keys, err := redisstate.NewKeys(wclient.Prefix(), seed.Apikey, namespace)
+	if err != nil {
+		t.Fatalf("NewKeys: %v", err)
+	}
+	opts, release := seedLease(t, redisCfg, keys, fp)
+	w, err := redisstate.NewWriter(wclient, keys, fp, opts, logger)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.Start(nil); err != nil {
+		t.Fatalf("writer start: %v", err)
+	}
+	w.PutRuleBasedSegments([]dtos.RuleBasedSegmentDTO{{Name: "rbsOffline", Status: "ACTIVE", ChangeNumber: 4, TrafficTypeName: "user"}}, nil, 4)
+	deadline := time.Now().Add(30 * time.Second)
+	for w.Status().PendingChanges > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("writer did not drain its queue")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	w.Stop()
+	release()
+	return fp
+}
+
+// TestOfflineBootSelectsStrictFreshestCompleteSource: redis wins only when every component is at least as new as the
+// snapshot and one is strictly newer. An exact tie keeps the snapshot, and opposing components are rejected.
+func TestOfflineBootSelectsStrictFreshestCompleteSource(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	flagSnapshot := func(t *testing.T, flagSpec, name string, cn int64) string {
+		return writeOfflineBoltSnapshotWith(t, flagSpec, func(t *testing.T, db persistent.DBWrapper) {
+			persistent.NewSplitChangesCollection(db, logger).Update([]dtos.SplitDTO{startTestFlag(name, cn)}, nil, cn)
+		})
+	}
+
+	t.Run("redis newer than snapshot gives redis", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "selredisnewer")
+		cfg := offlineRedisCfg(t, "selredisnewer", fp)
+		cfg.Initialization.Snapshot = flagSnapshot(t, cfg.FlagSpecVersion, "oldFlag", 2)
+		rec := recordOfflineBootReads(t)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected a boot from redis, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceRedis, boot.source)
+		assertOfflineBootReadOnly(t, rec, cfg)
+	})
+
+	t.Run("snapshot newer than redis gives snapshot", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "selsnapnewer")
+		cfg := offlineRedisCfg(t, "selsnapnewer", fp)
+		cfg.Initialization.Snapshot = flagSnapshot(t, cfg.FlagSpecVersion, "snapFlag", 5)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected the snapshot to boot, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceSnapshotFile, boot.source)
+	})
+
+	t.Run("exact tie gives snapshot", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "seltie")
+		cfg := offlineRedisCfg(t, "seltie", fp)
+		cfg.Initialization.Snapshot = flagSnapshot(t, cfg.FlagSpecVersion, "startFlag", 3)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected the snapshot to boot, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceSnapshotFile, boot.source)
+	})
+
+	t.Run("opposing components are rejected", func(t *testing.T) {
+		fp := seedOfflineRedisWithRBS(t, "selopposing")
+		cfg := offlineRedisCfg(t, "selopposing", fp)
+		cfg.Initialization.Snapshot = flagSnapshot(t, cfg.FlagSpecVersion, "snapFlag", 5)
+		_, err := bootOffline(logger, cfg)
+		assertInvalidConfiguration(t, err)
+	})
+}
+
+// writeCorruptOfflineSnapshot writes a snapshot whose payload is not a Bolt database and whose checksum does not match.
+func writeCorruptOfflineSnapshot(t *testing.T, flagSpec string) string {
+	t.Helper()
+	return writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Checksum:        "0000",
+		FlagSpecVersion: flagSpec,
+	}, []byte("not a bolt database"))
+}
+
+// seedOfflineRedisAboveCursor seeds the redis state of namespace with flag aboveCursor at change number 5 in the flag
+// data and index, above the committed cursor of the seed. It returns the offline fingerprint of the seed.
+func seedOfflineRedisAboveCursor(t *testing.T, namespace string) string {
+	t.Helper()
+	seed := redisStateTestConfig(t)
+	seed.Storage.Redis.Namespace = namespace
+	keys := startSeedRedisFlags(t, seed)
+	fp := util.ConfigFingerprint(seed.Apikey, seed.FlagSpecVersion, seed.FlagSetsFilter)
 	above, err := json.Marshal(startTestFlag("aboveCursor", 5))
 	if err != nil {
 		t.Fatalf("marshal flag: %v", err)
@@ -307,17 +460,167 @@ func TestOfflineRedisBootServesRealTill(t *testing.T) {
 	if err := raw.ZAdd(context.Background(), keys.FlagIndex(), goredis.Z{Score: 5, Member: "aboveCursor"}).Err(); err != nil {
 		t.Fatalf("seed flag index: %v", err)
 	}
+	return fp
+}
 
-	boot, err := bootOffline(logging.NewLogger(nil), offlineRedisCfg(t, "offlineabove", fp))
+// writeOfflineMarkerSnapshot writes a snapshot holding an inherited pending rebuild marker for segment seg.
+func writeOfflineMarkerSnapshot(t *testing.T, flagSpec string) string {
+	t.Helper()
+	return writeOfflineBoltSnapshotWith(t, flagSpec, func(t *testing.T, db persistent.DBWrapper) {
+		if _, err := persistent.NewSegmentChangesCollection(db, logging.NewLogger(nil)).EnsureSegmentRebuild("seg"); err != nil {
+			t.Fatalf("ensure rebuild marker: %v", err)
+		}
+	})
+}
+
+// TestOfflineBootUnreadableSourceTriesOtherOrInitError: an unreadable snapshot falls back to a complete redis state, and
+// without a usable alternate the boot fails with ExitInvalidConfiguration. Above-cursor redis data with no usable
+// snapshot is rejected, as TestOfflineRedisBootServesRealTill covers. A snapshot with a pending rebuild marker is
+// ineligible, so it falls back to complete redis or is rejected when redis is disabled.
+func TestOfflineBootUnreadableSourceTriesOtherOrInitError(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	t.Run("corrupt snapshot with complete redis boots from redis", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "corruptredis")
+		cfg := offlineRedisCfg(t, "corruptredis", fp)
+		cfg.Initialization.Snapshot = writeCorruptOfflineSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected a boot from redis, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceRedis, boot.source)
+	})
+
+	t.Run("corrupt snapshot with foreign redis fingerprint is rejected", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "corruptforeign")
+		cfg := offlineRedisCfg(t, "corruptforeign", fp+"1")
+		cfg.Initialization.Snapshot = writeCorruptOfflineSnapshot(t, cfg.FlagSpecVersion)
+		_, err := bootOffline(logger, cfg)
+		assertInvalidConfiguration(t, err)
+	})
+
+	t.Run("above-cursor redis with complete snapshot boots from snapshot", func(t *testing.T) {
+		fp := seedOfflineRedisAboveCursor(t, "abovesnap")
+		cfg := offlineRedisCfg(t, "abovesnap", fp)
+		cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected the snapshot to boot, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceSnapshotFile, boot.source)
+	})
+
+	t.Run("above-cursor redis with no usable snapshot is rejected", func(t *testing.T) {
+		fp := seedOfflineRedisAboveCursor(t, "aboveempty")
+		_, err := bootOffline(logger, offlineRedisCfg(t, "aboveempty", fp))
+		assertInvalidConfiguration(t, err)
+	})
+
+	t.Run("pending rebuild marker snapshot with complete redis boots from redis", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "markerredis")
+		cfg := offlineRedisCfg(t, "markerredis", fp)
+		cfg.Initialization.Snapshot = writeOfflineMarkerSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected a boot from redis, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceRedis, boot.source)
+	})
+
+	t.Run("pending rebuild marker snapshot with redis disabled is rejected", func(t *testing.T) {
+		cfg := offlineRedisCfg(t, "markernoredis", "1")
+		cfg.Storage.Redis.Enabled = false
+		cfg.Initialization.Snapshot = writeOfflineMarkerSnapshot(t, cfg.FlagSpecVersion)
+		_, err := bootOffline(logger, cfg)
+		assertInvalidConfiguration(t, err)
+	})
+}
+
+// corruptOfflineSegmentRecord stores an undecodable segment record under name, as the segment decode error path reads it.
+func corruptOfflineSegmentRecord(t *testing.T, db persistent.DBWrapper, name string) {
+	t.Helper()
+	err := db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte("SEGMENT_CHANGES_COLLECTION"))
+		if err != nil {
+			return err
+		}
+		var encoded bytes.Buffer
+		if err := gob.NewEncoder(&encoded).Encode("corrupt"); err != nil {
+			return err
+		}
+		return bucket.Put([]byte(name), encoded.Bytes())
+	})
 	if err != nil {
-		t.Fatalf("expected a boot from redis, got %v", err)
+		t.Fatalf("corrupt segment record: %v", err)
 	}
-	t.Cleanup(func() { _ = boot.dbInstance.Discard() })
-	changes, err := boot.splitStorage.ChangesSince(3, nil)
+}
+
+// TestOfflineTerminalHandlerWiredThroughBothPaths: the terminal handler passed to bootOffline must run once when an
+// unreadable segment is read, on the snapshot path and on the redis path, and not on a non-terminal miss.
+func TestOfflineTerminalHandlerWiredThroughBothPaths(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	run := func(t *testing.T, cfg *pconf.Main) {
+		var calls atomic.Int32
+		handler := storage.WithSegmentTerminalErrorHandler(func(error) { calls.Add(1) })
+		boot, err := bootOffline(logger, cfg, handler)
+		if err != nil {
+			t.Fatalf("expected a boot, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+
+		_, err = boot.segmentStorage.ChangesSince("absent", -1)
+		assert.Error(t, err)
+		assert.Equal(t, int32(0), calls.Load(), "a missing segment is not a terminal error")
+
+		corruptOfflineSegmentRecord(t, boot.dbInstance, "seg1")
+		_, err = boot.segmentStorage.ChangesSince("seg1", -1)
+		assert.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load(), "the terminal handler must run exactly once")
+	}
+
+	t.Run("snapshot only", func(t *testing.T) {
+		cfg := redisStateTestConfig(t)
+		cfg.Apikey = ""
+		cfg.Offline = true
+		cfg.Storage.Redis.Enabled = false
+		cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+		run(t, cfg)
+	})
+
+	t.Run("redis state", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "terminalredis")
+		cfg := offlineRedisCfg(t, "terminalredis", fp)
+		run(t, cfg)
+	})
+}
+
+// TestOfflineTerminalHandlerKillsOnce: 20 concurrent terminal errors call kill exactly once.
+func TestOfflineTerminalHandlerKillsOnce(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 	if err != nil {
-		t.Fatalf("ChangesSince: %v", err)
+		t.Fatalf("bolt: %v", err)
 	}
-	assert.Equal(t, int64(5), changes.Till, "the offline till must not stay capped at the cursor")
+	t.Cleanup(func() { _ = db.Discard() })
+
+	var kills atomic.Int32
+	segments := storage.NewProxySegmentStorage(db, logger, true, offlineTerminalHandler(logger, func() { kills.Add(1) }))
+	corruptOfflineSegmentRecord(t, db, "seg1")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = segments.ChangesSince("seg1", -1)
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int32(1), kills.Load())
 }
 
 // offlineReadCommands are the only commands the offline boot read may issue.
@@ -523,4 +826,133 @@ func TestOfflineWarnsWhenSnapshotReferencesLargeSegments(t *testing.T) {
 	if !strings.Contains(msg, "default treatment") {
 		t.Errorf("warning should say flags return the default treatment: %q", msg)
 	}
+}
+
+// writeUnfetchedSegmentOfflineSnapshot writes a snapshot whose flag f references segment s1 while the snapshot holds no
+// record for s1, so the segment was never fetched.
+func writeUnfetchedSegmentOfflineSnapshot(t *testing.T, flagSpec string) string {
+	t.Helper()
+	logger := logging.NewLogger(nil)
+	return writeOfflineBoltSnapshotWith(t, flagSpec, func(t *testing.T, db persistent.DBWrapper) {
+		persistent.NewSplitChangesCollection(db, logger).Update([]dtos.SplitDTO{bootSourceFlagS1(10)}, nil, 10)
+	})
+}
+
+// leftoverSnapshotTempFiles lists the snapshot payload files a boot left in dir.
+func leftoverSnapshotTempFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "split.proxy.*.data"))
+	if err != nil {
+		t.Fatalf("glob temp files: %v", err)
+	}
+	return matches
+}
+
+func TestOfflineRedisUnreachableRefusesUnfetchedSegmentSnapshot(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	t.Run("redis enabled and unreachable gives invalid configuration", func(t *testing.T) {
+		fp := seedOfflineRedis(t, "unfetchedredisdown")
+		cfg := offlineRedisCfg(t, "unfetchedredisdown", fp)
+		cfg.Storage.Redis.Connection.Port = int(freeTCPPort(t))
+		cfg.Initialization.Snapshot = writeUnfetchedSegmentOfflineSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if boot != nil && boot.dbInstance != nil {
+			t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		}
+		assertInvalidConfiguration(t, err)
+	})
+
+	t.Run("redis disabled accepts the same snapshot as snapshot file", func(t *testing.T) {
+		cfg := redisStateTestConfig(t)
+		cfg.Apikey = ""
+		cfg.Offline = true
+		cfg.Storage.Redis.Enabled = false
+		cfg.Initialization.Snapshot = writeUnfetchedSegmentOfflineSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if err != nil {
+			t.Fatalf("expected a boot from the snapshot file, got %v", err)
+		}
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.Equal(t, BootSourceSnapshotFile, boot.source)
+	})
+}
+
+func TestOfflineRefusedBootLeavesNoSnapshotTempFile(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	t.Run("redis unreachable refusal leaves no temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		fp := seedOfflineRedis(t, "tmpcleanredisdown")
+		cfg := offlineRedisCfg(t, "tmpcleanredisdown", fp)
+		cfg.Storage.Redis.Connection.Port = int(freeTCPPort(t))
+		cfg.Initialization.Snapshot = writeUnfetchedSegmentOfflineSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if boot != nil && boot.dbInstance != nil {
+			t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		}
+		assertInvalidConfiguration(t, err)
+		assert.Empty(t, leftoverSnapshotTempFiles(t, tmp))
+		assert.Empty(t, leftoverSnapshotTempFiles(t, dir))
+	})
+
+	t.Run("snapshot refused as ineligible leaves no temp file", func(t *testing.T) {
+		cfg := redisStateTestConfig(t)
+		cfg.Apikey = ""
+		cfg.Offline = true
+		cfg.Storage.Redis.Enabled = false
+		cfg.Initialization.Snapshot = writeOfflineBoltSnapshotWith(t, cfg.FlagSpecVersion, func(t *testing.T, db persistent.DBWrapper) {
+			persistent.NewSplitChangesCollection(db, logger).Update([]dtos.SplitDTO{bootSourceFlagS1(10)}, nil, 10)
+			bootSourceRestoreS1(t, db, persistent.SegmentChangesItem{
+				Name: "s1", ExactCursorPresent: true, ExactCursor: 30,
+				FloorPresent: true, Floor: 5, FloorOrigin: persistent.SegmentFloorOriginRebuild,
+				RebuildGeneration: 1, RebuildDigest: "", RebuildTill: 5,
+			})
+		})
+		boot, err := bootOffline(logger, cfg)
+		if boot != nil && boot.dbInstance != nil {
+			t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		}
+		if err == nil {
+			t.Fatalf("expected the ineligible snapshot to be refused")
+		}
+		assert.Empty(t, leftoverSnapshotTempFiles(t, tmp))
+	})
+}
+
+func TestOfflineCorruptSnapshotWithoutUsableRedisIsInvalidConfiguration(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	t.Run("redis absent gives invalid configuration without a temp file", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("TMPDIR", tmp)
+		cfg := redisStateTestConfig(t)
+		cfg.Apikey = ""
+		cfg.Offline = true
+		cfg.Storage.Redis.Enabled = false
+		cfg.Initialization.Snapshot = writeCorruptOfflineSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if boot != nil && boot.dbInstance != nil {
+			t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		}
+		assertInvalidConfiguration(t, err)
+		assert.Empty(t, leftoverSnapshotTempFiles(t, tmp))
+	})
+
+	t.Run("redis refused gives invalid configuration without a temp file", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("TMPDIR", tmp)
+		fp := seedOfflineRedis(t, "corruptredisdown")
+		cfg := offlineRedisCfg(t, "corruptredisdown", fp)
+		cfg.Storage.Redis.Connection.Port = int(freeTCPPort(t))
+		cfg.Initialization.Snapshot = writeCorruptOfflineSnapshot(t, cfg.FlagSpecVersion)
+		boot, err := bootOffline(logger, cfg)
+		if boot != nil && boot.dbInstance != nil {
+			t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		}
+		assertInvalidConfiguration(t, err)
+		assert.Empty(t, leftoverSnapshotTempFiles(t, tmp))
+	})
 }

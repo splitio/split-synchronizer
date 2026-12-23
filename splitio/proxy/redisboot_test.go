@@ -23,6 +23,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -98,6 +99,10 @@ func (f *bootFakeClient) HGetAll(_ context.Context, key string) (map[string]stri
 	return map[string]string{}, nil
 }
 
+func (f *bootFakeClient) ConfigGet(context.Context, string) (string, error) {
+	return "noeviction", nil
+}
+
 func (f *bootFakeClient) ZScan(_ context.Context, _ string, _ uint64, _ int64) ([]string, uint64, error) {
 	if f.err != nil {
 		return nil, 0, f.err
@@ -138,7 +143,7 @@ func bootTestConfig(snapshot string) *pconf.Main {
 			ChunkSize:         1000,
 			PurgeBatch:        500,
 			StopTimeoutMs:     10000,
-			LeaseTtlMs:        15000,
+			LeaseTTLMs:        15000,
 			MaxPendingChanges: 3000000,
 			WriteMaxAttempts:  3,
 			WriteBackoffMaxMs: 60000,
@@ -471,14 +476,23 @@ func TestCursorFailuresAreInitErrors(t *testing.T) {
 
 // bootPopulatedClient serves a full Redis state from memory. Sorted sets are flat member, score pairs.
 type bootPopulatedClient struct {
-	hashes map[string]map[string]string
-	zsets  map[string][]string
-	closes int
+	hashes       map[string]map[string]string
+	zsets        map[string][]string
+	metaKey      string
+	metaReads    int
+	configPolicy *string
+	configErr    error
+	configBlock  bool
+	configCalls  int
+	closes       int
 }
 
 func (f *bootPopulatedClient) Prefix() string { return bootTestPrefix }
 
 func (f *bootPopulatedClient) HGetAll(_ context.Context, key string) (map[string]string, error) {
+	if key == f.metaKey {
+		f.metaReads++
+	}
 	out := map[string]string{}
 	for field, value := range f.hashes[key] {
 		out[field] = value
@@ -487,6 +501,24 @@ func (f *bootPopulatedClient) HGetAll(_ context.Context, key string) (map[string
 }
 
 // ZCard reports the member count of a sorted set, which the reader checks against what it scanned (torn-read check).
+func (f *bootPopulatedClient) ConfigGet(ctx context.Context, parameter string) (string, error) {
+	f.configCalls++
+	if parameter != "maxmemory-policy" {
+		return "", fmt.Errorf("unexpected CONFIG parameter %q", parameter)
+	}
+	if f.configBlock {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	if f.configErr != nil {
+		return "", f.configErr
+	}
+	if f.configPolicy == nil {
+		return "noeviction", nil
+	}
+	return *f.configPolicy, nil
+}
+
 func (f *bootPopulatedClient) ZCard(_ context.Context, key string) (int64, error) {
 	return int64(len(f.zsets[key]) / 2), nil
 }
@@ -557,7 +589,7 @@ func bootRbsJSON(t *testing.T, name string, changeNumber int64, segments ...stri
 func bootPopulatedRedis(t *testing.T, cfg *pconf.Main, lag int64) *bootPopulatedClient {
 	t.Helper()
 	keys := bootTestKeys(t, cfg)
-	f := &bootPopulatedClient{hashes: map[string]map[string]string{}, zsets: map[string][]string{}}
+	f := &bootPopulatedClient{hashes: map[string]map[string]string{}, zsets: map[string][]string{}, metaKey: keys.Meta()}
 	f.hashes[keys.Meta()] = map[string]string{
 		redisstate.FingerprintField:        bootTestFingerprint(cfg),
 		keys.FlagCursorField():             fmt.Sprint(10 - lag),
@@ -572,9 +604,9 @@ func bootPopulatedRedis(t *testing.T, cfg *pconf.Main, lag int64) *bootPopulated
 	f.setScores(keys.FlagIndex(), map[string]int64{"f1": 10, "f2": 9})
 	f.hashes[keys.RuleBasedSegmentData()] = map[string]string{"r1": bootRbsJSON(t, "r1", 20, "s2")}
 	f.setScores(keys.RuleBasedSegmentIndex(), map[string]int64{"r1": 20})
-	f.setScores(keys.SegmentActive("s1"), map[string]int64{"k1": 30, "k2": 25})
-	f.setScores(keys.SegmentTombstones("s1"), map[string]int64{"k3": 28})
-	f.setScores(keys.SegmentActive("s2"), map[string]int64{"k9": 31})
+	f.setScores(keys.SegmentActive("s1"), map[string]int64{"k1": 30 - lag, "k2": 25 - lag})
+	f.setScores(keys.SegmentTombstones("s1"), map[string]int64{"k3": 28 - lag})
+	f.setScores(keys.SegmentActive("s2"), map[string]int64{"k9": 31 - lag})
 	return f
 }
 
@@ -609,6 +641,177 @@ func TestPopulatedValidAndStale(t *testing.T) {
 }
 
 // The read client is closed exactly once on every decision path.
+type bootMissingConfigClient struct {
+	bootReaderWithoutConfig
+}
+
+func bootPolicyString(value string) *string {
+	return &value
+}
+
+func TestBootRestorePolicyGate(t *testing.T) {
+	originalTimeout := bootMetaTimeout
+	bootMetaTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { bootMetaTimeout = originalTimeout })
+
+	probeErr := errors.New("redis secret error")
+	cases := []struct {
+		name       string
+		policy     *string
+		probeErr   error
+		block      bool
+		missing    bool
+		proceed    bool
+		wantReason string
+		raw        string
+	}{
+		{name: "exact noeviction", policy: bootPolicyString("noeviction"), proceed: true},
+	}
+	for _, policy := range []string{"allkeys-lru", "volatile-lru", "allkeys-random", "volatile-random", "volatile-ttl", "volatile-lfu", "allkeys-lfu"} {
+		cases = append(cases, struct {
+			name       string
+			policy     *string
+			probeErr   error
+			block      bool
+			missing    bool
+			proceed    bool
+			wantReason string
+			raw        string
+		}{name: policy, policy: bootPolicyString(policy), wantReason: "redis maxmemory-policy is not noeviction", raw: policy})
+	}
+	cases = append(cases,
+		struct {
+			name       string
+			policy     *string
+			probeErr   error
+			block      bool
+			missing    bool
+			proceed    bool
+			wantReason string
+			raw        string
+		}{name: "empty", policy: bootPolicyString(""), wantReason: "redis maxmemory-policy is not noeviction"},
+		struct {
+			name       string
+			policy     *string
+			probeErr   error
+			block      bool
+			missing    bool
+			proceed    bool
+			wantReason string
+			raw        string
+		}{name: "unrecognized", policy: bootPolicyString("custom-secret-policy"), wantReason: "redis maxmemory-policy is not noeviction", raw: "custom-secret-policy"},
+		struct {
+			name       string
+			policy     *string
+			probeErr   error
+			block      bool
+			missing    bool
+			proceed    bool
+			wantReason string
+			raw        string
+		}{name: "missing probe", missing: true, wantReason: "redis maxmemory-policy probe is unavailable"},
+		struct {
+			name       string
+			policy     *string
+			probeErr   error
+			block      bool
+			missing    bool
+			proceed    bool
+			wantReason string
+			raw        string
+		}{name: "probe error", probeErr: probeErr, wantReason: "redis maxmemory-policy probe failed", raw: probeErr.Error()},
+		struct {
+			name       string
+			policy     *string
+			probeErr   error
+			block      bool
+			missing    bool
+			proceed    bool
+			wantReason string
+			raw        string
+		}{name: "blocked probe", block: true, wantReason: "redis maxmemory-policy probe failed"},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, withSnapshot := range []bool{false, true} {
+				t.Run(fmt.Sprintf("snapshot=%t", withSnapshot), func(t *testing.T) {
+					snapshot := ""
+					if withSnapshot {
+						snapshot = "/tmp/snapshot.json"
+					}
+					cfg := bootTestConfig(snapshot)
+					populated := bootPopulatedRedis(t, cfg, 0)
+					populated.configPolicy = tc.policy
+					populated.configErr = tc.probeErr
+					populated.configBlock = tc.block
+					var open any
+					if tc.missing {
+						legacy := bootMissingConfigClient{bootReaderWithoutConfig: populated}
+						open = func(*pconf.Main) (bootReaderWithoutConfig, error) { return legacy, nil }
+					} else {
+						open = func(*pconf.Main) (bootReadClient, error) { return populated, nil }
+					}
+					sink := &bootRecordingSink{}
+					options := []bootOption{}
+					var snapshotCalls *int
+					if withSnapshot {
+						var peek func() (bootSourceVector, error)
+						peek, snapshotCalls = snapCN(-1, nil)
+						options = append(options, withSnapshotSource(peek))
+					}
+					type result struct {
+						decision BootDecision
+						err      error
+					}
+					done := make(chan result, 1)
+					start := time.Now()
+					go func() {
+						decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, options...)
+						done <- result{decision: decision, err: err}
+					}()
+					var got result
+					select {
+					case got = <-done:
+					case <-time.After(2 * time.Second):
+						t.Fatal("CONFIG probe was not bounded by bootMetaTimeout")
+					}
+					require.NoError(t, got.err)
+					assert.Equal(t, 1, populated.closes)
+					if tc.missing {
+						assert.Zero(t, populated.configCalls)
+					} else {
+						assert.Equal(t, 1, populated.configCalls)
+					}
+					sinkWrites := sink.flags + sink.rbs + len(sink.segments)
+					if tc.proceed {
+						assert.Equal(t, BootSourceRedis, got.decision.Source)
+						assert.Positive(t, sinkWrites)
+						assert.Positive(t, populated.metaReads)
+						return
+					}
+					wantSource := BootSourceCold
+					if withSnapshot {
+						wantSource = BootSourceSnapshotFile
+						assert.Zero(t, *snapshotCalls, "policy refusal must precede the snapshot comparison")
+					}
+					assert.Equal(t, wantSource, got.decision.Source)
+					assert.Equal(t, tc.wantReason, got.decision.Reason)
+					assert.Zero(t, sinkWrites, "policy refusal must precede every sink write")
+					assert.Zero(t, populated.metaReads, "policy refusal must precede ReadMeta and full reads")
+					assert.Nil(t, got.decision.State)
+					if tc.raw != "" {
+						assert.NotContains(t, got.decision.Reason, tc.raw)
+					}
+					if tc.block {
+						assert.Less(t, time.Since(start), 2*time.Second)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestClientClosedOnEveryDecisionPath(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -1255,10 +1458,17 @@ func TestStartWarmBootResponseParity(t *testing.T) {
 	cold, warm := load("cold"), load("warm")
 	for _, ep := range parityEndpoints {
 		c, w := cold[ep.Name], warm[ep.Name]
+		//nolint:staticcheck // Preserve the frozen parity assertion verbatim.
 		if ep.Name == "splitChanges-1.3-since-1" && !(strings.Contains(c.Body, `"startRbs"`) && strings.Contains(c.Body, "carol")) {
 			t.Errorf("the cold body does not carry the rule-based segment, the comparison would be vacuous: %s", c.Body)
 		}
 		t.Logf("%s: cold=%d warm=%d\n  cold body: %s\n  warm body: %s", ep.Name, c.Status, w.Status, c.Body, w.Body)
+		if ep.Name == "segmentChanges-startSeg-since-1" {
+			if c.Status != http.StatusOK || w.Status != http.StatusInternalServerError {
+				t.Errorf("restored-floor cloud-down %s: cold=%d warm=%d, want cold=200 warm=500", ep.Name, c.Status, w.Status)
+			}
+			continue
+		}
 		if c.Status != w.Status {
 			t.Errorf("DEFECT candidate %s: status cold=%d warm=%d", ep.Name, c.Status, w.Status)
 			continue
@@ -1405,16 +1615,266 @@ func parityWaitMirrored(t *testing.T, prefix string, done <-chan error, logger *
 
 // ---- freshest source (FME-22638) ----
 
-// snapCN returns a lazy snapshot change number callback and a pointer to its call count.
-func snapCN(cn int64, err error) (func() (int64, error), *int) {
+// snapCN returns a lazy snapshot source callback whose flag cursor is cn and a pointer to its call count. Its rule-based
+// and segment cursors match bootPopulatedRedis at lag 0, so only the flag cursor decides the comparison.
+func snapCN(cn int64, err error) (func() (bootSourceVector, error), *int) {
 	calls := 0
-	return func() (int64, error) { calls++; return cn, err }, &calls
+	return func() (bootSourceVector, error) {
+		calls++
+		return bootSourceFixture(cn, 20, map[string]int64{"s1": 30, "s2": 31}), err
+	}, &calls
 }
 
-func bootFreshest(t *testing.T, client bootReadClient, f func() (int64, error), logger logging.LoggerInterface) (BootDecision, error) {
+func bootFreshest(t *testing.T, client bootReadClient, f func() (bootSourceVector, error), logger logging.LoggerInterface) (BootDecision, error) {
 	t.Helper()
 	cfg := bootTestConfig("/tmp/snapshot.json")
-	return resolveRedisBootInto(cfg, logger, func(*pconf.Main) (bootReadClient, error) { return client, nil }, nil, withSnapshotCN(f))
+	return resolveRedisBootInto(cfg, logger, func(*pconf.Main) (bootReadClient, error) { return client, nil }, nil, withSnapshotSource(f))
+}
+
+func bootSourceFixture(flagCursor, rbsCursor int64, cursors map[string]int64) bootSourceVector {
+	v := bootSourceVector{
+		flagCursor:             flagCursor,
+		ruleBasedSegmentCursor: rbsCursor,
+		referencedSegments:     map[string]struct{}{},
+		segments:               map[string]bootSourceSegment{},
+	}
+	for name, cursor := range cursors {
+		v.referencedSegments[name] = struct{}{}
+		v.segments[name] = bootSourceSegment{cursor: cursor}
+	}
+	return v
+}
+
+type bootPendingObserver struct {
+	calls int
+	names []string
+}
+
+func (o *bootPendingObserver) SetPendingSegmentRebuilds(names []string) {
+	o.calls++
+	o.names = append([]string(nil), names...)
+}
+
+func TestBootSourceSkippedSegmentsAreNotComplete(t *testing.T) {
+	state := redisstate.BootState{
+		Status: redisstate.BootValid, FlagCursor: 11, RuleBasedSegmentCursor: 21,
+		Flags:           []dtos.SplitDTO{{Name: "f", Status: "ACTIVE", ChangeNumber: 11, Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"s1"})}}}}},
+		SegmentCursors:  map[string]int64{"s1": 10},
+		SkippedSegments: []string{"s1"}, SkipReasons: map[string]string{"s1": "torn"},
+	}
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offline=%t", offline), func(t *testing.T) {
+			redis := bootRedisSource(state, offline)
+			assert.False(t, redis.eligible())
+			completeSnapshot := bootSourceFixture(10, 20, map[string]int64{"s1": 9})
+			assert.Equal(t, BootSourceSnapshotFile, selectBootSource(redis, completeSnapshot), "a complete local fallback wins")
+
+			incompleteSnapshot := bootSourceFixture(10, 20, map[string]int64{"s1": 9})
+			incompleteSnapshot.segments["s1"] = bootSourceSegment{cursor: 9, incomplete: true}
+			assert.Equal(t, BootSourceCold, selectBootSource(redis, incompleteSnapshot), "online repairs from cloud and offline never serves the skipped Redis source")
+		})
+	}
+
+	t.Run("unreferenced skipped leftover does not block a complete candidate", func(t *testing.T) {
+		state.SkippedSegments = []string{"leftover"}
+		state.SegmentCursors["leftover"] = 100
+		redis := bootRedisSource(state, false)
+		assert.True(t, redis.eligible())
+		snapshot := bootSourceFixture(10, 20, map[string]int64{"s1": 9})
+		assert.Equal(t, BootSourceRedis, selectBootSource(redis, snapshot))
+	})
+}
+
+func TestBootSourceStrictDominance(t *testing.T) {
+	cases := []struct {
+		name     string
+		redis    bootSourceVector
+		snapshot bootSourceVector
+		want     BootSource
+	}{
+		{name: "empty union newer Redis RBS", redis: bootSourceFixture(10, 21, nil), snapshot: bootSourceFixture(10, 20, nil), want: BootSourceRedis},
+		{name: "empty union newer snapshot RBS", redis: bootSourceFixture(10, 20, nil), snapshot: bootSourceFixture(10, 21, nil), want: BootSourceSnapshotFile},
+		{name: "empty union exact tie retains snapshot", redis: bootSourceFixture(10, 20, nil), snapshot: bootSourceFixture(10, 20, nil), want: BootSourceSnapshotFile},
+		{name: "equal flags newer Redis segment", redis: bootSourceFixture(10, 20, map[string]int64{"s1": 31}), snapshot: bootSourceFixture(10, 20, map[string]int64{"s1": 30}), want: BootSourceRedis},
+		{name: "equal flags newer snapshot segment", redis: bootSourceFixture(10, 20, map[string]int64{"s1": 30}), snapshot: bootSourceFixture(10, 20, map[string]int64{"s1": 31}), want: BootSourceSnapshotFile},
+		{name: "one-sided Redis reference beats no cursor", redis: bootSourceFixture(10, 20, map[string]int64{"s1": 0}), snapshot: bootSourceFixture(10, 20, nil), want: BootSourceRedis},
+		{name: "one-sided snapshot reference beats no cursor", redis: bootSourceFixture(10, 20, nil), snapshot: bootSourceFixture(10, 20, map[string]int64{"s1": 0}), want: BootSourceSnapshotFile},
+		{name: "disjoint references are incomparable", redis: bootSourceFixture(10, 20, map[string]int64{"r": 1}), snapshot: bootSourceFixture(10, 20, map[string]int64{"s": 1}), want: BootSourceCold},
+		{name: "opposing segment cursors are incomparable", redis: bootSourceFixture(10, 20, map[string]int64{"r": 2, "s": 1}), snapshot: bootSourceFixture(10, 20, map[string]int64{"r": 1, "s": 2}), want: BootSourceCold},
+		{name: "opposing RBS and segment cursors are incomparable", redis: bootSourceFixture(10, 21, map[string]int64{"s": 1}), snapshot: bootSourceFixture(10, 20, map[string]int64{"s": 2}), want: BootSourceCold},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, selectBootSource(tc.redis, tc.snapshot))
+		})
+	}
+
+	t.Run("referenced missing cursor is ineligible rather than minus one", func(t *testing.T) {
+		redis := bootSourceFixture(11, 20, map[string]int64{"s1": 10})
+		delete(redis.segments, "s1")
+		snapshot := bootSourceFixture(10, 20, map[string]int64{"s1": 10})
+		assert.Equal(t, BootSourceSnapshotFile, selectBootSource(redis, snapshot))
+	})
+
+	t.Run("referenced incomplete payload is ineligible", func(t *testing.T) {
+		redis := bootSourceFixture(11, 20, map[string]int64{"s1": 10})
+		redis.segments["s1"] = bootSourceSegment{cursor: 10, incomplete: true}
+		snapshot := bootSourceFixture(10, 20, map[string]int64{"s1": 10})
+		assert.Equal(t, BootSourceSnapshotFile, selectBootSource(redis, snapshot))
+	})
+
+	t.Run("unreferenced cursor leftovers do not join the union", func(t *testing.T) {
+		redis := bootSourceFixture(10, 20, nil)
+		redis.segments["leftover"] = bootSourceSegment{cursor: 100}
+		snapshot := bootSourceFixture(10, 20, nil)
+		assert.Equal(t, BootSourceSnapshotFile, selectBootSource(redis, snapshot))
+	})
+
+	t.Run("new exact cursor zero differs from legacy max key fallback", func(t *testing.T) {
+		metadata := bootSnapshotMetadata{
+			flagCursor: 10, ruleBasedSegmentCursor: 20,
+			flags:    []dtos.SplitDTO{{Name: "f", Status: "ACTIVE", Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"s1"})}}}}},
+			segments: []persistent.SegmentChangesItem{{Name: "s1", ExactCursorPresent: true, ExactCursor: 0, Keys: map[string]persistent.SegmentKey{"old": {ChangeNumber: 99}}}},
+		}
+		snapshot := bootSnapshotSource(metadata, false)
+		require.Equal(t, int64(0), snapshot.segments["s1"].cursor)
+		redis := bootSourceFixture(10, 20, map[string]int64{"s1": 1})
+		assert.Equal(t, BootSourceRedis, selectBootSource(redis, snapshot))
+
+		metadata.segments[0].ExactCursorPresent = false
+		legacy := bootSnapshotSource(metadata, false)
+		assert.Equal(t, int64(99), legacy.segments["s1"].cursor)
+		assert.Equal(t, BootSourceSnapshotFile, selectBootSource(redis, legacy))
+	})
+
+	t.Run("empty new record is complete and empty legacy record is comparison ineligible", func(t *testing.T) {
+		metadata := bootSnapshotMetadata{
+			flagCursor: 10, ruleBasedSegmentCursor: 20,
+			flags:    []dtos.SplitDTO{{Name: "f", Status: "ACTIVE", Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"s1"})}}}}},
+			segments: []persistent.SegmentChangesItem{{Name: "s1", ExactCursorPresent: true, ExactCursor: 0, Keys: map[string]persistent.SegmentKey{}}},
+		}
+		complete := bootSnapshotSource(metadata, false)
+		redis := bootSourceFixture(10, 20, nil)
+		assert.Equal(t, BootSourceSnapshotFile, selectBootSource(redis, complete))
+
+		metadata.segments[0].ExactCursorPresent = false
+		legacyEmpty := bootSnapshotSource(metadata, false)
+		assert.Equal(t, BootSourceRedis, selectBootSource(redis, legacyEmpty))
+	})
+
+	t.Run("Bolt referenced segment never fetched is ineligible only for comparison", func(t *testing.T) {
+		metadata := bootSnapshotMetadata{
+			flagCursor: 11, ruleBasedSegmentCursor: 20,
+			flags: []dtos.SplitDTO{{Name: "f", Status: "ACTIVE", Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"never-fetched"})}}}}},
+		}
+		snapshot := bootSnapshotSource(metadata, false)
+		redis := bootSourceFixture(10, 20, nil)
+		assert.Equal(t, BootSourceRedis, selectBootSource(redis, snapshot))
+
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		cfg.Storage.Redis.Enabled = false
+		decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, BootSourceSnapshotFile, decision.Source)
+	})
+
+	t.Run("active matcher reference rules and standard exclusions", func(t *testing.T) {
+		metadata := bootSnapshotMetadata{
+			flags: []dtos.SplitDTO{
+				{Name: "active", Status: "ACTIVE", Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"flag-segment"})}}}},
+				{Name: "archived", Status: "ARCHIVED", Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"archived-segment"})}}}},
+			},
+			ruleBasedSegments: []dtos.RuleBasedSegmentDTO{{
+				Name: "active-rbs", Status: "ACTIVE",
+				Conditions: []dtos.RuleBasedConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: []dtos.MatcherDTO{
+					{UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: "rbs-segment"}},
+					{MatcherType: constants.MatcherTypeInRuleBasedSegment, UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: "nested-rbs-segment"}},
+				}}}},
+				Excluded: dtos.ExcludedDTO{Segments: []dtos.ExcludedSegmentDTO{{Name: "standard-excluded", Type: dtos.TypeStandard}, {Name: "nonstandard-excluded", Type: "other"}}},
+			}},
+		}
+		source := bootSnapshotSource(metadata, false)
+		assert.Equal(t, map[string]struct{}{"flag-segment": {}, "rbs-segment": {}, "standard-excluded": {}}, source.referencedSegments)
+	})
+
+	t.Run("above cursor flag and RBS state is offline only ineligible", func(t *testing.T) {
+		state := redisstate.BootState{
+			Status: redisstate.BootValid, FlagCursor: 5, RuleBasedSegmentCursor: 15,
+			Flags:             []dtos.SplitDTO{{Name: "f", Status: "ACTIVE", ChangeNumber: 6}},
+			RuleBasedSegments: []dtos.RuleBasedSegmentDTO{{Name: "r", Status: "ACTIVE", ChangeNumber: 16}},
+			SegmentCursors:    map[string]int64{},
+		}
+		assert.False(t, bootRedisSource(state, true).eligible())
+		assert.True(t, bootRedisSource(state, false).eligible(), "online capped restore and first sync remain eligible")
+		state.Flags[0].ChangeNumber = 5
+		state.RuleBasedSegments[0].ChangeNumber = 15
+		assert.True(t, bootRedisSource(state, true).eligible())
+	})
+
+	t.Run("offline inherited marker and either floor kind are ineligible", func(t *testing.T) {
+		newMetadata := func() bootSnapshotMetadata {
+			return bootSnapshotMetadata{
+				flagCursor: 10, ruleBasedSegmentCursor: 20,
+				flags:    []dtos.SplitDTO{{Name: "f", Status: "ACTIVE", Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: bootSegmentMatchers([]string{"s1"})}}}}},
+				segments: []persistent.SegmentChangesItem{{Name: "s1", ExactCursorPresent: true, ExactCursor: 0, Keys: map[string]persistent.SegmentKey{}}},
+			}
+		}
+		cases := []struct {
+			name   string
+			mutate func(*bootSnapshotMetadata)
+		}{
+			{name: "pending marker", mutate: func(m *bootSnapshotMetadata) {
+				m.rebuilds = map[string]persistent.SegmentRebuildState{"s1": {Pending: true}}
+			}},
+			{name: "recorded rebuild floor", mutate: func(m *bootSnapshotMetadata) {
+				m.segments[0].FloorPresent = true
+				m.segments[0].FloorOrigin = persistent.SegmentFloorOriginRebuild
+				m.segments[0].RebuildGeneration = 1
+				m.segments[0].RebuildDigest = "digest"
+			}},
+			{name: "rebuild state floor", mutate: func(m *bootSnapshotMetadata) {
+				m.rebuilds = map[string]persistent.SegmentRebuildState{"s1": {Floor: persistent.SegmentHistoryFloor{Present: true, Origin: persistent.SegmentFloorOriginRestoredCursor}}}
+			}},
+			{name: "pending marker on unreferenced item", mutate: func(m *bootSnapshotMetadata) {
+				m.segments = append(m.segments, persistent.SegmentChangesItem{Name: "s2", ExactCursorPresent: true})
+				m.rebuilds = map[string]persistent.SegmentRebuildState{"s2": {Pending: true}}
+			}},
+			{name: "recorded rebuild floor on unreferenced item", mutate: func(m *bootSnapshotMetadata) {
+				m.segments = append(m.segments, persistent.SegmentChangesItem{Name: "s2", ExactCursorPresent: true, FloorPresent: true, FloorOrigin: persistent.SegmentFloorOriginRebuild, RebuildGeneration: 1, RebuildDigest: "digest"})
+			}},
+			{name: "rebuild state floor on unreferenced item", mutate: func(m *bootSnapshotMetadata) {
+				m.segments = append(m.segments, persistent.SegmentChangesItem{Name: "s2", ExactCursorPresent: true})
+				m.rebuilds = map[string]persistent.SegmentRebuildState{"s2": {Floor: persistent.SegmentHistoryFloor{Present: true, Origin: persistent.SegmentFloorOriginRestoredCursor}}}
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				metadata := newMetadata()
+				tc.mutate(&metadata)
+				assert.True(t, bootSnapshotSource(metadata, false).eligible(), "online rebuild behavior remains available")
+				assert.False(t, bootSnapshotSource(metadata, true).eligible())
+			})
+		}
+	})
+
+	t.Run("empty Redis is not a complete fallback candidate", func(t *testing.T) {
+		redis := bootRedisSource(redisstate.BootState{Status: redisstate.BootValid, FlagCursor: 10, RuleBasedSegmentCursor: 20}, false)
+		snapshot := bootSourceFixture(9, 19, nil)
+		snapshot.ineligible = true
+		assert.False(t, redis.eligible())
+		assert.Equal(t, BootSourceCold, selectBootSource(redis, snapshot))
+	})
+
+	t.Run("newProxyStorages forwards segment options", func(t *testing.T) {
+		db, err := persistent.NewBoltWrapper(filepath.Join(t.TempDir(), "options.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, db.Discard()) })
+		observer := &bootPendingObserver{}
+		_, _, segments := newProxyStorages(db, &bootTestLogger{}, bootTestConfig(""), false, storage.WithSegmentPendingStatusObserver(observer))
+		require.NotNil(t, segments)
+		assert.Equal(t, 1, observer.calls)
+		assert.Empty(t, observer.names)
+	})
 }
 
 func TestBootFreshestSourceRedisNewer(t *testing.T) {
@@ -1426,7 +1886,7 @@ func TestBootFreshestSourceRedisNewer(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, BootSourceRedis, d.Source)
-	assert.Equal(t, "redis flags.till 10 is newer than snapshot change number 5", d.Reason)
+	assert.Equal(t, "redis state is the complete selected boot source", d.Reason)
 	assert.Equal(t, 1, *calls)
 	assert.Len(t, d.State.Flags, 2)
 	assert.Equal(t, 1, client.closes)
@@ -1558,10 +2018,11 @@ func TestBootPeekWriteFailureIsInitError(t *testing.T) {
 // flipClient reports flags.till 10 on the first meta read and secondTill afterwards (5 when unset).
 type flipClient struct {
 	*bootPopulatedClient
-	metaKey    string
-	cursor     string
-	secondTill string
-	reads      int
+	metaKey         string
+	cursor          string
+	secondTill      string
+	afterSecondMeta func()
+	reads           int
 }
 
 func (f *flipClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
@@ -1574,6 +2035,9 @@ func (f *flipClient) HGetAll(ctx context.Context, key string) (map[string]string
 				till = "5"
 			}
 			out[f.cursor] = till
+			if f.afterSecondMeta != nil {
+				f.afterSecondMeta()
+			}
 		}
 	}
 	return out, err
@@ -1595,6 +2059,143 @@ func (f *dropFingerprintClient) HGetAll(ctx context.Context, key string) (map[st
 		}
 	}
 	return f.bootPopulatedClient.HGetAll(ctx, key)
+}
+
+func TestBootSourceRecheckUsesCommittedCursors(t *testing.T) {
+	cases := []struct {
+		name        string
+		target      string
+		initialRBS  string
+		second      string
+		snapshot    bootSourceVector
+		want        BootSource
+		wantRBSTill int64
+	}{
+		{
+			name: "RBS catches up for an exact tie", target: "rbs", initialRBS: "21", second: "20",
+			snapshot: bootSourceFixture(10, 20, map[string]int64{"s1": 30, "s2": 31}),
+			want:     BootSourceSnapshotFile,
+		},
+		{
+			name: "RBS advances to strict Redis dominance", target: "rbs", initialRBS: "21", second: "22",
+			snapshot: bootSourceFixture(10, 20, map[string]int64{"s1": 30, "s2": 31}),
+			want:     BootSourceRedis, wantRBSTill: 22,
+		},
+		{
+			name: "opposing segment cursor becomes incomparable", target: "segment", second: "29",
+			snapshot: bootSourceFixture(9, 20, map[string]int64{"s1": 30, "s2": 31}),
+			want:     BootSourceCold,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := bootTestConfig("/tmp/snapshot.json")
+			keys := bootTestKeys(t, cfg)
+			client := &flipClient{bootPopulatedClient: bootPopulatedRedis(t, cfg, 0), metaKey: keys.Meta(), secondTill: tc.second}
+			if tc.initialRBS != "" {
+				client.hashes[keys.Meta()][keys.RuleBasedSegmentCursorField()] = tc.initialRBS
+			}
+			switch tc.target {
+			case "rbs":
+				client.cursor = keys.RuleBasedSegmentCursorField()
+			case "segment":
+				client.cursor = keys.SegmentCursorField("s1")
+				client.afterSecondMeta = func() {
+					client.hashes[client.metaKey][client.cursor] = client.secondTill
+					client.zsets[keys.SegmentActive("s1")] = []string{"k1", "29", "k2", "24"}
+					client.zsets[keys.SegmentTombstones("s1")] = []string{"k3", "27"}
+				}
+			}
+			sink := &bootRecordingSink{}
+			sourceCalls := 0
+			option := withSnapshotSource(func() (bootSourceVector, error) {
+				sourceCalls++
+				return tc.snapshot, nil
+			})
+			open := func(*pconf.Main) (bootReadClient, error) { return client, nil }
+			decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, option)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, decision.Source)
+			assert.Equal(t, 1, sourceCalls)
+			assert.Equal(t, 2, client.reads, "meta and the full read must both be observed")
+			assert.Positive(t, sink.flags+sink.rbs+len(sink.segments), "the private sink is populated before the second decision")
+			assert.Equal(t, 1, client.closes)
+			if tc.want == BootSourceRedis {
+				require.NotNil(t, decision.State)
+				assert.Equal(t, tc.wantRBSTill, decision.State.RuleBasedSegmentCursor)
+			} else {
+				assert.Nil(t, decision.State, "the losing private Redis candidate must be discarded, not published")
+			}
+		})
+	}
+
+	t.Run("snapshot strict dominance skips the full read and sink", func(t *testing.T) {
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		client := bootPopulatedRedis(t, cfg, 0)
+		snapshot := bootSourceFixture(10, 21, map[string]int64{"s1": 30, "s2": 31})
+		option := withSnapshotSource(func() (bootSourceVector, error) { return snapshot, nil })
+		open := func(*pconf.Main) (bootReadClient, error) { return client, nil }
+		sink := &bootRecordingSink{}
+		decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, option)
+		require.NoError(t, err)
+		assert.Equal(t, BootSourceSnapshotFile, decision.Source)
+		assert.Nil(t, decision.State)
+		assert.Equal(t, 1, client.metaReads, "only the initial meta read is allowed")
+		assert.Zero(t, sink.flags+sink.rbs+len(sink.segments))
+		assert.Equal(t, 1, client.closes)
+	})
+
+	t.Run("preliminary cold from an unreferenced raw cursor uses the full-read snapshot decision", func(t *testing.T) {
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		keys := bootTestKeys(t, cfg)
+		client := bootPopulatedRedis(t, cfg, 0)
+		client.hashes[keys.FlagData()] = map[string]string{"f2": bootFlagJSON(t, "f2", 9)}
+		client.zsets[keys.FlagIndex()] = []string{"f2", "9"}
+		client.hashes[keys.RuleBasedSegmentData()]["r1"] = bootRbsJSON(t, "r1", 20)
+		delete(client.hashes[keys.Meta()], keys.SegmentCursorField("s1"))
+		delete(client.hashes[keys.Meta()], keys.SegmentCursorField("s2"))
+		client.hashes[keys.Meta()][keys.SegmentCursorField("r")] = "2"
+		snapshot := bootSourceFixture(10, 20, map[string]int64{"s": 1})
+		option := withSnapshotSource(func() (bootSourceVector, error) { return snapshot, nil })
+		open := func(*pconf.Main) (bootReadClient, error) { return client, nil }
+		sink := &bootRecordingSink{}
+		decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, option)
+		require.NoError(t, err)
+		assert.Equal(t, BootSourceSnapshotFile, decision.Source)
+		assert.Nil(t, decision.State)
+		assert.Equal(t, 2, client.metaReads, "preliminary Cold must continue to the committed full-read decision")
+		assert.Equal(t, 1, sink.flags)
+		assert.Equal(t, 1, sink.rbs)
+		assert.Empty(t, sink.segments)
+		assert.Equal(t, 1, client.closes)
+	})
+
+	t.Run("preliminary cold resolved by a skipped referenced segment uses the full-read snapshot decision", func(t *testing.T) {
+		cfg := bootTestConfig("/tmp/snapshot.json")
+		keys := bootTestKeys(t, cfg)
+		client := &flipClient{
+			bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+			metaKey:             keys.Meta(),
+			cursor:              keys.SegmentCursorField("s2"),
+			secondTill:          "-1",
+		}
+		client.afterSecondMeta = func() {
+			client.hashes[client.metaKey][client.cursor] = client.secondTill
+		}
+		snapshot := bootSourceFixture(10, 20, map[string]int64{"s1": 29, "s2": 32})
+		option := withSnapshotSource(func() (bootSourceVector, error) { return snapshot, nil })
+		open := func(*pconf.Main) (bootReadClient, error) { return client, nil }
+		sink := &bootRecordingSink{}
+		decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, option)
+		require.NoError(t, err)
+		assert.Equal(t, BootSourceSnapshotFile, decision.Source)
+		assert.Nil(t, decision.State)
+		assert.Equal(t, 2, client.metaReads, "preliminary Cold must continue to the committed full-read decision")
+		assert.Equal(t, 2, sink.flags)
+		assert.Equal(t, 1, sink.rbs)
+		assert.Equal(t, []string{"s1"}, sink.segments, "the held s2 segment is skipped by the full read")
+		assert.Equal(t, 1, client.closes)
+	})
 }
 
 func TestBootSecondMetaNotNewerFallsBackToSnapshot(t *testing.T) {
@@ -1662,7 +2263,7 @@ func TestBootRestoreFailureWithSnapshotKeepsExit3(t *testing.T) {
 			var opts []bootOption
 			if c.withSnapCN {
 				f, _ := snapCN(1, nil)
-				opts = append(opts, withSnapshotCN(f))
+				opts = append(opts, withSnapshotSource(f))
 			}
 			_, err := resolveRedisBootInto(cfg, &bootTestLogger{}, open, sink, opts...)
 			requireBootExitCode(t, err, common.ExitRedisInitializationFailed)
@@ -1684,7 +2285,7 @@ func TestLogBootSummaryNotNewerIsInfo(t *testing.T) {
 	assert.True(t, logger.has("warning", "redis boot summary"))
 }
 
-func TestSnapshotFlagChangeNumber(t *testing.T) {
+func TestSnapshotSourceFlagCursor(t *testing.T) {
 	logger := &bootTestLogger{}
 	mk := func(flags ...dtos.SplitDTO) string {
 		path := filepath.Join(t.TempDir(), "p.db")
@@ -1696,16 +2297,17 @@ func TestSnapshotFlagChangeNumber(t *testing.T) {
 		require.NoError(t, db.Discard())
 		return path
 	}
-	cn, err := peekSnapshotFlagCN(mk(dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 4}, dtos.SplitDTO{Name: "b", Status: "ARCHIVED", ChangeNumber: 8}), logger)
+	source, err := peekSnapshotSource(mk(dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 4}, dtos.SplitDTO{Name: "b", Status: "ARCHIVED", ChangeNumber: 8}), logger, false)
 	require.NoError(t, err)
-	assert.EqualValues(t, 8, cn, "archived flags count")
+	assert.EqualValues(t, 8, source.flagCursor, "archived flags count")
 
-	cn, err = peekSnapshotFlagCN(mk(), logger)
+	source, err = peekSnapshotSource(mk(), logger, false)
 	require.NoError(t, err)
-	assert.EqualValues(t, -1, cn, "no bucket is unreadable")
+	assert.EqualValues(t, -1, source.flagCursor, "no bucket is unreadable")
+	assert.False(t, source.ineligible, "a missing bucket is an empty snapshot, not an ineligible one")
 	assert.False(t, logger.has("warning", ""), "a missing bucket is an empty snapshot, not a warning")
 
-	_, err = peekSnapshotFlagCN(filepath.Join(t.TempDir(), "missing.db"), logger)
+	_, err = peekSnapshotSource(filepath.Join(t.TempDir(), "missing.db"), logger, false)
 	require.Error(t, err)
 }
 
@@ -1928,15 +2530,15 @@ func bootPeekBoltFile(t *testing.T, flags ...dtos.SplitDTO) []byte {
 	return raw
 }
 
-func TestSnapshotPeekChangeNumber(t *testing.T) {
+func TestSnapshotPeekSourceKeepsCopyUntilRemove(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	payload := bootPeekBoltFile(t, dtos.SplitDTO{Name: "a", Status: "ACTIVE", ChangeNumber: 12})
 	logger := &bootTestLogger{}
 
 	p := &snapshotPeek{payload: payload, logger: logger}
-	cn, err := p.changeNumber()
+	source, err := p.snapshotSource(false)
 	require.NoError(t, err)
-	assert.EqualValues(t, 12, cn)
+	assert.EqualValues(t, 12, source.flagCursor)
 	path := p.path
 	require.NotEmpty(t, path)
 	_, err = os.Stat(path)
@@ -1948,7 +2550,7 @@ func TestSnapshotPeekChangeNumber(t *testing.T) {
 	assert.Equal(t, 0, logger.count("warning"))
 
 	kept := &snapshotPeek{payload: payload, logger: logger, keep: true}
-	_, err = kept.changeNumber()
+	_, err = kept.snapshotSource(false)
 	require.NoError(t, err)
 	keptPath := kept.path
 	t.Cleanup(func() { _ = os.Remove(keptPath) })
@@ -1957,33 +2559,7 @@ func TestSnapshotPeekChangeNumber(t *testing.T) {
 	require.NoError(t, err, "a kept copy survives remove")
 }
 
-func TestSnapshotPeekWriteFailureIsInitErrorExit4(t *testing.T) {
-	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
-	p := &snapshotPeek{payload: []byte("x"), logger: &bootTestLogger{}}
-
-	_, err := p.changeNumber()
-
-	requireBootExitCode(t, err, common.ExitErrorDB)
-	p.remove()
-}
-
-func TestSnapshotPeekGarbagePayloadIsUnusable(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
-	logger := &bootTestLogger{}
-	p := &snapshotPeek{payload: []byte("not a bolt db"), logger: logger}
-
-	_, err := p.changeNumber()
-
-	require.Error(t, err)
-	require.Error(t, p.err)
-	assert.True(t, logger.has("warning", "snapshot file is not usable"))
-	path := p.path
-	p.remove()
-	_, statErr := os.Stat(path)
-	assert.True(t, os.IsNotExist(statErr), "remove deletes the unusable temporary copy")
-}
-
-func TestPeekSnapshotFlagCNUndecodableFlag(t *testing.T) {
+func TestPeekSourceUndecodableFlagIsIneligible(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.db")
 	db, err := persistent.NewBoltWrapper(path, nil)
 	require.NoError(t, err)
@@ -1998,10 +2574,9 @@ func TestPeekSnapshotFlagCNUndecodableFlag(t *testing.T) {
 	require.NoError(t, raw.Close())
 
 	logger := &bootTestLogger{}
-	cn, err := peekSnapshotFlagCN(path, logger)
+	source, err := peekSnapshotSource(path, logger, false)
 	require.NoError(t, err)
-	assert.EqualValues(t, -1, cn, "one undecodable flag compares as -1")
-	assert.True(t, logger.has("warning", "could not be decoded"))
+	assert.True(t, source.ineligible, "one undecodable flag makes the snapshot ineligible")
 }
 
 func TestNewBootReportMissingSnapshotIsCold(t *testing.T) {

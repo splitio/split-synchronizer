@@ -41,6 +41,15 @@ func (c *RedisReadClient) Prefix() string {
 	return c.prefix
 }
 
+// ConfigGet returns one Redis configuration parameter.
+func (c *RedisReadClient) ConfigGet(ctx context.Context, parameter string) (string, error) {
+	values, err := c.client.ConfigGet(ctx, parameter).Result()
+	if err != nil {
+		return "", err
+	}
+	return values[parameter], nil
+}
+
 // HGetAll returns every field and value of the hash at key.
 func (c *RedisReadClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
 	return c.client.HGetAll(ctx, key).Result()

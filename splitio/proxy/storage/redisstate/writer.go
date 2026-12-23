@@ -1467,18 +1467,19 @@ func (w *Writer) run(source Source) {
 				return
 			}
 			w.finishChange()
-			if errors.Is(err, errDropped) {
+			switch {
+			case errors.Is(err, errDropped):
 				// the drop freezes the group; a resync releases it and rewrites the lost change
 				w.mtx.Lock()
 				w.stats.DroppedChanges++
 				w.mtx.Unlock()
 				w.RequestResync()
-			} else if refused {
+			case refused:
 				w.scheduleRefusedResync()
-			} else if err == nil && w.sourceReachedAhead(j.change) {
+			case err == nil && w.sourceReachedAhead(j.change):
 				// the source caught up with a segment a resync had to leave frozen, so the resync can repair it now
 				w.RequestResync()
-			} else if err == nil && resyncDrops >= maxResyncDrops {
+			case err == nil && resyncDrops >= maxResyncDrops:
 				// a live write got through, so Redis is back: the capped resync retries start again
 				resyncDrops = 0
 				w.slowResyncAt = time.Time{}
@@ -1816,12 +1817,12 @@ func (w *Writer) write(c *change) (bool, error) {
 	switch c.kind {
 	case kindFlags:
 		ents, skipped := w.flagEntities(c.flags, c.removals)
-		return w.writeEntities("flag write", FlagScript, w.keys.FlagKeys(), w.keys.FlagCursorField(), ents, c.cn, skipped)
+		return w.writeEntities("flag write", w.keys.FlagKeys(), w.keys.FlagCursorField(), ents, c.cn, skipped)
 	case kindRuleBasedSegments:
 		ents, skipped := w.rbsEntities(c.rbs, c.removals)
-		return w.writeEntities("rule-based segment write", RuleBasedSegmentScript, w.keys.RuleBasedSegmentKeys(), w.keys.RuleBasedSegmentCursorField(), ents, c.cn, skipped)
+		return w.writeEntities("rule-based segment write", w.keys.RuleBasedSegmentKeys(), w.keys.RuleBasedSegmentCursorField(), ents, c.cn, skipped)
 	default:
-		return w.writeSegment(c.segment, c.adds, c.rems, c.cn, false)
+		return w.writeSegment(c.segment, c.adds, c.rems, c.cn)
 	}
 }
 
@@ -2085,7 +2086,7 @@ func (g *groupFreeze) written(part []entity, cur int64) {
 // writeEntities writes flags or rule-based segments in chunks. Only the last call carries the real cursor, and
 // not even that one while the group is frozen, so the stored cursor is never ahead of the stored data.
 // A chunk refused with PROXY_BAD_ARGS is retried one entity at a time, so only the refused entity is skipped.
-func (w *Writer) writeEntities(what, script string, keys []string, cursorField string, ents []entity, cursor int64, buildSkipped []string) (bool, error) {
+func (w *Writer) writeEntities(what string, keys []string, cursorField string, ents []entity, cursor int64, buildSkipped []string) (bool, error) {
 	g := w.freezeOf(cursorField)
 	skipped := len(buildSkipped) > 0
 	for _, name := range buildSkipped {
@@ -2100,7 +2101,7 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 			cur = g.cursorToSend(cursor, skipped || pending || g.whole || w.overflowFrozen())
 		}
 		args := append(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), w.opts.Owner, w.opts.Token)
-		if err := w.eval(what, script, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
+		if err := w.eval(what, FlagScript, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
 			}
@@ -2205,7 +2206,8 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 
 // writeSegment writes the keys of one segment in chunks; the same cursor and isolation rules as writeEntities apply,
 // and at least one chunk is always sent so the segment name and the cursor are written even for an empty change.
-func (w *Writer) writeSegment(name string, adds, rems []segmentKey, cursor int64, skipped bool) (bool, error) {
+func (w *Writer) writeSegment(name string, adds, rems []segmentKey, cursor int64) (bool, error) {
+	skipped := false
 	total := len(adds) + len(rems)
 	refused := false
 	size := w.opts.ChunkSize
