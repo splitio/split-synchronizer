@@ -7,7 +7,7 @@ BUILD_FOLDER := $(CURRENT_PATH)/build
 
 
 GO := $(BIN_FOLDER)/go
-ASSET ?= go1.26.linux-arm64.tar.gz
+ASSET ?= go1.27.5-1.linux-arm64.tar.gz
 SOURCES := $(shell find $(PARENT_PATH) -path $(dirname $(pwd))/windows -prune -o -name "*.go" -print) \
 		   $(PARENT_PATH)/go.mod \
 		   $(PARENT_PATH)/go.sum
@@ -45,11 +45,11 @@ $(UNPACK_FOLDER)/go: $(DOWNLOAD_FOLDER)/$(ASSET)
 
 $(BUILD_FOLDER)/$(PROXY_BIN): $(GO) $(SOURCES)
 	mkdir -p $(BUILD_FOLDER)
-	GOOS=windows GOEXPERIMENT=cngcrypto $(GO) build -tags=enforce_fips -o $@ $(PARENT_PATH)/cmd/proxy/main.go
+	GOOS=windows $(GO) build -tags=enforce_fips -o $@ $(PARENT_PATH)/cmd/proxy/main.go
 
 $(BUILD_FOLDER)/$(SYNC_BIN): $(GO) $(SOURCES)
 	mkdir -p $(BUILD_FOLDER)
-	GOOS=windows GOEXPERIMENT=cngcrypto $(GO) build -tags=enforce_fips -o $@ $(PARENT_PATH)/cmd/synchronizer/main.go
+	GOOS=windows $(GO) build -tags=enforce_fips -o $@ $(PARENT_PATH)/cmd/synchronizer/main.go
 
 # Help target borrowed from: https://docs.cloudposse.com/reference/best-practices/make-best-practices/
 ## This help screen
