@@ -764,7 +764,7 @@ func TestFingerprintMissingMidRunRecreatedByNextWrite(t *testing.T) {
 	}
 	src.wait(t)
 	wtWaitUntil(t, "the startup resync", func() bool { return w.Status().PendingChanges == 0 })
-	wtWaitUntil(t, "the startup purge", func() bool { return client.reads.Load() >= 2 })
+	wtWaitUntil(t, "the startup purge", func() bool { return client.reads.Load() >= startupPurgeReadCount })
 
 	_, err = e.client.Del(e.keys.MetaUnprefixed())
 	require.NoError(t, err)

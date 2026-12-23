@@ -4740,13 +4740,21 @@ func ftSeedLease(t *testing.T, srv *ftServer, keys Keys) {
 }
 
 func ftWriter(t *testing.T, srv *ftServer, prefix string, opts Options, log *wtLogger) (*Writer, Keys, *config.RedisConfig) {
+	return ftWriterWithWrapper(t, srv, prefix, opts, log, nil)
+}
+
+func ftWriterWithWrapper(t *testing.T, srv *ftServer, prefix string, opts Options, log *wtLogger, wrapClient func(Client, Keys) Client) (*Writer, Keys, *config.RedisConfig) {
 	t.Helper()
 	cfg := srv.cfg(prefix)
-	client, err := commonsredis.NewRedisClient(cfg, log)
+	rawClient, err := commonsredis.NewRedisClient(cfg, log)
 	require.NoError(t, err)
-	keys, err := NewKeys(client.Prefix(), "ft-key", "")
+	keys, err := NewKeys(rawClient.Prefix(), "ft-key", "")
 	require.NoError(t, err)
 	ftSeedLease(t, srv, keys)
+	var client Client = rawClient
+	if wrapClient != nil {
+		client = wrapClient(client, keys)
+	}
 	w, err := NewWriter(client, keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
@@ -4768,6 +4776,9 @@ func (l *wtLogger) ftErrors() []string {
 	return append([]string(nil), l.errors...)
 }
 
+// The purge handles flag and rule-based-segment indexes, and purgeLastCount is the final Redis read for each target.
+const startupPurgeReadCount = 2
+
 // ftPurgeReadCounter exposes completion of the purge's last Redis read, rather than only counting script starts.
 type ftPurgeReadCounter struct {
 	Client
@@ -4787,15 +4798,11 @@ func (c *ftPurgeReadCounter) Get(key string) (string, error) {
 func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	srv := ftStartRedis(t)
 	log := &wtLogger{}
-	rawClient, err := commonsredis.NewRedisClient(srv.cfg("ftpause"), log)
-	require.NoError(t, err)
-	keys, err := NewKeys(rawClient.Prefix(), "ft-key", "")
-	require.NoError(t, err)
-	ftSeedLease(t, srv, keys)
-	client := &ftPurgeReadCounter{Client: rawClient, purgeLastKey: keys.Unprefixed().PurgeLast()}
-	w, err := NewWriter(client, keys, wtFingerprint, ftOpts(), log)
-	require.NoError(t, err)
-	t.Cleanup(w.Stop)
+	var client *ftPurgeReadCounter
+	w, keys, _ := ftWriterWithWrapper(t, srv, "ftpause", ftOpts(), log, func(rawClient Client, keys Keys) Client {
+		client = &ftPurgeReadCounter{Client: rawClient, purgeLastKey: keys.Unprefixed().PurgeLast()}
+		return client
+	})
 
 	const segCount, keysPer = 5, 3000
 	src := &ftSource{flagsCn: 1}
@@ -4811,7 +4818,7 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 		return src.passes.Load() >= 1 && s.Healthy && s.PendingChanges == 0
 	})
 	ftEventually(t, "startup purge", 15*time.Second, func() bool {
-		return client.reads.Load() >= 2 && w.Status().PendingChanges == 0
+		return client.reads.Load() >= startupPurgeReadCount && w.Status().PendingChanges == 0
 	})
 	require.Zero(t, w.Status().DroppedChanges)
 	baseErrors := len(log.ftErrors())

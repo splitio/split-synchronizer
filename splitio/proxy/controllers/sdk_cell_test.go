@@ -572,6 +572,20 @@ func TestRepeatedSetsCannotAliasDifferentPayloads(t *testing.T) {
 	}
 }
 
+func TestMySegmentsStorageErrorWritesOnlyErrorResponse(t *testing.T) {
+	runtime := newSplitCellRuntime("cell-a", 1)
+	segments := &psmocks.ProxySegmentStorageMock{}
+	segments.On("SegmentsFor", "user").Return([]string(nil), errors.New("forced segment lookup failure")).Once()
+	runtime.deps.SegmentStorage = segments
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	response := httptest.NewRecorder()
+	fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/mySegments/user", "sdk-a"))
+	if response.Code != http.StatusInternalServerError || response.Body.String() != "{}" {
+		t.Fatalf("segment lookup error response = %d, body %q; want only the empty 500 object", response.Code, response.Body.String())
+	}
+	segments.AssertExpectations(t)
+}
+
 func TestSDKHandlersDoNotLogCredentials(t *testing.T) {
 	runtime := newSplitCellRuntime("cell-a", 1)
 	segments := &psmocks.ProxySegmentStorageMock{}

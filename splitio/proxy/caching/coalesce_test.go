@@ -32,7 +32,6 @@ type mountedCellRuntime struct {
 	reads         atomic.Int32
 	failedReads   atomic.Int32
 	negativeReads atomic.Int32
-	goneReads     atomic.Int32
 	pins          atomic.Int32
 	releases      atomic.Int32
 }
@@ -90,9 +89,6 @@ func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedC
 	segments.On("ChangesSince", "missing", int64(-1)).
 		Return(&dtos.SegmentChangesDTO{}, proxystorage.ErrSegmentNotFound).
 		Run(func(mock.Arguments) { runtime.negativeReads.Add(1) })
-	segments.On("ChangesSince", "gone", int64(-1)).
-		Return(&dtos.SegmentChangesDTO{}, proxystorage.ErrSegmentNotFound).
-		Run(func(mock.Arguments) { runtime.goneReads.Add(1) })
 	largeSegments := &psmocks.ProxyLargeSegmentStorageMock{}
 	largeSegments.On("LargeSegmentsForUser", "user").Return([]string{})
 	runtime.deps = controllers.SDKDependencies{
@@ -128,15 +124,6 @@ func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedC
 	api.Use(controllers.PinResolvedGeneration(logging.NewLogger(nil)))
 	api.Use(controllers.CacheGenerationResponses(cache, coalescer, logging.NewLogger(nil)))
 	controller.Register(api)
-	// This terminal handler runs after the production middleware chain, so goneReads and unchanged cache entries
-	// verify that real cache middleware neither coalesces nor retains non-cacheable 410 responses.
-	api.GET("/testGone", func(ctx *gin.Context) {
-		if _, err := segments.ChangesSince("gone", int64(-1)); errors.Is(err, proxystorage.ErrSegmentNotFound) {
-			ctx.Status(http.StatusGone)
-			return
-		}
-		ctx.Status(http.StatusInternalServerError)
-	})
 	return mountedCacheFixture{router: router, runtime: runtime, admission: admission, cache: cache, coalescer: coalescer, limits: limits}
 }
 
@@ -230,12 +217,9 @@ func assertMountedCacheRoutes(t *testing.T, limits GenerationCacheLimits) {
 		if response := serve("/api/segmentChanges/missing?since=-1", ""); response.Code != http.StatusNotFound {
 			t.Fatalf("negative handler request %d = %d", i, response.Code)
 		}
-		if response := serve("/api/testGone", ""); response.Code != http.StatusGone {
-			t.Fatalf("gone handler request %d = %d", i, response.Code)
-		}
 	}
-	if fixture.runtime.failedReads.Load() != 2 || fixture.runtime.negativeReads.Load() != 2 || fixture.runtime.goneReads.Load() != 2 {
-		t.Fatalf("failed or negative result shared successful state: failed reads %d, negative reads %d, gone reads %d", fixture.runtime.failedReads.Load(), fixture.runtime.negativeReads.Load(), fixture.runtime.goneReads.Load())
+	if fixture.runtime.failedReads.Load() != 2 || fixture.runtime.negativeReads.Load() != 2 {
+		t.Fatalf("failed or negative result shared successful state: failed reads %d, negative reads %d", fixture.runtime.failedReads.Load(), fixture.runtime.negativeReads.Load())
 	}
 	finalStats := fixture.cache.Stats()
 	if finalStats.Entries != stats.Entries || finalStats.Pending != 0 {

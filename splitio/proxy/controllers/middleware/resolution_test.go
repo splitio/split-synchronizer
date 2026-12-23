@@ -138,6 +138,7 @@ func forbiddenCredential(scope string) string {
 	return "events-secret"
 }
 
+// TestConflictingCredentialSelectorExactStatus is the focused OI10 contract proof; the matrix separately covers every route.
 func TestConflictingCredentialSelectorExactStatus(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	registry, err := NewCredentialRegistry([]proxyconf.CredentialBinding{
