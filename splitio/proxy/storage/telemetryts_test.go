@@ -20,7 +20,7 @@ func (c *mockClock) Now() time.Time {
 }
 
 func TestHistoricProxyTelemetry(t *testing.T) {
-	clk := mockClock{base: time.Now()}
+	clk := mockClock{base: time.Now().Truncate(time.Minute)}
 	toWrap := NewProxyTelemetryFacade()
 	timesliced := NewTimeslicedProxyEndpointTelemetry(toWrap, 60, 5)
 	timesliced.clock = &clk
@@ -405,6 +405,53 @@ func TestCellTelemetryRegistryExistingCellUsesReadLock(t *testing.T) {
 			t.Error("existing cell lookup did not finish after releasing the read lock")
 		}
 		t.Fatal("existing cell lookup acquired the write lock")
+	}
+}
+
+func TestCellTelemetryRegistryFullRegistryUsesReadLock(t *testing.T) {
+	registry, err := NewCellTelemetryRegistry(NewProxyTelemetryFacade(), CellTelemetryRegistryConfig{
+		MaxCells:       1,
+		MaxStatusCodes: 1,
+	})
+	if err != nil {
+		t.Fatalf("construct registry: %v", err)
+	}
+	if registry.cell("cell-a", true) == nil {
+		t.Fatal("create cell-a")
+	}
+
+	registry.mu.RLock()
+	locked := true
+	unlock := func() {
+		if locked {
+			registry.mu.RUnlock()
+			locked = false
+		}
+	}
+	defer unlock()
+
+	result := make(chan *cellTelemetry, 1)
+	go func() {
+		result <- registry.cell("cell-b", true)
+	}()
+	select {
+	case cell := <-result:
+		if cell != nil {
+			unlock()
+			t.Fatal("full registry created an excess cell")
+		}
+		unlock()
+	case <-time.After(100 * time.Millisecond):
+		unlock()
+		select {
+		case <-result:
+		case <-time.After(2 * time.Second):
+			t.Error("full registry lookup did not finish after releasing the read lock")
+		}
+		t.Fatal("full registry lookup acquired the write lock")
+	}
+	if got := registry.DroppedCellUpdates(); got != 1 {
+		t.Errorf("dropped cell updates = %d, want 1", got)
 	}
 }
 

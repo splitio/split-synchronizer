@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/storage"
@@ -75,11 +76,11 @@ type CellTelemetryRegistry struct {
 	global ProxyEndpointTelemetry
 	config CellTelemetryRegistryConfig
 
-	// mu guards cells, order, and droppedCellUpdates.
+	// mu guards cells and order.
 	mu                 sync.RWMutex
 	cells              map[string]*cellTelemetry
 	order              []string
-	droppedCellUpdates uint64
+	droppedCellUpdates atomic.Uint64
 }
 
 type cellTelemetry struct {
@@ -142,6 +143,11 @@ func (r *CellTelemetryRegistry) cell(reference string, create bool) *cellTelemet
 		lock.RUnlock()
 		return cell
 	}
+	if len(r.cells) >= r.config.MaxCells {
+		lock.RUnlock()
+		r.droppedCellUpdates.Add(1)
+		return nil
+	}
 	lock.RUnlock()
 	lock.Lock()
 	defer lock.Unlock()
@@ -149,7 +155,7 @@ func (r *CellTelemetryRegistry) cell(reference string, create bool) *cellTelemet
 		return cell
 	}
 	if len(r.cells) >= r.config.MaxCells {
-		r.droppedCellUpdates++
+		r.droppedCellUpdates.Add(1)
 		return nil
 	}
 	cell := newCellTelemetry(r.config)
@@ -168,9 +174,7 @@ func (r *CellTelemetryRegistry) CellReferences() []string {
 
 // DroppedCellUpdates returns the number of nonempty cell updates rejected because MaxCells was exhausted.
 func (r *CellTelemetryRegistry) DroppedCellUpdates() uint64 {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.droppedCellUpdates
+	return r.droppedCellUpdates.Load()
 }
 
 // RemoveCell deletes exactly reference's counters, cursor and request metrics.
