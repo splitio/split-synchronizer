@@ -47,6 +47,7 @@ type RuntimeImpl struct {
 	shutdownStarted    bool
 	shutdownTransition stdsync.Once
 	shutdownOnce       stdsync.Once
+	shutdownAnnounce   stdsync.Once
 }
 
 // NewRuntime constructs a RuntimeImpl object
@@ -129,6 +130,8 @@ func (r *RuntimeImpl) Uptime() time.Duration {
 
 // Shutdown stops sends a SIGTERM to the current process
 func (r *RuntimeImpl) Shutdown() {
+	// A stalled hook must not hide that a shutdown was received, so announce it before waiting on the hook.
+	r.shutdownAnnounce.Do(func() { r.logger.Info(" * Shutdown requested, waiting for in-flight startup work to stop") })
 	r.beginShutdown()
 	r.shutdownOnce.Do(func() {
 		r.logger.Info("\n\n * Starting graceful shutdown")

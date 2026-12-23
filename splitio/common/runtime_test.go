@@ -1,6 +1,9 @@
 package common
 
 import (
+	"fmt"
+	"strings"
+	stdsync "sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -98,4 +101,45 @@ func TestShutdownHookRunsOutsideTheMutexAndLaterCallersWait(t *testing.T) {
 			t.Fatal("callers did not return after the hook finished")
 		}
 	}
+}
+
+type announceLogger struct {
+	logging.LoggerInterface
+	mtx   stdsync.Mutex
+	infos []string
+}
+
+func (l *announceLogger) Info(msg ...interface{}) {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	l.infos = append(l.infos, fmt.Sprint(msg...))
+}
+
+func (l *announceLogger) has(text string) int {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	n := 0
+	for _, i := range l.infos {
+		if strings.Contains(i, text) {
+			n++
+		}
+	}
+	return n
+}
+
+// A stalled hook must not hide that a shutdown was received, and repeated callers announce it only once.
+func TestShutdownIsAnnouncedBeforeAStalledHookFinishes(t *testing.T) {
+	log := &announceLogger{LoggerInterface: logging.NewLogger(nil)}
+	r := &RuntimeImpl{proxy: true, logger: log}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r.SetShutdownHook(func() { close(entered); <-release })
+
+	go r.Shutdown()
+	<-entered
+	go r.Shutdown()
+
+	require.Eventually(t, func() bool { return log.has("Shutdown requested") == 1 }, 2*time.Second, 10*time.Millisecond)
+	assert.Zero(t, log.has("Starting graceful shutdown"), "cleanup logging waits for the hook")
+	// The hook stays blocked on purpose: releasing it would run the cleanup body against nil collaborators.
 }
