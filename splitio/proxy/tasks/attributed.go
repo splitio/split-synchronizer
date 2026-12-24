@@ -158,18 +158,12 @@ type AttributedCount struct {
 	Bytes int64
 }
 
-// AttributedAccounting contains mutually exclusive terminal outcomes and cumulative accepted work.
+// AttributedAccounting reports dropped offers and accepted work without a terminal receiver outcome.
 type AttributedAccounting struct {
-	// Accepted counts all batches accepted for delivery.
-	Accepted AttributedCount
-	// Forwarded counts acknowledged successful deliveries.
-	Forwarded AttributedCount
-	// Rejected counts definitive receiver rejections.
-	Rejected AttributedCount
 	// DroppedBeforeAcceptance counts offers that never entered accepted work.
-	DroppedBeforeAcceptance AttributedCount
+	DroppedBeforeAcceptance int64
 	// Undrained counts accepted work without a known terminal receiver outcome.
-	Undrained AttributedCount
+	Undrained int64
 }
 
 // AttributedQueueConfig configures independent cells and optional process-wide queued overlap.
@@ -370,8 +364,6 @@ func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue
 	var flush *attributedRejectionIdentity
 	flushSuppressed := 0
 	if err != nil {
-		cell.accounting.Rejected.Items++
-		cell.accounting.Rejected.Bytes += item.payload.Bytes()
 		if cell.lastRejection != nil && *cell.lastRejection == identity {
 			cell.suppressedRejections++
 		} else {
@@ -381,8 +373,6 @@ func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue
 		}
 		suppressed = cell.suppressedRejections
 	} else {
-		cell.accounting.Forwarded.Items++
-		cell.accounting.Forwarded.Bytes += item.payload.Bytes()
 		flush, flushSuppressed = pendingRejectionSummary(cell)
 		cell.lastRejection = nil
 		cell.suppressedRejections = 0
@@ -427,27 +417,27 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 		return ErrUnknownAttributedCell
 	}
 	if !q.accepting {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrAttributedQueueClosed
 	}
 	if err := q.ctx.Err(); err != nil {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return err
 	}
 	if q.offline && payload.kind == AttributedTelemetry {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return nil
 	}
 	if payload.kind.String() == "unknown" || payload.path == "" {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrInvalidAttributedPayload
 	}
 	if cell.active.Items >= q.limits.Items || payload.Bytes() > q.limits.Bytes-cell.active.Bytes {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrQueueFull
 	}
 	var reservation *processQueueReservation
@@ -455,7 +445,7 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 		var err error
 		reservation, err = q.process.reserveQueue(1, payload.Bytes())
 		if err != nil {
-			q.drop(cell, payload)
+			q.drop(cell)
 			return err
 		}
 	}
@@ -464,7 +454,7 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 	defer q.admission.RUnlock()
 	if !q.workersAccepting {
 		reservation.release()
-		q.drop(cell, payload)
+		q.drop(cell)
 		if err := q.ctx.Err(); err != nil {
 			return err
 		}
@@ -474,20 +464,17 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 	case cell.queue <- item:
 		cell.active.Items++
 		cell.active.Bytes += payload.Bytes()
-		cell.accounting.Accepted.Items++
-		cell.accounting.Accepted.Bytes += payload.Bytes()
 		cell.reservations[reservation] = struct{}{}
 		return nil
 	default:
 		reservation.release()
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrQueueFull
 	}
 }
 
-func (q *AttributedQueue) drop(cell *attributedCellQueue, payload AttributedPayload) {
-	cell.accounting.DroppedBeforeAcceptance.Items++
-	cell.accounting.DroppedBeforeAcceptance.Bytes += payload.Bytes()
+func (q *AttributedQueue) drop(cell *attributedCellQueue) {
+	cell.accounting.DroppedBeforeAcceptance++
 }
 
 // Accounting returns a consistent terminal or in-progress snapshot for one exact cell.
@@ -573,8 +560,7 @@ func (q *AttributedQueue) finalize(err error) {
 	}
 	defer close(q.drainDone)
 	for _, cell := range q.cells {
-		cell.accounting.Undrained.Items += cell.active.Items
-		cell.accounting.Undrained.Bytes += cell.active.Bytes
+		cell.accounting.Undrained += cell.active.Items
 		cell.active = AttributedCount{}
 		for reservation := range cell.reservations {
 			reservation.release()

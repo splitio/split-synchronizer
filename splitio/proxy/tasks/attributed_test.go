@@ -40,9 +40,8 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		defer cancel()
 		require.NoError(t, queue.Drain(ctx))
 		assert.Equal(t, AttributedAccounting{
-			Accepted:                AttributedCount{Items: 1, Bytes: 4},
-			DroppedBeforeAcceptance: AttributedCount{Items: 3, Bytes: 11},
-			Undrained:               AttributedCount{Items: 1, Bytes: 4},
+			DroppedBeforeAcceptance: 3,
+			Undrained:               1,
 		}, queue.Accounting("cell-a"))
 	})
 
@@ -90,8 +89,8 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 		close(releaseA)
 		drainAttributedQueue(t, queue)
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-a").Forwarded)
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-b").Forwarded)
+		assert.Zero(t, queue.Accounting("cell-a"))
+		assert.Zero(t, queue.Accounting("cell-b"))
 	})
 
 	t.Run("payload is immutable and pin is released before recording", func(t *testing.T) {
@@ -168,19 +167,9 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "unregistered", AttributedEvents, []byte("xy"), nil)), ErrUnknownAttributedCell)
 		assert.Zero(t, queue.Accounting("unregistered"), "an unregistered cell has no fallback ledger or recorder")
 		drainAttributedQueue(t, queue)
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, queue.Accounting("forwarded").Forwarded)
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, queue.Accounting("rejected").Rejected)
-		unknown := queue.Accounting("unknown")
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, unknown.Undrained)
-		assert.Zero(t, unknown.Forwarded)
-		assert.Zero(t, unknown.Rejected)
-		for _, cell := range []string{"forwarded", "rejected", "unknown"} {
-			accounting := queue.Accounting(cell)
-			assert.Equal(t, accounting.Accepted, AttributedCount{
-				Items: accounting.Forwarded.Items + accounting.Rejected.Items + accounting.Undrained.Items,
-				Bytes: accounting.Forwarded.Bytes + accounting.Rejected.Bytes + accounting.Undrained.Bytes,
-			})
-		}
+		assert.Zero(t, queue.Accounting("forwarded"))
+		assert.Zero(t, queue.Accounting("rejected"))
+		assert.Equal(t, AttributedAccounting{Undrained: 1}, queue.Accounting("unknown"))
 	})
 
 	t.Run("unknown outcomes release process capacity without releasing cell bounds", func(t *testing.T) {
@@ -222,14 +211,10 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		drainAttributedQueue(t, queue)
 		assert.Equal(t, int32(1), recordsA.Load(), "unknown outcomes must not be retried")
 		assert.Equal(t, AttributedAccounting{
-			Accepted:                AttributedCount{Items: 1, Bytes: 1},
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 1},
-			Undrained:               AttributedCount{Items: 1, Bytes: 1},
+			DroppedBeforeAcceptance: 1,
+			Undrained:               1,
 		}, queue.Accounting("cell-a"))
-		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 1, Bytes: 1},
-			Forwarded: AttributedCount{Items: 1, Bytes: 1},
-		}, queue.Accounting("cell-b"))
+		assert.Equal(t, AttributedAccounting{}, queue.Accounting("cell-b"))
 		items, bytes := process.QueueUsage()
 		assert.Zero(t, items)
 		assert.Zero(t, bytes)
@@ -296,14 +281,9 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		for _, marker := range []string{"rejection-secret-marker", "payload-body-marker", "unknown-secret-marker"} {
 			assert.NotContains(t, output, marker)
 		}
-		rejectedBytes := int64(len(body))
+		assert.Equal(t, AttributedAccounting{}, queue.Accounting(rejectionCell))
 		assert.Equal(t, AttributedAccounting{
-			Accepted: AttributedCount{Items: 1, Bytes: rejectedBytes},
-			Rejected: AttributedCount{Items: 1, Bytes: rejectedBytes},
-		}, queue.Accounting(rejectionCell))
-		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 1, Bytes: 1},
-			Undrained: AttributedCount{Items: 1, Bytes: 1},
+			Undrained: 1,
 		}, queue.Accounting("unknown"))
 	})
 
@@ -347,9 +327,8 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		require.ErrorIs(t, queue.Drain(ctx), ErrAttributedWorkerPanic)
 		assert.Equal(t, int32(1), records.Load(), "a dead worker must not record later offers")
 		assert.Equal(t, AttributedAccounting{
-			Accepted:                AttributedCount{Items: 1, Bytes: 3},
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
-			Undrained:               AttributedCount{Items: 1, Bytes: 3},
+			DroppedBeforeAcceptance: 1,
+			Undrained:               1,
 		}, queue.Accounting("cell-a"))
 	})
 
@@ -392,20 +371,16 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		assert.LessOrEqual(t, len(output), 5121)
 		assert.NotContains(t, output, "panic-secret-marker")
 		beforeDrain := queue.Accounting("cell-b")
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Accepted)
-		assert.Equal(t, AttributedCount{Items: 1, Bytes: 2}, beforeDrain.Undrained, "peer cancellation must be frozen before the recorder can return")
-		assert.Zero(t, beforeDrain.Rejected, "panic-induced peer cancellation is not a definitive rejection")
+		assert.Equal(t, AttributedAccounting{Undrained: 1}, beforeDrain, "peer cancellation must be frozen before the recorder can return")
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		require.ErrorIs(t, queue.Drain(ctx), ErrAttributedWorkerPanic)
 		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 1, Bytes: 2},
-			Undrained: AttributedCount{Items: 1, Bytes: 2},
+			Undrained: 1,
 		}, queue.Accounting("cell-b"))
 		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 1, Bytes: 1},
-			Undrained: AttributedCount{Items: 1, Bytes: 1},
+			Undrained: 1,
 		}, queue.Accounting("cell-a"))
 	})
 
@@ -456,9 +431,7 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil)), ErrAttributedQueueClosed)
 		assert.Equal(t, AttributedAccounting{
-			Accepted:                AttributedCount{Items: 1, Bytes: 3},
-			Forwarded:               AttributedCount{Items: 1, Bytes: 3},
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+			DroppedBeforeAcceptance: 1,
 		}, queue.Accounting("cell-a"))
 	})
 
@@ -487,13 +460,12 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 
 		stageErr := queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("late"), nil))
 		require.ErrorIs(t, stageErr, context.Canceled)
-		assert.Zero(t, queue.Accounting("cell-a").Accepted)
 		items, bytes := process.QueueUsage()
 		assert.Zero(t, items)
 		assert.Zero(t, bytes)
 		drainAttributedQueue(t, queue)
 		assert.Equal(t, AttributedAccounting{
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+			DroppedBeforeAcceptance: 1,
 		}, queue.Accounting("cell-a"))
 		items, bytes = process.QueueUsage()
 		assert.Zero(t, items)
@@ -546,14 +518,14 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		assert.Zero(t, items)
 		assert.Zero(t, bytes)
 		assert.Equal(t, AttributedAccounting{
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+			DroppedBeforeAcceptance: 1,
 		}, queue.Accounting("cell-a"))
 		drainAttributedQueue(t, queue)
 		items, bytes = process.QueueUsage()
 		assert.Zero(t, items)
 		assert.Zero(t, bytes)
 		assert.Equal(t, AttributedAccounting{
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 4},
+			DroppedBeforeAcceptance: 1,
 		}, queue.Accounting("cell-a"))
 	})
 
@@ -592,8 +564,7 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 		drainAttributedQueue(t, queue)
 		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 2, Bytes: 7},
-			Undrained: AttributedCount{Items: 2, Bytes: 7},
+			Undrained: 2,
 		}, queue.Accounting("cell-a"))
 		items, bytes = process.QueueUsage()
 		assert.Zero(t, items)
@@ -634,8 +605,7 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		assert.Zero(t, bytes, "cancelled recorder must release its process reservation before drain")
 		drainAttributedQueue(t, queue)
 		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 1, Bytes: 3},
-			Undrained: AttributedCount{Items: 1, Bytes: 3},
+			Undrained: 1,
 		}, queue.Accounting("cell-a"))
 		items, bytes = process.QueueUsage()
 		assert.Zero(t, items)
@@ -693,8 +663,7 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		}
 		assert.Equal(t, int32(1), records.Load(), "no queued item may be recorded after the terminal snapshot")
 		assert.Equal(t, AttributedAccounting{
-			Accepted:  AttributedCount{Items: 2, Bytes: 2},
-			Undrained: AttributedCount{Items: 2, Bytes: 2},
+			Undrained: 2,
 		}, queue.Accounting("cell-a"))
 	})
 
@@ -715,7 +684,7 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		drainAttributedQueue(t, queue)
 		assert.Zero(t, records.Load())
 		assert.Equal(t, AttributedAccounting{
-			DroppedBeforeAcceptance: AttributedCount{Items: 1, Bytes: 9},
+			DroppedBeforeAcceptance: 1,
 		}, queue.Accounting("cell-a"))
 	})
 }
@@ -759,11 +728,7 @@ func TestAttributedQueueRejectionWarningSuppression(t *testing.T) {
 	for _, marker := range []string{"rejection-secret-marker", "payload-body-marker", string([]byte{0xff})} {
 		assert.NotContains(t, logs.String(), marker)
 	}
-	rejectedBytes := int64(201 * len(body))
-	assert.Equal(t, AttributedAccounting{
-		Accepted: AttributedCount{Items: 201, Bytes: rejectedBytes},
-		Rejected: AttributedCount{Items: 201, Bytes: rejectedBytes},
-	}, queue.Accounting(rejectionCell))
+	assert.Equal(t, AttributedAccounting{}, queue.Accounting(rejectionCell))
 }
 
 func TestAttributedQueueChangedRejectionTypeLogsImmediately(t *testing.T) {
@@ -793,7 +758,7 @@ func TestAttributedQueueChangedRejectionTypeLogsImmediately(t *testing.T) {
 	assert.NotContains(t, warnings[1], "suppressed=")
 	assert.NotContains(t, logs.String(), "initial-secret-marker")
 	assert.NotContains(t, logs.String(), "changed-type-secret-marker")
-	assert.Equal(t, AttributedCount{Items: 2, Bytes: 2}, queue.Accounting("cell-a").Rejected)
+	assert.Zero(t, queue.Accounting("cell-a"))
 }
 
 func TestAttributedQueueSuccessfulDeliveryRearmsRejectionWarning(t *testing.T) {
@@ -825,11 +790,7 @@ func TestAttributedQueueSuccessfulDeliveryRearmsRejectionWarning(t *testing.T) {
 	assert.Contains(t, warnings[2], "error_type=*tasks.attributedTestRejectionError")
 	assert.NotContains(t, warnings[2], "suppressed=")
 	assert.NotContains(t, logs.String(), "rejection-secret-marker")
-	assert.Equal(t, AttributedAccounting{
-		Accepted:  AttributedCount{Items: 4, Bytes: 5},
-		Forwarded: AttributedCount{Items: 1, Bytes: 2},
-		Rejected:  AttributedCount{Items: 3, Bytes: 3},
-	}, queue.Accounting("cell-a"))
+	assert.Zero(t, queue.Accounting("cell-a"), "known terminal delivery outcomes are not retained")
 }
 
 func runAttributedRejectionOutcomes(t *testing.T, outcomes []error) ([]string, AttributedAccounting) {
@@ -870,8 +831,7 @@ func TestAttributedQueueRejectionSuppressionFinalSummary(t *testing.T) {
 		assert.NotContains(t, warnings[0], "suppressed")
 		assert.Contains(t, warnings[1], "suppressed=100")
 		assert.Contains(t, warnings[2], "final suppressed_total=149")
-		assert.Equal(t, int64(150), accounting.Rejected.Items)
-		assert.Equal(t, int64(1), accounting.Forwarded.Items)
+		assert.Zero(t, accounting)
 	})
 
 	t.Run("identity change flushes the previous identity", func(t *testing.T) {
@@ -963,7 +923,7 @@ func TestAttributedQueueStageRejectionCoverage(t *testing.T) {
 	invalid.path = ""
 	require.ErrorIs(t, queue.Stage(context.Background(), invalid), ErrInvalidAttributedPayload)
 	require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)), ErrQueueFull)
-	require.Equal(t, AttributedCount{Items: 2, Bytes: 4}, queue.Accounting("cell-a").DroppedBeforeAcceptance)
+	require.Equal(t, int64(2), queue.Accounting("cell-a").DroppedBeforeAcceptance)
 
 	parent, cancelParent := context.WithCancel(context.Background())
 	cancelParent()
@@ -1037,7 +997,7 @@ func TestAttributedQueueWorkerAndChannelFences(t *testing.T) {
 		queue.workersAccepting = false
 		queue.admission.Unlock()
 		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("x"), nil)), ErrAttributedQueueClosed)
-		require.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		require.Equal(t, int64(1), queue.Accounting("cell-a").DroppedBeforeAcceptance)
 		drainAttributedQueue(t, queue)
 	})
 
@@ -1058,7 +1018,7 @@ func TestAttributedQueueWorkerAndChannelFences(t *testing.T) {
 		items, bytes := process.QueueUsage()
 		require.Zero(t, items)
 		require.Zero(t, bytes)
-		require.Equal(t, AttributedCount{Items: 1, Bytes: 1}, queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		require.Equal(t, int64(1), queue.Accounting("cell-a").DroppedBeforeAcceptance)
 		drainAttributedQueue(t, queue)
 	})
 }

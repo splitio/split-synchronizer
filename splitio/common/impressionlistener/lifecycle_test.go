@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers"
 	"github.com/stretchr/testify/assert"
@@ -260,6 +262,32 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		}
 	})
 
+	t.Run("submit after stop is logged by the proxy caller", func(t *testing.T) {
+		listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 1, nil)
+		require.NoError(t, err)
+		require.NoError(t, listener.Start())
+		require.NoError(t, listener.Stop(true))
+		require.ErrorIs(t, listener.Submit(impressions, metadata), impressionlistener.ErrNotRunning)
+
+		logs := &lifecycleLogBuffer{}
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: logs})
+		sink := &lifecycleDeferredSink{}
+		controller := controllers.NewEventsServerController(logger, sink, sink, sink, listener, func(string) bool { return true })
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		body := `[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on"}]}]`
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/testImpressions/bulk", bytes.NewBufferString(body))
+		controller.TestImpressionsBulk(ctx)
+		assert.Equal(t, http.StatusOK, recorder.Code)
+		assert.Equal(t, int32(1), sink.stages.Load())
+		require.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "error pushing impressions to listener:") &&
+				strings.Contains(logs.String(), impressionlistener.ErrNotRunning.Error())
+		}, 2*time.Second, time.Millisecond, "the caller must handle Submit's terminal error")
+		assert.NotContains(t, logs.String(), "keyName")
+		assert.NotContains(t, logs.String(), "user")
+	})
+
 	t.Run("multi environment start rejects before callbacks", func(t *testing.T) {
 		listener := &lifecycleListenerFake{}
 		require.ErrorIs(t, impressionlistener.StartMultiEnvironmentListener(listener), impressionlistener.ErrMultiEnvironmentAttributionUnsupported)
@@ -317,6 +345,23 @@ func (l *lifecycleListenerFake) Start() error {
 }
 
 func (*lifecycleListenerFake) Stop(bool) error { return nil }
+
+type lifecycleLogBuffer struct {
+	mu sync.Mutex
+	bytes.Buffer
+}
+
+func (b *lifecycleLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.Write(p)
+}
+
+func (b *lifecycleLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.String()
+}
 
 type lifecycleDeferredSink struct {
 	stages atomic.Int32

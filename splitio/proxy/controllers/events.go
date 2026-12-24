@@ -237,7 +237,9 @@ func (c *EventsServerController) submitImpressionsToListener(raw []byte, metadat
 		})
 	}
 
-	c.listener.Submit(forListener, metadata)
+	if err := c.listener.Submit(forListener, metadata); err != nil {
+		c.logger.Error("error pushing impressions to listener: ", err.Error())
+	}
 }
 
 // private dtos

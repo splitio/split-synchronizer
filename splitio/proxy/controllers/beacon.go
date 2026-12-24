@@ -390,7 +390,11 @@ func serveBeacon(
 	}
 
 	if err := checkBeaconCredentialConflict(ctx.Request, body.Token); err != nil {
-		ctx.AbortWithStatus(http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errors.Is(err, middleware.ErrConflictingCredentialSelector) {
+			status = http.StatusUnauthorized
+		}
+		ctx.AbortWithStatus(status)
 		return
 	}
 	resolution, err := config.Resolve(ctx.Request.Context(), body.Token, scope)

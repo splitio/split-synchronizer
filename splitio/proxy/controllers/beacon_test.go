@@ -61,31 +61,31 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 				assert.Zero(t, fixture.resolutions.Load())
 				assert.Zero(t, fixture.runtime.pins.Load())
 				assert.Zero(t, fixture.legacySink.stages.Load())
-				assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 			})
 		}
 	})
 
 	t.Run("duplicate fields and header body conflicts have no side effects", func(t *testing.T) {
 		for _, test := range []struct {
-			name   string
-			body   string
-			header string
+			name       string
+			body       string
+			header     string
+			wantStatus int
 		}{
-			{name: "duplicate token", body: `{"token":"secret","token":"other","entries":[]}`},
-			{name: "duplicate entries", body: `{"token":"secret","entries":[],"entries":[]}`},
-			{name: "nested duplicate", body: `{"token":"secret","entries":[{"x":1,"x":2}]}`},
-			{name: "header conflict", body: `{"token":"secret","entries":[]}`, header: "Bearer other"},
-			{name: "malformed header", body: `{"token":"secret","entries":[]}`, header: "Basic secret"},
+			{name: "duplicate token", body: `{"token":"secret","token":"other","entries":[]}`, wantStatus: http.StatusBadRequest},
+			{name: "duplicate entries", body: `{"token":"secret","entries":[],"entries":[]}`, wantStatus: http.StatusBadRequest},
+			{name: "nested duplicate", body: `{"token":"secret","entries":[{"x":1,"x":2}]}`, wantStatus: http.StatusBadRequest},
+			{name: "header conflict", body: `{"token":"secret","entries":[]}`, header: "Bearer other", wantStatus: http.StatusUnauthorized},
+			{name: "malformed header", body: `{"token":"secret","entries":[]}`, header: "Basic secret", wantStatus: http.StatusBadRequest},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 				response := fixture.post(test.body, test.header)
-				assert.Equal(t, http.StatusBadRequest, response.Code)
+				assert.Equal(t, test.wantStatus, response.Code)
 				assert.Zero(t, fixture.resolutions.Load())
 				assert.Zero(t, fixture.runtime.pins.Load())
 				assert.Zero(t, fixture.legacySink.stages.Load())
-				assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+				assert.Zero(t, fixture.queue.Accounting("cell-a"))
 			})
 		}
 	})
@@ -98,7 +98,6 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Equal(t, int32(1), fixture.runtime.pins.Load())
 		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
 		assert.Zero(t, fixture.legacySink.stages.Load())
-		assert.Equal(t, tasks.AttributedCount{Items: 1, Bytes: 3}, fixture.queue.Accounting("cell-a").Accepted)
 	})
 
 	t.Run("unknown credential rejects before pin or queue", func(t *testing.T) {
@@ -107,7 +106,6 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, response.Code)
 		assert.Equal(t, int32(1), fixture.resolutions.Load())
 		assert.Zero(t, fixture.runtime.pins.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 	})
 
 	t.Run("JSON nesting is bounded before credential resolution", func(t *testing.T) {
@@ -133,7 +131,6 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 				assert.Equal(t, test.wantResolutions, fixture.resolutions.Load())
 				assert.Zero(t, fixture.runtime.pins.Load())
 				assert.Zero(t, fixture.legacySink.stages.Load())
-				assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 			})
 		}
 	})
@@ -152,7 +149,6 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		strict := newBeaconFixture(t, limits, false)
 		strictResponse := strict.post(body, "Bearer secret")
 		assert.Equal(t, http.StatusBadRequest, strictResponse.Code)
-		assert.Zero(t, strict.queue.Accounting("cell-a").Accepted)
 	})
 
 	t.Run("process decode bound rejects without resolution", func(t *testing.T) {
@@ -164,7 +160,6 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
 		assert.Zero(t, fixture.resolutions.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 	})
 
 	t.Run("process staging bound rejects before pin or queue", func(t *testing.T) {
@@ -176,7 +171,6 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, int32(1), fixture.resolutions.Load())
 		assert.Zero(t, fixture.runtime.pins.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 	})
 
 	t.Run("process queue full uses 503 only with supported SDK proof", func(t *testing.T) {
@@ -186,7 +180,7 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
 		assert.Empty(t, response.Body.String())
-		assert.Equal(t, tasks.AttributedCount{Items: 1, Bytes: 3}, proved.queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		assert.Equal(t, int64(1), proved.queue.Accounting("cell-a").DroppedBeforeAcceptance)
 		items, bytes := proved.process.QueueUsage()
 		assert.Equal(t, int64(1), items)
 		assert.Equal(t, int64(3), bytes)
@@ -212,8 +206,7 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		response := fixture.post(`{"token":"secret","entries":[22]}`, "")
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
-		assert.Equal(t, tasks.AttributedCount{Items: 1, Bytes: 3}, fixture.queue.Accounting("cell-a").Accepted)
-		assert.Equal(t, tasks.AttributedCount{Items: 1, Bytes: 4}, fixture.queue.Accounting("cell-a").DroppedBeforeAcceptance)
+		assert.Equal(t, int64(1), fixture.queue.Accounting("cell-a").DroppedBeforeAcceptance)
 		items, bytes := fixture.process.QueueUsage()
 		assert.Equal(t, int64(1), items)
 		assert.Equal(t, int64(3), bytes, "the rejected larger payload must not change process reservations")
@@ -225,16 +218,48 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		assert.Zero(t, bytes)
 	})
 
-	t.Run("legacy queue full status and body remain unchanged", func(t *testing.T) {
-		sink := &beaconDeferredSink{err: tasks.ErrQueueFull}
-		controller := NewEventsServerController(logging.NewLogger(nil), sink, sink, sink, nil, func(string) bool { return true })
-		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/testImpressions/beacon", strings.NewReader(`{"token":"secret","entries":[]}`))
-		controller.TestImpressionsBeacon(ctx)
-		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
-		assert.Equal(t, `"Impressions queue is full, please retry later."`, strings.TrimSpace(recorder.Body.String()))
-		assert.Equal(t, int32(1), sink.stages.Load())
+	t.Run("legacy response body goldens", func(t *testing.T) {
+		routes := []struct {
+			name      string
+			path      string
+			queueFull string
+			unknown   string
+			handle    func(*EventsServerController, *gin.Context)
+		}{
+			{name: "impressions", path: "/api/testImpressions/beacon", queueFull: "Impressions queue is full, please retry later.", unknown: "Unknown error when trying to push impressions into the staging queue", handle: (*EventsServerController).TestImpressionsBeacon},
+			{name: "impression counts", path: "/api/testImpressions/count/beacon", queueFull: "Impressions count queue is full, please retry later.", unknown: "Unknown error when trying to push impressions into the staging queue", handle: (*EventsServerController).TestImpressionsCountBeacon},
+			{name: "events", path: "/api/events/beacon", queueFull: "Events queue is full, please retry later.", unknown: "Unknown error when trying to push events into the staging queue", handle: (*EventsServerController).EventsBulkBeacon},
+		}
+		for _, route := range routes {
+			t.Run(route.name, func(t *testing.T) {
+				for _, test := range []struct {
+					name            string
+					body            string
+					validCredential bool
+					stageErr        error
+					wantStatus      int
+					wantBody        string
+					wantStages      int32
+				}{
+					{name: "malformed body", body: `{"token":"secret","entries":[}`, validCredential: true, wantStatus: http.StatusBadRequest, wantBody: "null"},
+					{name: "invalid credential", body: `{"token":"secret","entries":[]}`, wantStatus: http.StatusUnauthorized},
+					{name: "queue full", body: `{"token":"secret","entries":[]}`, validCredential: true, stageErr: tasks.ErrQueueFull, wantStatus: http.StatusInternalServerError, wantBody: fmt.Sprintf("%q", route.queueFull), wantStages: 1},
+					{name: "staging failure", body: `{"token":"secret","entries":[]}`, validCredential: true, stageErr: errors.New("staging sentinel"), wantStatus: http.StatusInternalServerError, wantBody: fmt.Sprintf("%q", route.unknown), wantStages: 1},
+				} {
+					t.Run(test.name, func(t *testing.T) {
+						sink := &beaconDeferredSink{err: test.stageErr}
+						controller := NewEventsServerController(logging.NewLogger(nil), sink, sink, sink, nil, func(string) bool { return test.validCredential })
+						recorder := httptest.NewRecorder()
+						ctx, _ := gin.CreateTestContext(recorder)
+						ctx.Request = httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(test.body))
+						route.handle(controller, ctx)
+						assert.Equal(t, test.wantStatus, recorder.Code)
+						assert.Equal(t, test.wantBody, recorder.Body.String())
+						assert.Equal(t, test.wantStages, sink.stages.Load())
+					})
+				}
+			})
+		}
 	})
 }
 
@@ -249,7 +274,6 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Zero(t, fixture.resolutions.Load())
 		assert.Zero(t, fixture.runtime.pins.Load())
 		assert.Zero(t, fixture.legacySink.stages.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 		logs := fixture.logs.String()
 		assert.Empty(t, logs)
 		for _, marker := range []string{"credential-marker", "authorization-marker", "sdk-metadata-marker", "entry-marker", "payload-marker", "mixed-marker"} {
@@ -270,7 +294,6 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Zero(t, fixture.resolutions.Load())
 		assert.Zero(t, fixture.runtime.pins.Load())
 		assert.Zero(t, fixture.legacySink.stages.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 		logs := fixture.logs.String()
 		assert.Contains(t, logs, "Error decoding beacon request body")
 		assert.Contains(t, logs, "body read sentinel")
@@ -339,7 +362,6 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Equal(t, int32(1), fixture.runtime.pins.Load())
 		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
 		assert.Zero(t, fixture.legacySink.stages.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 		logs := fixture.logs.String()
 		const stagingLogPrefix = "Error staging attributed beacon payload: "
 		assert.Equal(t, 1, strings.Count(logs, stagingLogPrefix))
@@ -380,7 +402,6 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
 		assert.Empty(t, response.Body.String())
 		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 		assert.Empty(t, fixture.logs.String())
 	})
 
@@ -396,8 +417,7 @@ func TestBeaconLogging(t *testing.T) {
 		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
 		assert.Equal(t, `"Unknown error when trying to push impressions into the staging queue"`, strings.TrimSpace(recorder.Body.String()))
 		assert.Equal(t, int32(1), fixture.runtime.pin.releases.Load())
-		assert.Equal(t, tasks.AttributedCount{Items: 1, Bytes: 3}, fixture.queue.Accounting("cell-a").DroppedBeforeAcceptance)
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Equal(t, int64(1), fixture.queue.Accounting("cell-a").DroppedBeforeAcceptance)
 		assert.Empty(t, fixture.logs.String())
 	})
 }
@@ -565,6 +585,7 @@ type beaconTestPin struct {
 
 func (*beaconTestPin) Identity() caching.GenerationIdentity { return caching.GenerationIdentity{} }
 func (*beaconTestPin) UpperCursors() caching.CursorBounds   { return nil }
+func (*beaconTestPin) Responses() *caching.ResponseMap      { return nil }
 func (*beaconTestPin) Insert(fn func() error) error         { return fn() }
 func (p *beaconTestPin) Release() error {
 	p.releases.Add(1)

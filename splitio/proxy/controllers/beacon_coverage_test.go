@@ -52,7 +52,7 @@ func TestBeaconMalformedBodyCoverage(t *testing.T) {
 			assert.Zero(t, fixture.resolutions.Load())
 			assert.Zero(t, fixture.runtime.pins.Load())
 			assert.Zero(t, fixture.legacySink.stages.Load())
-			assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+			assert.Zero(t, fixture.queue.Accounting("cell-a"))
 			assert.Empty(t, fixture.logs.String(), "malformed request data must not be logged")
 		})
 	}
@@ -66,7 +66,7 @@ func TestBeaconLegacyNullCoverage(t *testing.T) {
 	assert.Equal(t, int32(1), fixture.legacySink.stages.Load())
 	assert.Zero(t, fixture.resolutions.Load())
 	assert.Zero(t, fixture.runtime.pins.Load())
-	assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+	assert.Zero(t, fixture.queue.Accounting("cell-a"))
 	assert.Empty(t, fixture.logs.String())
 }
 
@@ -76,7 +76,7 @@ func TestBeaconScalarEntriesCoverage(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, response.Code)
 	assert.Equal(t, int32(1), fixture.resolutions.Load())
 	assert.Zero(t, fixture.runtime.pins.Load())
-	assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+	assert.Zero(t, fixture.queue.Accounting("cell-a"))
 	assert.Empty(t, fixture.logs.String())
 }
 
@@ -145,10 +145,10 @@ func TestBeaconCredentialRejectionCoverage(t *testing.T) {
 		ctx.Request.Header.Add("Authorization", "Bearer secret")
 		ctx.Request.Header.Add("Authorization", "Bearer secret")
 		fixture.controller.TestImpressionsBeacon(ctx)
-		assert.Equal(t, http.StatusBadRequest, recorder.Code)
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 		assert.Zero(t, fixture.resolutions.Load())
 		assert.Zero(t, fixture.runtime.pins.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Zero(t, fixture.queue.Accounting("cell-a"))
 		assert.Empty(t, fixture.logs.String())
 	})
 
@@ -160,7 +160,7 @@ func TestBeaconCredentialRejectionCoverage(t *testing.T) {
 		response := fixture.post(`{"token":"secret","entries":[]}`, "")
 		assert.Equal(t, http.StatusForbidden, response.Code)
 		assert.Zero(t, fixture.runtime.pins.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Zero(t, fixture.queue.Accounting("cell-a"))
 		assert.Empty(t, fixture.logs.String())
 	})
 }
@@ -178,7 +178,7 @@ func TestBeaconNilBodyCoverage(t *testing.T) {
 	assert.NotContains(t, fixture.logs.String(), "authorization-marker")
 	assert.Zero(t, fixture.resolutions.Load())
 	assert.Zero(t, fixture.runtime.pins.Load())
-	assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+	assert.Zero(t, fixture.queue.Accounting("cell-a"))
 }
 
 func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
@@ -191,7 +191,7 @@ func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
 		assert.Zero(t, fixture.runtime.pins.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Zero(t, fixture.queue.Accounting("cell-a"))
 		assert.Empty(t, fixture.logs.String())
 	})
 
@@ -207,7 +207,7 @@ func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
 		assert.Zero(t, fixture.runtime.pins.Load())
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Zero(t, fixture.queue.Accounting("cell-a"))
 		assert.Empty(t, fixture.logs.String())
 	})
 
@@ -224,7 +224,7 @@ func TestBeaconPostResolutionOverloadCoverage(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 		assert.Equal(t, "1", response.Header().Get("Retry-After"))
 		assert.Equal(t, 1, runtime.calls)
-		assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
+		assert.Zero(t, fixture.queue.Accounting("cell-a"))
 		assert.Empty(t, fixture.logs.String())
 	})
 }
