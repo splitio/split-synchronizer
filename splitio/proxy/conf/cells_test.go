@@ -282,6 +282,49 @@ func TestInitializationDefaultTimeout(t *testing.T) {
 	}
 }
 
+func TestServerPreAuthConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		var config Main
+		if err := commonconf.PopulateDefaults(&config); err != nil {
+			t.Fatalf("PopulateDefaults returned error: %v", err)
+		}
+		if config.Server.MaxConnections != 1024 {
+			t.Errorf("server.maxConnections = %d, want 1024", config.Server.MaxConnections)
+		}
+		if config.Server.WriteTimeoutMs != 30000 {
+			t.Errorf("server.writeTimeoutMs = %d, want 30000", config.Server.WriteTimeoutMs)
+		}
+	})
+
+	tests := []struct {
+		name           string
+		maxConnections int64
+		writeTimeoutMs int64
+		wantErr        string
+	}{
+		{name: "positive", maxConnections: 2048, writeTimeoutMs: 45000},
+		{name: "zero connections", maxConnections: 0, writeTimeoutMs: 1, wantErr: "server.maxConnections"},
+		{name: "negative connections", maxConnections: -1, writeTimeoutMs: 1, wantErr: "server.maxConnections"},
+		{name: "zero write timeout", maxConnections: 1, writeTimeoutMs: 0, wantErr: "server.writeTimeoutMs"},
+		{name: "negative write timeout", maxConnections: 1, writeTimeoutMs: -1, wantErr: "server.writeTimeoutMs"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &Server{MaxConnections: tt.maxConnections, WriteTimeoutMs: tt.writeTimeoutMs}
+			err := server.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate returned error for positive limits: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Validate error = %v, want field %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestServerValidateHTTPCacheSize(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -295,7 +338,7 @@ func TestServerValidateHTTPCacheSize(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &Server{CacheSize: tt.size}
+			s := &Server{CacheSize: tt.size, MaxConnections: 1, WriteTimeoutMs: 1}
 			err := s.Validate()
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Validate() with CacheSize=%d: err = %v, wantErr %v", tt.size, err, tt.wantErr)

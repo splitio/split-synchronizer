@@ -58,18 +58,26 @@ type Initialization struct {
 
 // Server configuration options
 type Server struct {
-	ClientApikeys []string `json:"apikeys" s-cli:"client-apikeys" s-def:"SDK_API_KEY" s-desc:"Apikeys that clients connecting to this proxy will use."`
-	Host          string   `json:"host" s-cli:"server-host" s-def:"0.0.0.0" s-desc:"Host/IP to start the proxy server on"`
-	Port          int64    `json:"port" s-cli:"server-port" s-def:"3000" s-desc:"Port to listten for incoming requests from SDKs"`
-	CacheSize     int64    `json:"httpCacheSize" s-cli:"http-cache-size" s-def:"1000000" s-desc:"How many responses to cache"`
-	TLS           conf.TLS `json:"tls" s-nested:"true" s-cli-prefix:"server"`
+	ClientApikeys  []string `json:"apikeys" s-cli:"client-apikeys" s-def:"SDK_API_KEY" s-desc:"Apikeys that clients connecting to this proxy will use."`
+	Host           string   `json:"host" s-cli:"server-host" s-def:"0.0.0.0" s-desc:"Host/IP to start the proxy server on"`
+	Port           int64    `json:"port" s-cli:"server-port" s-def:"3000" s-desc:"Port to listten for incoming requests from SDKs"`
+	CacheSize      int64    `json:"httpCacheSize" s-cli:"http-cache-size" s-def:"1000000" s-desc:"How many responses to cache"`
+	MaxConnections int64    `json:"maxConnections" s-cli:"server-max-connections" s-def:"1024" s-desc:"Maximum open client connections before authentication"`
+	WriteTimeoutMs int64    `json:"writeTimeoutMs" s-def:"30000" s-desc:"Maximum response write time in milliseconds"`
+	TLS            conf.TLS `json:"tls" s-nested:"true" s-cli-prefix:"server"`
 }
 
 // maxHTTPCacheSize caps the number of cached responses, which bounds startup allocation.
 const maxHTTPCacheSize = 1 << 22
 
-// Validate rejects an HTTP cache size outside [0, maxHTTPCacheSize]. Zero means use the default.
+// Validate rejects an invalid HTTP cache size and non-positive pre-auth resource bounds.
 func (s *Server) Validate() error {
+	if s.MaxConnections <= 0 {
+		return fmt.Errorf("server.maxConnections must be positive, got %d", s.MaxConnections)
+	}
+	if s.WriteTimeoutMs <= 0 {
+		return fmt.Errorf("server.writeTimeoutMs must be positive, got %d", s.WriteTimeoutMs)
+	}
 	if s.CacheSize < 0 {
 		return fmt.Errorf("server.httpCacheSize must not be negative, got %d", s.CacheSize)
 	}

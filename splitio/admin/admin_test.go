@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -144,6 +145,22 @@ func newTestServerOptions(logger *warningRecorder, username, password string) *O
 		Username: username,
 		Password: password,
 		Logger:   logger,
+	}
+}
+
+func TestNewServerPreAuthTimeouts(t *testing.T) {
+	server, err := NewServer(newTestServerOptions(&warningRecorder{}, "user", "password"))
+	if err != nil {
+		t.Fatalf("NewServer returned error: %v", err)
+	}
+	if got := server.server.ReadHeaderTimeout; got != 10*time.Second {
+		t.Errorf("ReadHeaderTimeout = %s, want 10s", got)
+	}
+	if got := server.server.IdleTimeout; got != 60*time.Second {
+		t.Errorf("IdleTimeout = %s, want 60s", got)
+	}
+	if got := server.server.WriteTimeout; got != 0 {
+		t.Errorf("WriteTimeout = %s, want no write timeout for snapshot downloads", got)
 	}
 }
 

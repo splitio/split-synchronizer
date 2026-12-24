@@ -2576,6 +2576,32 @@ func TestStartRejectsRedisClusterForRedisState(t *testing.T) {
 	assertStartExit(t, start(logger, cfg), common.ExitInvalidConfiguration, logger)
 }
 
+func TestStartRejectsInvalidOuterPreAuthConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(*pconf.Main)
+		wantErr   string
+	}{
+		{name: "zero connections", configure: func(cfg *pconf.Main) { cfg.Server.MaxConnections = 0 }, wantErr: "server.maxConnections"},
+		{name: "negative connections", configure: func(cfg *pconf.Main) { cfg.Server.MaxConnections = -1 }, wantErr: "server.maxConnections"},
+		{name: "zero write timeout", configure: func(cfg *pconf.Main) { cfg.Server.WriteTimeoutMs = 0 }, wantErr: "server.writeTimeoutMs"},
+		{name: "negative write timeout", configure: func(cfg *pconf.Main) { cfg.Server.WriteTimeoutMs = -1 }, wantErr: "server.writeTimeoutMs"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+			cfg.Storage.Redis.Enabled = false
+			tt.configure(cfg)
+			logger := &startTestLogger{}
+			err := start(logger, cfg)
+			assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("startup error = %v, want field %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestStartInvalidRedisSettingIsReportedBeforeAdminBind(t *testing.T) {
 	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Admin.Port))
@@ -3497,6 +3523,41 @@ func (l *outerPreAuthOneConnListener) Accept() (net.Conn, error) {
 		return l.conn, nil
 	}
 	return nil, net.ErrClosed
+}
+
+func TestOuterPreAuthConfiguredValuesReachServer(t *testing.T) {
+	tests := []struct {
+		name               string
+		configure          func(*pconf.Server)
+		wantMaxConnections int
+		wantWriteTimeout   time.Duration
+	}{
+		{name: "defaults", wantMaxConnections: 1024, wantWriteTimeout: 30 * time.Second},
+		{
+			name: "configured",
+			configure: func(server *pconf.Server) {
+				server.MaxConnections = 2048
+				server.WriteTimeoutMs = 45000
+			},
+			wantMaxConnections: 2048,
+			wantWriteTimeout:   45 * time.Second,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &pconf.Main{}
+			require.NoError(t, commonconf.PopulateDefaults(cfg))
+			if tt.configure != nil {
+				tt.configure(&cfg.Server)
+			}
+			opts := makeOpts()
+			opts.Cache = nil
+			applyOuterPreAuthConfig(opts, &cfg.Server)
+			api := New(opts)
+			require.Equal(t, tt.wantMaxConnections, api.maxConnections)
+			require.Equal(t, tt.wantWriteTimeout, api.server.WriteTimeout)
+		})
+	}
 }
 
 func TestOuterPreAuthOptionsOverrideResourceBounds(t *testing.T) {
