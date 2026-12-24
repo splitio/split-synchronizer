@@ -36,6 +36,7 @@ const (
 	generationPinContextKey      = "fme22954-" + "generation-pin"
 	generationKeyContextKey      = "fme22954-" + "generation-key"
 	generationFlagSetsContextKey = "fme22954-" + "generation-flag-sets"
+	generationSkipCacheKey       = "fme22954-" + "generation-skip-cache"
 )
 
 // SDKDependencies is the complete SDK serving view supplied by one pinned generation.
@@ -220,7 +221,7 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 				if err != nil {
 					return caching.GenerationResponse{}, err
 				}
-				if candidate.Successful {
+				if candidate.Successful && !ctx.GetBool(generationSkipCacheKey) {
 					if _, err := insertGenerationResponseCharged(pin, cache, key, candidate, permit.Charge, permit.Rollback); err != nil {
 						return caching.GenerationResponse{}, err
 					}

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,12 +16,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/service"
 	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	proxyconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	psmocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/mocks"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1587,4 +1590,193 @@ func testFlushCancellationBoundsPinAge(t *testing.T) {
 	if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
 		t.Fatalf("flush cancellation leaked flights: %#v", stats)
 	}
+}
+
+type upstreamFetcherFunc func(*service.FlagRequestParams) (dtos.FFResponse, error)
+
+func (f upstreamFetcherFunc) Fetch(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+	return f(params)
+}
+
+func (f upstreamFetcherFunc) IsProxy() bool { return false }
+
+type testUpstreamResponse struct {
+	ffSince int64
+	ffTill  int64
+	rbSince int64
+	rbTill  int64
+}
+
+func (r testUpstreamResponse) NeedsAnotherFetch() bool { return false }
+func (r testUpstreamResponse) RuleBasedSegments() []dtos.RuleBasedSegmentDTO {
+	return []dtos.RuleBasedSegmentDTO{}
+}
+func (r testUpstreamResponse) FeatureFlags() []dtos.SplitDTO { return []dtos.SplitDTO{} }
+func (r testUpstreamResponse) FFTill() int64                 { return r.ffTill }
+func (r testUpstreamResponse) RBTill() int64                 { return r.rbTill }
+func (r testUpstreamResponse) FFSince() int64                { return r.ffSince }
+func (r testUpstreamResponse) RBSince() int64                { return r.rbSince }
+
+func decodeRuleChanges(t *testing.T, response *httptest.ResponseRecorder) dtos.RuleChangesDTO {
+	t.Helper()
+	var changes dtos.RuleChangesDTO
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &changes))
+	return changes
+}
+
+func TestOldSinceRoutesUpstreamWithoutCaching(t *testing.T) {
+	t.Run("feature_flags", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		splits.On("ChangesSince", int64(5), []string(nil)).Return(&dtos.SplitChangesDTO{}, storage.ErrSinceParamTooOld).Twice()
+		var calls atomic.Int32
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			calls.Add(1)
+			if params.ChangeNumber() != 5 {
+				t.Errorf("upstream feature-flag cursor = %d, want 5", params.ChangeNumber())
+			}
+			return testUpstreamResponse{ffSince: 5, ffTill: 105, rbSince: -1, rbTill: 1}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		for i := 0; i < 2; i++ {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			changes := decodeRuleChanges(t, response)
+			require.Equal(t, int64(105), changes.FeatureFlags.Till)
+		}
+		require.Equal(t, int32(2), calls.Load(), "upstream old-since response was retained")
+		splits.AssertNumberOfCalls(t, "ChangesSince", 2)
+	})
+
+	t.Run("rule_based_segments", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		ruleBased := runtime.deps.RuleBasedSegmentStorage.(*psmocks.MockProxyRuleBasedSegmentStorage)
+		ruleBased.On("ChangesSince", int64(7)).Return(&dtos.RuleBasedSegmentsDTO{}, storage.ErrSinceParamTooOld).Twice()
+		var calls atomic.Int32
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			calls.Add(1)
+			if params.ChangeNumberRB() != 7 {
+				t.Errorf("upstream rule-based cursor = %d, want 7", params.ChangeNumberRB())
+			}
+			return testUpstreamResponse{ffSince: -1, ffTill: 1, rbSince: 7, rbTill: 107}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		for i := 0; i < 2; i++ {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1&rbSince=7&s=1.3", "sdk-a"))
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			changes := decodeRuleChanges(t, response)
+			require.Equal(t, int64(107), changes.RuleBasedSegments.Till)
+		}
+		require.Equal(t, int32(2), calls.Load(), "upstream old-since response was retained")
+		ruleBased.AssertNumberOfCalls(t, "ChangesSince", 2)
+	})
+
+	t.Run("identical_requests", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		splits.On("ChangesSince", int64(5), []string(nil)).Return(&dtos.SplitChangesDTO{}, storage.ErrSinceParamTooOld).Twice()
+		var calls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var startOnce sync.Once
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			calls.Add(1)
+			startOnce.Do(func() { close(started) })
+			<-release
+			return testUpstreamResponse{ffSince: 5, ffTill: 105, rbSince: -1, rbTill: 1}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 2)
+		responses := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		t.Cleanup(func() { unblock(); wg.Wait() })
+		go func() {
+			defer wg.Done()
+			fixture.router.ServeHTTP(responses[0], cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("old-since request did not reach upstream")
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fixture.router.ServeHTTP(responses[1], cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+		}()
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		unblock()
+		wg.Wait()
+		for _, response := range responses {
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			require.Equal(t, int64(105), decodeRuleChanges(t, response).FeatureFlags.Till)
+		}
+		require.Equal(t, int32(1), calls.Load(), "identical old-since requests did not coalesce")
+		third := httptest.NewRecorder()
+		fixture.router.ServeHTTP(third, cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+		require.Equal(t, http.StatusOK, third.Code, third.Body.String())
+		require.Equal(t, int32(2), calls.Load(), "coalesced upstream response was retained")
+	})
+
+	t.Run("different_cursors", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		for _, since := range []int64{5, 6} {
+			splits.On("ChangesSince", since, []string(nil)).Return(&dtos.SplitChangesDTO{}, storage.ErrSinceParamTooOld).Once()
+		}
+		var calls atomic.Int32
+		bothStarted := make(chan struct{})
+		var once sync.Once
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			if calls.Add(1) == 2 {
+				once.Do(func() { close(bothStarted) })
+			}
+			select {
+			case <-bothStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("different cursors were incorrectly coalesced")
+			}
+			since := params.ChangeNumber()
+			return testUpstreamResponse{ffSince: since, ffTill: 100 + since, rbSince: -1, rbTill: 1}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 2)
+		responses := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i, since := range []int64{5, 6} {
+			go func(i int, since int64) {
+				defer wg.Done()
+				path := fmt.Sprintf("/api/splitChanges?since=%d&rbSince=-1&s=1.3", since)
+				fixture.router.ServeHTTP(responses[i], cellRequest(http.MethodGet, path, "sdk-a"))
+			}(i, since)
+		}
+		wg.Wait()
+		require.Equal(t, int32(2), calls.Load())
+		for i, wantTill := range []int64{105, 106} {
+			require.Equal(t, http.StatusOK, responses[i].Code, responses[i].Body.String())
+			require.Equal(t, wantTill, decodeRuleChanges(t, responses[i]).FeatureFlags.Till)
+		}
+	})
+}
+
+func TestSDKHandlersDoNotLogUserKey(t *testing.T) {
+	const userKey = "raw-user-key-that-must-not-be-logged"
+	runtime := newSplitCellRuntime("cell-a", 1)
+	segments := &psmocks.ProxySegmentStorageMock{}
+	segments.On("SegmentsFor", userKey).Return([]string(nil), errors.New("forced segment lookup failure")).Twice()
+	runtime.deps.SegmentStorage = segments
+	logger := &recordingLogger{}
+	fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
+	for _, path := range []string{"/api/mySegments/" + userKey, "/api/memberships/" + userKey} {
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, path, "sdk-a"))
+		require.Equal(t, http.StatusInternalServerError, response.Code)
+	}
+	require.True(t, logger.contains("forced segment lookup failure"), "underlying error was not logged")
+	require.False(t, logger.contains(userKey), "raw user key reached the log sink")
+	segments.AssertExpectations(t)
 }

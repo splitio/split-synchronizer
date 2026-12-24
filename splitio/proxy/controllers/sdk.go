@@ -101,7 +101,7 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 	key := ctx.Param("key")
 	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		scoped.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
+		scoped.logger.Error(fmt.Sprintf("error fetching segments for user: %s", err.Error()))
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -157,11 +157,14 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 
 	scoped.logger.Debug(fmt.Sprintf("SDK Fetches Feature Flags Since: %d, RBSince: %d", since, rbsince))
 
-	rules, err := scoped.fetchRulesSince(since, rbsince, sets)
+	rules, upstream, err := scoped.fetchRulesSince(since, rbsince, sets)
 	if err != nil {
 		scoped.logger.Error("error fetching splitChanges payload from storage: ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if upstream {
+		ctx.Set(generationSkipCacheKey, true)
 	}
 
 	sParam, _ := ctx.GetQuery("s")
@@ -229,7 +232,7 @@ func (c *SdkServerController) MySegments(ctx *gin.Context) {
 	key := ctx.Param("key")
 	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		scoped.logger.Error(fmt.Sprintf("error fetching segments for user '%s': %s", key, err.Error()))
+		scoped.logger.Error(fmt.Sprintf("error fetching segments for user: %s", err.Error()))
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -243,38 +246,35 @@ func (c *SdkServerController) MySegments(ctx *gin.Context) {
 	ctx.Set(caching.SurrogateContextKey, caching.MakeSurrogateForMySegments(mySegments))
 }
 
-func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets []string) (*dtos.RuleChangesDTO, error) {
+func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets []string) (*dtos.RuleChangesDTO, bool, error) {
 	if c.overlay != nil {
-		return c.fetchOverriddenRules(since, rbsince, sets)
+		rules, err := c.fetchOverriddenRules(since, rbsince, sets)
+		return rules, false, err
 	}
 
 	splits, err := c.proxySplitStorage.ChangesSince(since, sets)
 	rbs, rbsErr := c.proxyRBSegmentStorage.ChangesSince(rbsince)
 	if err != nil && !errors.Is(err, storage.ErrSinceParamTooOld) {
-		return nil, fmt.Errorf("unexpected error fetching feature flag changes from storage: %w", err)
+		return nil, false, fmt.Errorf("unexpected error fetching feature flag changes from storage: %w", err)
 	}
 
 	if rbsErr != nil && !errors.Is(rbsErr, storage.ErrSinceParamTooOld) {
-		return nil, fmt.Errorf("unexpected error fetching rule-based segments changes from storage: %w", rbsErr)
+		return nil, false, fmt.Errorf("unexpected error fetching rule-based segments changes from storage: %w", rbsErr)
 	}
 
 	if c.localWhenSinceTooOld && (errors.Is(err, storage.ErrSinceParamTooOld) || errors.Is(rbsErr, storage.ErrSinceParamTooOld)) {
 		if errors.Is(err, storage.ErrSinceParamTooOld) {
 			splits, err = c.fullSplitChanges(since, sets)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 		if errors.Is(rbsErr, storage.ErrSinceParamTooOld) {
 			rbs, rbsErr = c.fullRuleBasedChanges(rbsince)
 			if rbsErr != nil {
-				return nil, rbsErr
+				return nil, false, rbsErr
 			}
 		}
-	}
-
-	if c.generationPinned && (errors.Is(err, storage.ErrSinceParamTooOld) || errors.Is(rbsErr, storage.ErrSinceParamTooOld)) {
-		return nil, ErrPinnedSinceUnavailable
 	}
 
 	if err == nil && rbsErr == nil {
@@ -285,15 +285,13 @@ func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets [
 				Since:  splits.Since,
 			},
 			RuleBasedSegments: *rbs,
-		}, nil
+		}, false, nil
 	}
 
-	// perform a fetch to the BE using the supplied `since`, have the storage process it's response &, retry
-	// TODO(mredolatti): implement basic collapsing here to avoid flooding the BE with requests
-	fetchOptions := service.MakeFlagRequestParams().WithSpecVersion(common.StringRef(c.specVersion)).WithChangeNumber(since).WithChangeNumberRB(rbsince).WithFlagSetsFilter(strings.Join(sets, ",")) // at this point the sets have been sanitized & sorted
+	fetchOptions := service.MakeFlagRequestParams().WithSpecVersion(common.StringRef(c.specVersion)).WithChangeNumber(since).WithChangeNumberRB(rbsince).WithFlagSetsFilter(strings.Join(sets, ","))
 	ruleChanges, err := c.fetcher.Fetch(fetchOptions)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	return &dtos.RuleChangesDTO{
 		FeatureFlags: dtos.FeatureFlagsDTO{
@@ -306,7 +304,7 @@ func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets [
 			Till:              ruleChanges.RBTill(),
 			Since:             ruleChanges.RBSince(),
 		},
-	}, nil
+	}, true, nil
 }
 
 // fetchOverriddenRules builds a response for a proxy running with an overrides file.
