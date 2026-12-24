@@ -32,7 +32,6 @@ func testGenerationManifest() GenerationManifest {
 		SpecVersion:     "1.2",
 		FlagSets:        []string{"set-a", "set-b"},
 		Generation:      7,
-		Incarnation:     3,
 		HistoryFloor:    11,
 		Cursors:         GenerationCursors{Splits: 21, RuleBasedSegments: 22, Segments: map[string]int64{"seg": 23}, LargeSegments: map[string]int64{}},
 		Complete:        true,
@@ -185,7 +184,6 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 		wantErr string
 	}{
 		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
-		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
 		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
 		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
@@ -220,7 +218,6 @@ func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
 		{name: "incomplete", mutate: func(m *GenerationManifest) { m.Complete = false }},
 		{name: "unsupported schema", mutate: func(m *GenerationManifest) { m.Schema = generationManifestSchema + 1 }},
 		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
-		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
 		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
 		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
