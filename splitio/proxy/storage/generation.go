@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 
 	commonsstorage "github.com/splitio/go-split-commons/v10/storage"
 	commonstorage "github.com/splitio/split-synchronizer/v5/splitio/common/storage"
@@ -214,9 +213,9 @@ func copyCandidateBuckets(ctx context.Context, buckets candidateBuckets, createB
 type candidateWriteObserver func(bucket, key string)
 
 func sameManifestState(left, right GenerationManifest) bool {
-	return left.Schema == right.Schema && left.CellID == right.CellID && left.EnvironmentID == right.EnvironmentID && left.Incarnation == right.Incarnation &&
+	return left.Schema == right.Schema && left.CellID == right.CellID && left.EnvironmentID == right.EnvironmentID &&
 		left.EnvironmentHash == right.EnvironmentHash && left.SpecVersion == right.SpecVersion &&
-		slices.Equal(left.FlagSets, right.FlagSets) && left.HistoryFloor == right.HistoryFloor &&
+		sameFlagSets(left.FlagSets, right.FlagSets) && left.HistoryFloor == right.HistoryFloor &&
 		left.Cursors.Splits == right.Cursors.Splits &&
 		left.Cursors.RuleBasedSegments == right.Cursors.RuleBasedSegments &&
 		maps.Equal(left.Cursors.Segments, right.Cursors.Segments) &&
@@ -418,9 +417,8 @@ func syncCandidateBuckets(ctx context.Context, candidateTx, destinationTx *bolt.
 }
 
 // CommitIncremental writes only changed keys and writes the completed manifest last in the same transaction.
-// Incarnations are epochs: an older incarnation is rejected and a newer one may restart the generation sequence.
-// Within one incarnation an older generation is rejected, and a repeat of the durable generation is accepted only as
-// an exact retry. A newer candidate identical to durable state returns ErrCandidatePersistenceUnchanged without writing.
+// An older generation is rejected, and a repeat of the durable generation is accepted only as an exact retry.
+// A newer candidate identical to durable state returns ErrCandidatePersistenceUnchanged without writing.
 func (c *CandidatePersistence) CommitIncremental(ctx context.Context, exactBoltPath string, manifest GenerationManifest) error {
 	return c.commitIncremental(ctx, exactBoltPath, manifest, nil)
 }
@@ -480,10 +478,7 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		if manifest.CellID != previousManifest.CellID || manifest.EnvironmentID != previousManifest.EnvironmentID {
 			return abandon(errors.New("destination holds a generation of a different cell or environment"))
 		}
-		if manifest.Incarnation < previousManifest.Incarnation {
-			return abandon(fmt.Errorf("candidate incarnation %d is older than durable incarnation %d", manifest.Incarnation, previousManifest.Incarnation))
-		}
-		if manifest.Incarnation == previousManifest.Incarnation && manifest.Generation < previousManifest.Generation {
+		if manifest.Generation < previousManifest.Generation {
 			return abandon(fmt.Errorf("candidate generation %d is older than durable generation %d", manifest.Generation, previousManifest.Generation))
 		}
 	case errors.Is(manifestErr, ErrGenerationManifestMissing):
@@ -503,7 +498,7 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 		return abandon(err)
 	}
 	unchanged := hasPreviousManifest && entitiesEqual && sameManifestState(previousManifest, manifest)
-	if hasPreviousManifest && manifest.Incarnation == previousManifest.Incarnation && manifest.Generation == previousManifest.Generation && !unchanged {
+	if hasPreviousManifest && manifest.Generation == previousManifest.Generation && !unchanged {
 		return abandon(fmt.Errorf("candidate diverges from durable generation %d", manifest.Generation))
 	}
 	if unchanged {
