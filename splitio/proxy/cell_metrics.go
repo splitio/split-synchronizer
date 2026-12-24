@@ -160,7 +160,7 @@ func (m *CellMetrics) RecordRefreshTransition(reference string, err error) bool 
 	case err == nil:
 	case errors.Is(err, ErrGenerationDeferred):
 		counter = generationCapDeferredCounter
-	case errors.Is(err, ErrResourceExhausted), errors.Is(err, ErrCandidateInFlight),
+	case errors.Is(err, ErrCandidateInFlight),
 		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		counter = refreshDeferredCounter
 	default:

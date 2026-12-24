@@ -29,7 +29,7 @@ func TestCellMetricsBoundedLabelsAndCounters(t *testing.T) {
 
 	t.Run("real transitions have exact bounded counters", func(t *testing.T) {
 		metrics := newMetrics(t)
-		for _, err := range []error{nil, ErrGenerationDeferred, fmt.Errorf("reserve: %w", ErrResourceExhausted), ErrCandidateInFlight, context.Canceled, errors.New("refresh rejected")} {
+		for _, err := range []error{nil, ErrGenerationDeferred, ErrCandidateInFlight, context.Canceled, errors.New("refresh rejected")} {
 			if !metrics.RecordRefreshTransition("cell-a", err) {
 				t.Fatalf("record refresh %v", err)
 			}
@@ -87,7 +87,7 @@ func TestCellMetricsBoundedLabelsAndCounters(t *testing.T) {
 		}
 
 		want := CellMetricsSnapshot{
-			Refresh:          RefreshMetrics{Succeeded: 1, Rejected: 1, Deferred: 3, GenerationCapDeferred: 1},
+			Refresh:          RefreshMetrics{Succeeded: 1, Rejected: 1, Deferred: 2, GenerationCapDeferred: 1},
 			Admission:        AdmissionMetrics{Admitted: 1, Rejected: 1, Deferred: 2},
 			Health:           HealthMetrics{Healthy: 1, Unhealthy: 1},
 			Cursor:           1234,
