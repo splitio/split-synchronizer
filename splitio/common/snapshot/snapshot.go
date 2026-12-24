@@ -63,7 +63,6 @@ type CellSnapshotMetadata struct {
 	SpecVersion     string
 	FlagSets        []string
 	Generation      uint64
-	Incarnation     uint64
 	HistoryFloor    int64
 	Cursors         CellSnapshotCursors
 	Complete        bool
@@ -154,9 +153,6 @@ func validateCellSnapshotMetadata(cell *CellSnapshotMetadata) error {
 	}
 	if cell.Generation == 0 {
 		return fmt.Errorf("%w: generation must be positive", ErrCellSnapshotMetadata)
-	}
-	if cell.Incarnation == 0 {
-		return fmt.Errorf("%w: incarnation must be positive", ErrCellSnapshotMetadata)
 	}
 	if cell.HistoryFloor < -1 {
 		return fmt.Errorf("%w: history floor %d is invalid", ErrCellSnapshotMetadata, cell.HistoryFloor)
