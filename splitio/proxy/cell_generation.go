@@ -14,6 +14,8 @@ var (
 	ErrGenerationRetired = errors.New("generation: generation is retired")
 	// ErrGenerationDeferred reports that two retired generations still have readers or insertions.
 	ErrGenerationDeferred = errors.New("generation: candidate deferred by live retired generations")
+	// ErrCandidateInFlight reports that a cell already has one serial generation candidate.
+	ErrCandidateInFlight = errors.New("generation: candidate already in flight")
 	// ErrGenerationClosed reports that the owning cell generation set is closed.
 	ErrGenerationClosed = errors.New("generation: generation set is closed")
 	// ErrGenerationPinReleased reports use of a pin after its exactly-once release.
@@ -27,14 +29,12 @@ var (
 // noRetainedHistoryFloor indicates that no history is retained.
 const noRetainedHistoryFloor int64 = -1
 
-// GenerationIdentity is the complete cell, environment, incarnation and generation identity.
+// GenerationIdentity is the complete cell, environment and generation identity.
 type GenerationIdentity struct {
 	// CellReference is the exact opaque registry reference for the cell.
 	CellReference string
 	// EnvironmentID identifies the environment within the cell.
 	EnvironmentID string
-	// Incarnation distinguishes independent incarnations of the same cell.
-	Incarnation string
 	// Number is the monotonically increasing generation number.
 	Number int64
 }
@@ -55,8 +55,6 @@ type GenerationSpec struct {
 	FlagSpecVersion string
 	// FlagSets is the exact effective flag-set selection.
 	FlagSets []string
-	// Charge owns the candidate's measured retained-byte accounting.
-	Charge *RetainedCharge
 }
 
 // GenerationSnapshot is one complete serving value. Its maps and slice are
@@ -149,7 +147,6 @@ type generation struct {
 	historyFloor    int64
 	flagSpecVersion string
 	flagSets        []string
-	charge          *RetainedCharge
 
 	mu         sync.Mutex
 	pins       int
@@ -206,8 +203,8 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 			err = errors.Join(err, cleanupErr)
 		}
 	}()
-	if spec.Identity.CellReference == "" || spec.Identity.EnvironmentID == "" || spec.Identity.Incarnation == "" {
-		return nil, errors.New("generation: complete cell, environment and incarnation identity is required")
+	if spec.Identity.CellReference == "" || spec.Identity.EnvironmentID == "" {
+		return nil, errors.New("generation: complete cell and environment identity is required")
 	}
 	if spec.Identity.Number < 0 || spec.HistoryFloor < noRetainedHistoryFloor {
 		return nil, errors.New("generation: generation must not be negative and history floor must not be less than -1")
@@ -222,7 +219,6 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 		historyFloor:    spec.HistoryFloor,
 		flagSpecVersion: spec.FlagSpecVersion,
 		flagSets:        append([]string(nil), spec.FlagSets...),
-		charge:          spec.Charge,
 	}
 	for name, store := range spec.Stores {
 		if name == "" || store == nil || nilGenerationStoreValue(store.value) {
@@ -329,9 +325,6 @@ func (g *generation) closeStores() error {
 			errs = append(errs, fmt.Errorf("generation: close store %q: %w", name, err))
 		}
 	}
-	if g.charge != nil {
-		g.charge.Release()
-	}
 	return errors.Join(errs...)
 }
 
@@ -427,8 +420,7 @@ func (s *GenerationSet) publish(candidate *GenerationCandidate, next *generation
 	previous := s.current
 	if previous != nil && (next.identity.Number <= previous.identity.Number ||
 		next.identity.CellReference != previous.identity.CellReference ||
-		next.identity.EnvironmentID != previous.identity.EnvironmentID ||
-		next.identity.Incarnation != previous.identity.Incarnation) {
+		next.identity.EnvironmentID != previous.identity.EnvironmentID) {
 		s.candidate = nil
 		s.mu.Unlock()
 		if err := next.retire(); err != nil {
@@ -518,9 +510,6 @@ func (c *GenerationCandidate) Publish(spec GenerationSpec) error {
 	}
 	next, err := newGeneration(spec)
 	if err != nil {
-		if spec.Charge != nil {
-			spec.Charge.Release()
-		}
 		c.owner.finishCandidate(c)
 		return err
 	}

@@ -828,21 +828,6 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		}
 	})
 
-	t.Run("waiter observation accepts progress after one hundred probes", func(t *testing.T) {
-		probes := 0
-		observe := func() int {
-			probes++
-			if probes <= 100 {
-				return 0
-			}
-			return 1
-		}
-		requireAdditionalQueuedWaiter(t, 0, observe, "delayed waiter")
-		if probes != 101 {
-			t.Fatalf("observation probes = %d, want 101", probes)
-		}
-	})
-
 	t.Run("nil hook keeps the blocking path unchanged", func(t *testing.T) {
 		admission := newTestAdmission(t, resources)
 		if admission.waiterQueued != nil {
@@ -852,19 +837,17 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		if err != nil {
 			t.Fatalf("acquire: %v", err)
 		}
-		started := make(chan struct{})
+		started := make(chan uint64, 1)
 		done := make(chan struct{})
-		queuedBefore := queuedFetchAdmissionWaiters()
 		go func() {
 			defer close(done)
-			close(started)
+			started <- captureTestGoroutineID()
 			release, acquireErr := admission.Acquire(context.Background(), 1)
 			if acquireErr == nil {
 				release()
 			}
 		}()
-		<-started
-		requireAdditionalQueuedWaiter(t, queuedBefore, queuedFetchAdmissionWaiters, "nil-hook waiter")
+		requireSelectBlockedGoroutine(t, started, "nil-hook waiter")
 		releaseHolder()
 		select {
 		case <-done:

@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -65,7 +64,6 @@ func testGenerationSpec(number int64, stores map[string]*GenerationStore) Genera
 		Identity: GenerationIdentity{
 			CellReference: "cell-a",
 			EnvironmentID: "environment-a",
-			Incarnation:   "incarnation-a",
 			Number:        number,
 		},
 		Stores:          stores,
@@ -92,7 +90,7 @@ func validateTestSnapshot(snapshot GenerationSnapshot) error {
 	if number != 1 && number != 2 {
 		return fmt.Errorf("unexpected generation %d", number)
 	}
-	if snapshot.Identity.CellReference != "cell-a" || snapshot.Identity.EnvironmentID != "environment-a" || snapshot.Identity.Incarnation != "incarnation-a" {
+	if snapshot.Identity.CellReference != "cell-a" || snapshot.Identity.EnvironmentID != "environment-a" {
 		return fmt.Errorf("incomplete identity: %+v", snapshot.Identity)
 	}
 	if snapshot.Cursors["flags"] != number*10 || snapshot.HistoryFloor != number*2 {
@@ -450,22 +448,9 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 	})
 
 	t.Run("insertion panic drains before last-holder close and renewed candidate eligibility", func(t *testing.T) {
-		governor, err := NewResourceGovernor(feasibleResources(), feasibleEnvelope())
-		if err != nil {
-			t.Fatalf("NewResourceGovernor: %v", err)
-		}
-		reservation, err := governor.TryReserveCandidate(context.Background(), "cell-a", 100)
-		if err != nil {
-			t.Fatalf("TryReserveCandidate: %v", err)
-		}
-		charge, err := reservation.CompleteMeasured(80)
-		if err != nil {
-			t.Fatalf("CompleteMeasured: %v", err)
-		}
 		store, closes := newTestGenerationStore("shared-flags")
 		generations := NewGenerationSet()
 		spec := testGenerationSpec(1, map[string]*GenerationStore{"flags": store})
-		spec.Charge = charge
 		publishTestGeneration(t, generations, spec)
 		pin1, err := generations.Pin()
 		if err != nil {
@@ -492,8 +477,8 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		if err := pin1.Release(); err != nil {
 			t.Fatalf("release panicked insertion pin: %v", err)
 		}
-		if closes.Load() != 1 || governor.CellUsed("cell-a") != 0 || governor.process.used() != 0 {
-			t.Fatalf("panic drain closes=%d cell=%d process=%d, want 1, 0, 0", closes.Load(), governor.CellUsed("cell-a"), governor.process.used())
+		if got := closes.Load(); got != 1 {
+			t.Fatalf("panic drain closes = %d, want 1", got)
 		}
 		candidate, err := generations.TryStartCandidate()
 		if err != nil {
@@ -503,70 +488,6 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		if err := pin2.Release(); err != nil {
 			t.Fatalf("release second pin: %v", err)
 		}
-		if err := generations.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	})
-
-	t.Run("measured completion and retirement release exactly once", func(t *testing.T) {
-		governor, err := NewResourceGovernor(feasibleResources(), feasibleEnvelope())
-		if err != nil {
-			t.Fatalf("NewResourceGovernor: %v", err)
-		}
-		reservation, err := governor.TryReserveCandidate(context.Background(), "cell-a", 200)
-		if err != nil {
-			t.Fatalf("TryReserveCandidate: %v", err)
-		}
-		for _, invalid := range []int64{-1, 201} {
-			if _, err := reservation.CompleteMeasured(invalid); !errors.Is(err, ErrInvalidMeasuredBytes) {
-				t.Fatalf("CompleteMeasured(%d) error = %v", invalid, err)
-			}
-		}
-		retained, err := reservation.CompleteMeasured(150)
-		if err != nil || retained.Bytes() != 150 || governor.CellUsed("cell-a") != 150 {
-			t.Fatalf("measured success = %v, %v, used=%d", retained, err, governor.CellUsed("cell-a"))
-		}
-		again, err := reservation.CompleteMeasured(150)
-		if err != nil || again != retained || governor.CellUsed("cell-a") != 150 {
-			t.Fatalf("repeated completion changed accounting: %v, %v, used=%d", again, err, governor.CellUsed("cell-a"))
-		}
-		permitProbe, err := governor.TryReserveCandidate(context.Background(), "cell-a", 10)
-		if err != nil {
-			t.Fatalf("candidate permit was not released: %v", err)
-		}
-		if _, err := permitProbe.Complete(false); err != nil {
-			t.Fatalf("Complete(false): %v", err)
-		}
-		generations := NewGenerationSet()
-		spec := testGenerationSpec(1, map[string]*GenerationStore{})
-		spec.Charge = retained
-		publishTestGeneration(t, generations, spec)
-		publishTestGeneration(t, generations, testGenerationSpec(2, map[string]*GenerationStore{}))
-		retained.Release()
-		if got := governor.CellUsed("cell-a"); got != 0 {
-			t.Fatalf("CellUsed after measured retirement and repeated release = %d, want 0", got)
-		}
-		failure, err := governor.TryReserveCandidate(context.Background(), "cell-a", 75)
-		if err != nil {
-			t.Fatalf("reserve failure fixture: %v", err)
-		}
-		failedCharge, err := failure.Complete(false)
-		if err != nil || failedCharge.Bytes() != 0 || governor.CellUsed("cell-a") != 0 {
-			t.Fatalf("failure completion = %v, %v, used=%d", failedCharge, err, governor.CellUsed("cell-a"))
-		}
-		failedAgain, err := failure.CompleteMeasured(0)
-		if err != nil || failedAgain != failedCharge || governor.CellUsed("cell-a") != 0 {
-			t.Fatalf("repeated failure completion = %v, %v", failedAgain, err)
-		}
-		wrapped, err := governor.TryReserveDelta(context.Background(), "cell-a", 50)
-		if err != nil {
-			t.Fatalf("reserve wrapper fixture: %v", err)
-		}
-		wrappedCharge, err := wrapped.Complete(true)
-		if err != nil || wrappedCharge.Bytes() != 50 {
-			t.Fatalf("Complete(true) = %v, %v, want actual=reserved", wrappedCharge, err)
-		}
-		wrappedCharge.Release()
 		if err := generations.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
@@ -776,42 +697,6 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 	})
 }
 
-func TestGenerationCandidateConstructionFailureReleasesCharge(t *testing.T) {
-	governor, err := NewResourceGovernor(feasibleResources(), feasibleEnvelope())
-	if err != nil {
-		t.Fatalf("NewResourceGovernor: %v", err)
-	}
-	reservation, err := governor.TryReserveCandidate(context.Background(), "cell-a", 100)
-	if err != nil {
-		t.Fatalf("TryReserveCandidate: %v", err)
-	}
-	charge, err := reservation.CompleteMeasured(80)
-	if err != nil {
-		t.Fatalf("CompleteMeasured: %v", err)
-	}
-	generations := NewGenerationSet()
-	candidate, err := generations.TryStartCandidate()
-	if err != nil {
-		t.Fatalf("TryStartCandidate: %v", err)
-	}
-	store, closes := newTestGenerationStore("fresh")
-	spec := testGenerationSpec(1, map[string]*GenerationStore{"flags": store})
-	spec.FlagSpecVersion = ""
-	spec.Charge = charge
-	if err := candidate.Publish(spec); err == nil {
-		t.Fatal("Publish with incomplete spec succeeded, want error")
-	}
-	if got := closes.Load(); got != 1 {
-		t.Fatalf("fresh store closes after construction failure = %d, want exactly 1", got)
-	}
-	if got := governor.CellUsed("cell-a"); got != 0 {
-		t.Fatalf("CellUsed after construction failure = %d, want 0", got)
-	}
-	if got := governor.process.used(); got != 0 {
-		t.Fatalf("process usage after construction failure = %d, want 0", got)
-	}
-}
-
 func TestGenerationCandidateConstructionFailureStoreOwnership(t *testing.T) {
 	t.Run("validation_preserves_live_and_deduplicates", func(t *testing.T) {
 		generations := NewGenerationSet()
@@ -862,6 +747,66 @@ func TestGenerationCandidateConstructionFailureStoreOwnership(t *testing.T) {
 		}
 		if freshCloses.Load() != 1 || sharedCloses.Load() != 1 {
 			t.Fatalf("closes after repeated set close: fresh=%d shared=%d, want 1 and 1", freshCloses.Load(), sharedCloses.Load())
+		}
+	})
+
+	t.Run("invalid_specs_preserve_live_state_and_store_ownership", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			mutate    func(*GenerationSpec)
+			wantError string
+		}{
+			{name: "empty cell reference", mutate: func(spec *GenerationSpec) { spec.Identity.CellReference = "" }, wantError: "generation: complete cell and environment identity is required"},
+			{name: "empty environment", mutate: func(spec *GenerationSpec) { spec.Identity.EnvironmentID = "" }, wantError: "generation: complete cell and environment identity is required"},
+			{name: "negative generation", mutate: func(spec *GenerationSpec) { spec.Identity.Number = -1 }, wantError: "generation: generation must not be negative and history floor must not be less than -1"},
+			{name: "invalid history floor", mutate: func(spec *GenerationSpec) { spec.HistoryFloor = -2 }, wantError: "generation: generation must not be negative and history floor must not be less than -1"},
+			{name: "empty store key", mutate: func(spec *GenerationSpec) { spec.Stores[""] = spec.Stores["fresh"] }, wantError: `generation: store "" is incomplete`},
+			{name: "nil store", mutate: func(spec *GenerationSpec) { spec.Stores["nil"] = nil }, wantError: `generation: store "nil" is incomplete`},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				generations := NewGenerationSet()
+				shared, sharedCloses := newTestGenerationStore("shared-flags")
+				publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{"shared": shared}))
+				candidate, err := generations.TryStartCandidate()
+				if err != nil {
+					t.Fatalf("TryStartCandidate: %v", err)
+				}
+				fresh, freshCloses := newTestGenerationStore("fresh")
+				spec := testGenerationSpec(2, map[string]*GenerationStore{"fresh": fresh})
+				test.mutate(&spec)
+				if err := candidate.Publish(spec); err == nil || err.Error() != test.wantError {
+					t.Fatalf("Publish error = %v, want %q", err, test.wantError)
+				}
+				nextCandidate, err := generations.TryStartCandidate()
+				if err != nil {
+					t.Fatalf("candidate was not released after validation failure: %v", err)
+				}
+				nextCandidate.Abort()
+				if freshCloses.Load() != 1 || sharedCloses.Load() != 0 {
+					t.Fatalf("validation closes: fresh=%d shared=%d, want 1 and 0", freshCloses.Load(), sharedCloses.Load())
+				}
+				pin, err := generations.Pin()
+				if err != nil {
+					t.Fatalf("Pin live generation: %v", err)
+				}
+				snapshot, err := pin.Snapshot()
+				if err != nil {
+					t.Fatalf("Snapshot: %v", err)
+				}
+				if snapshot.Identity != testGenerationSpec(1, nil).Identity || snapshot.Stores["shared"] != "shared-flags" {
+					t.Fatalf("live generation changed after invalid candidate: %+v", snapshot)
+				}
+				if err := pin.Release(); err != nil {
+					t.Fatalf("Release live pin: %v", err)
+				}
+				if err := generations.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				if got := sharedCloses.Load(); got != 1 {
+					t.Fatalf("shared store closes after set close = %d, want 1", got)
+				}
+			})
 		}
 	})
 
@@ -988,7 +933,6 @@ func TestGenerationPublicationRejectsStaleAndForeignCandidates(t *testing.T) {
 		{name: "equal generation", number: 2},
 		{name: "foreign cell", number: 3, mutate: func(spec *GenerationSpec) { spec.Identity.CellReference = "cell-b" }},
 		{name: "foreign environment", number: 3, mutate: func(spec *GenerationSpec) { spec.Identity.EnvironmentID = "environment-b" }},
-		{name: "foreign incarnation", number: 3, mutate: func(spec *GenerationSpec) { spec.Identity.Incarnation = "incarnation-b" }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
