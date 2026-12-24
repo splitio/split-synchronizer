@@ -113,6 +113,74 @@ func TestGenerationPinResponsesAreGenerationOwned(t *testing.T) {
 	}
 }
 
+func TestGenerationPinResponsesUseProductionBounds(t *testing.T) {
+	newPin := func(t *testing.T) *GenerationPin {
+		t.Helper()
+		generations := NewGenerationSet()
+		publishTestGeneration(t, generations, testGenerationSpec(1, nil))
+		pin, err := generations.Pin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := pin.Release(); err != nil {
+				t.Errorf("release generation pin: %v", err)
+			}
+		})
+		return pin
+	}
+
+	t.Run("entry_cap", func(t *testing.T) {
+		pin := newPin(t)
+		response := caching.GenerationResponse{
+			Key:        caching.GenerationKey{GenerationIdentity: caching.GenerationIdentity{Cell: "cell-a", Generation: 1}},
+			StatusCode: 200,
+			Body:       []byte("body"),
+			Successful: true,
+		}
+		for i := 0; i < 64; i++ {
+			response.Key.Route = fmt.Sprintf("route-%02d", i)
+			if !pin.Responses().Put(response) {
+				t.Fatalf("production generation refused entry %d", i)
+			}
+		}
+		response.Key.Route = "route-overflow"
+		if pin.Responses().Put(response) {
+			t.Fatal("production generation accepted entry 65")
+		}
+	})
+
+	t.Run("byte_cap", func(t *testing.T) {
+		const wantBytes = int64(1 << 20)
+		pin := newPin(t)
+		response := caching.GenerationResponse{
+			Key:        caching.GenerationKey{GenerationIdentity: caching.GenerationIdentity{Cell: "cell-a", Generation: 1}, Route: "splitChanges"},
+			StatusCode: 200,
+			Successful: true,
+		}
+		overhead := caching.RetainedGenerationResponseSize(response)
+		if overhead >= wantBytes {
+			t.Fatalf("response overhead %d exceeds test cap %d", overhead, wantBytes)
+		}
+		response.Body = make([]byte, int(wantBytes-overhead))
+		if got := caching.RetainedGenerationResponseSize(response); got != wantBytes {
+			t.Fatalf("boundary response size = %d, want %d", got, wantBytes)
+		}
+		if !pin.Responses().Put(response) {
+			t.Fatal("production generation refused a response at exactly 1 MiB")
+		}
+		oversized := response
+		oversized.Body = make([]byte, len(response.Body)+1)
+		if pin.Responses().Put(oversized) {
+			t.Fatal("production generation accepted a response above 1 MiB")
+		}
+		cached, hit := pin.Responses().Get(response.Key)
+		if !hit || len(cached.Body) != len(response.Body) {
+			t.Fatalf("oversized replacement changed the boundary response: hit %v, body %d", hit, len(cached.Body))
+		}
+	})
+}
+
 func validateTestSnapshot(snapshot GenerationSnapshot) error {
 	number := snapshot.Identity.Number
 	if number != 1 && number != 2 {

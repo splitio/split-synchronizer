@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	. "github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
@@ -153,23 +154,84 @@ func TestResponseMapBoundsAndConcurrency(t *testing.T) {
 	})
 
 	t.Run("concurrent_access_stays_bounded", func(t *testing.T) {
-		responses := NewResponseMap(64, 1<<20)
-		var wg sync.WaitGroup
-		wg.Add(2)
+		const (
+			maxEntries = 64
+			keyCount   = 128
+		)
+		responses := NewResponseMap(maxEntries, 1<<20)
+		baseKey := testGenerationKey(t)
+		start := make(chan struct{})
+		writersDone := make(chan struct{})
+		errs := make(chan error, 1)
+		var accepted atomic.Int64
+		var writers sync.WaitGroup
+		writers.Add(2)
 		for worker := 0; worker < 2; worker++ {
 			go func(worker int) {
-				defer wg.Done()
-				for i := worker; i < 128; i += 2 {
-					response := cacheableGenerationResponse(testGenerationKey(t), fmt.Sprintf("body-%03d", i))
+				defer writers.Done()
+				<-start
+				for i := worker; i < keyCount; i += 2 {
+					response := cacheableGenerationResponse(baseKey, fmt.Sprintf("body-%03d", i))
 					response.Key.Route = fmt.Sprintf("route-%03d", i)
-					responses.Put(response)
+					if responses.Put(response) {
+						accepted.Add(1)
+					}
+				}
+				for i := 0; i < 32; i++ {
+					shared := cacheableGenerationResponse(baseKey, "body-000")
+					shared.Key.Route = "route-000"
+					responses.Put(shared)
 				}
 			}(worker)
 		}
-		wg.Wait()
+		go func() {
+			writers.Wait()
+			close(writersDone)
+		}()
+
+		var readers sync.WaitGroup
+		readers.Add(2)
+		for reader := 0; reader < 2; reader++ {
+			go func(reader int) {
+				defer readers.Done()
+				<-start
+				for iteration := 0; ; iteration++ {
+					select {
+					case <-writersDone:
+						return
+					default:
+					}
+					index := (reader + iteration) % keyCount
+					for _, index := range []int{index, 0} {
+						key := baseKey
+						key.Route = fmt.Sprintf("route-%03d", index)
+						got, hit := responses.Get(key)
+						if hit && string(got.Body) != fmt.Sprintf("body-%03d", index) {
+							select {
+							case errs <- fmt.Errorf("route %d body = %q", index, got.Body):
+							default:
+							}
+							return
+						}
+					}
+				}
+			}(reader)
+		}
+		close(start)
+		writers.Wait()
+		readers.Wait()
+		select {
+		case err := <-errs:
+			t.Fatal(err)
+		default:
+		}
+		if got := accepted.Load(); got != maxEntries {
+			t.Fatalf("accepted distinct insertions = %d, want %d", got, maxEntries)
+		}
+
 		hits := 0
-		for i := 0; i < 128; i++ {
-			key := testGenerationKey(t)
+		for i := 0; i < keyCount; i++ {
+			key := baseKey
 			key.Route = fmt.Sprintf("route-%03d", i)
 			got, hit := responses.Get(key)
 			if !hit {
@@ -180,8 +242,8 @@ func TestResponseMapBoundsAndConcurrency(t *testing.T) {
 				t.Fatalf("route %d body = %q, want %q", i, got.Body, want)
 			}
 		}
-		if hits == 0 || hits > 64 {
-			t.Fatalf("concurrent map retained %d entries, want 1..64", hits)
+		if hits != maxEntries {
+			t.Fatalf("concurrent map retained %d entries, want %d", hits, maxEntries)
 		}
 	})
 }
