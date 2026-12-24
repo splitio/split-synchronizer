@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,42 +16,44 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/service"
 	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 	proxyconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	psmocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/mocks"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
 type testCellRuntime struct {
-	mu                  sync.Mutex
-	identity            caching.GenerationIdentity
-	cursors             caching.CursorBounds
-	deps                SDKDependencies
-	pins                []caching.GenerationIdentity
-	releases            int
-	inserts             int
-	reads               atomic.Int32
-	onRead              func()
-	onPin               func()
-	insertErr           error
-	insertSkipsCallback bool
-	baseOnly            bool
-	controller          *SdkServerController
-	admission           *middleware.CellAdmission
-	insertBytes         []int64
+	mu                         sync.Mutex
+	identity                   caching.GenerationIdentity
+	cursors                    caching.CursorBounds
+	deps                       SDKDependencies
+	pins                       []caching.GenerationIdentity
+	releases                   int
+	reads                      atomic.Int32
+	onRead                     func()
+	onPin                      func()
+	releaseErr                 error
+	baseOnly                   bool
+	invalidGenerationSelection bool
+	controller                 *SdkServerController
+	admission                  *middleware.CellAdmission
+	responses                  map[uint64]*caching.ResponseMap
 }
 
 type testGenerationPin struct {
-	runtime  *testCellRuntime
-	identity caching.GenerationIdentity
-	cursors  caching.CursorBounds
-	deps     SDKDependencies
-	once     sync.Once
+	runtime   *testCellRuntime
+	identity  caching.GenerationIdentity
+	cursors   caching.CursorBounds
+	deps      SDKDependencies
+	responses *caching.ResponseMap
+	once      sync.Once
 }
 
 func (p *testGenerationPin) Identity() caching.GenerationIdentity {
@@ -65,27 +68,43 @@ func (p *testGenerationPin) UpperCursors() caching.CursorBounds {
 	return bounds
 }
 
-func (p *testGenerationPin) SDKDependencies() SDKDependencies {
-	return p.deps
+func (p *testGenerationPin) Responses() *caching.ResponseMap {
+	return p.responses
 }
 
-func (p *testGenerationPin) Insert(fn func() error) error {
-	p.runtime.mu.Lock()
-	p.runtime.inserts++
-	if p.runtime.admission != nil {
-		_, charged := p.runtime.admission.Usage(p.identity.Cell)
-		p.runtime.insertBytes = append(p.runtime.insertBytes, charged)
+func (r *testCellRuntime) responsesForGenerationLocked(generation uint64) *caching.ResponseMap {
+	responses := r.responses[generation]
+	if responses == nil {
+		responses = caching.NewResponseMap(64, 1<<20)
+		r.responses[generation] = responses
 	}
-	insertErr := p.runtime.insertErr
-	skip := p.runtime.insertSkipsCallback
-	p.runtime.mu.Unlock()
-	if insertErr != nil && skip {
-		return insertErr
+	return responses
+}
+
+func (r *testCellRuntime) responsesForGeneration(generation uint64) *caching.ResponseMap {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.responsesForGenerationLocked(generation)
+}
+
+func (f cellRouterFixture) cachedResponseCount(runtime *testCellRuntime) int {
+	_, keys := f.observer.snapshot()
+	seen := make(map[caching.GenerationKey]struct{}, len(keys))
+	count := 0
+	for _, key := range keys {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if _, hit := runtime.responsesForGeneration(key.Generation).Get(key); hit {
+			count++
+		}
 	}
-	if err := fn(); err != nil {
-		return err
-	}
-	return insertErr
+	return count
+}
+
+func (p *testGenerationPin) SDKDependencies() SDKDependencies {
+	return p.deps
 }
 
 func (p *testGenerationPin) Release() error {
@@ -94,7 +113,9 @@ func (p *testGenerationPin) Release() error {
 		p.runtime.releases++
 		p.runtime.mu.Unlock()
 	})
-	return nil
+	p.runtime.mu.Lock()
+	defer p.runtime.mu.Unlock()
+	return p.runtime.releaseErr
 }
 
 type baseOnlyGenerationPin struct {
@@ -107,7 +128,7 @@ func (r *testCellRuntime) Pin(ctx context.Context) (GenerationPin, error) {
 	}
 	r.mu.Lock()
 	r.pins = append(r.pins, r.identity)
-	pin := GenerationPin(&testGenerationPin{runtime: r, identity: r.identity, cursors: make(caching.CursorBounds, len(r.cursors)), deps: r.deps})
+	pin := GenerationPin(&testGenerationPin{runtime: r, identity: r.identity, cursors: make(caching.CursorBounds, len(r.cursors)), deps: r.deps, responses: r.responsesForGenerationLocked(r.identity.Generation)})
 	baseOnly := r.baseOnly
 	onPin := r.onPin
 	for name, cursor := range r.cursors {
@@ -141,22 +162,11 @@ func (r *testCellRuntime) counts() (int, int, []caching.GenerationIdentity) {
 	return len(r.pins), r.releases, append([]caching.GenerationIdentity(nil), r.pins...)
 }
 
-func (r *testCellRuntime) insertionCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inserts
-}
-
-func (r *testCellRuntime) insertionCharges() []int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]int64(nil), r.insertBytes...)
-}
-
 func newSplitCellRuntime(cell string, generation uint64) *testCellRuntime {
 	runtime := &testCellRuntime{
-		identity: caching.GenerationIdentity{Cell: cell, Incarnation: cell + "-inc", Generation: generation, Revision: 1, Spec: specs.FLAG_V1_3},
-		cursors:  caching.CursorBounds{"flags": 1, "rules": 1},
+		identity:  caching.GenerationIdentity{Cell: cell, Generation: generation, Revision: 1, Spec: specs.FLAG_V1_3},
+		cursors:   caching.CursorBounds{"flags": 1, "rules": 1},
+		responses: make(map[uint64]*caching.ResponseMap),
 	}
 	splits := &psmocks.ProxySplitStorageMock{}
 	splits.On("ChangesSince", int64(-1), []string(nil)).
@@ -201,13 +211,6 @@ func (o *cellRequestObserver) recordKey(key caching.GenerationKey) {
 	o.mu.Unlock()
 }
 
-func (o *cellRequestObserver) reset() {
-	o.mu.Lock()
-	o.events = nil
-	o.keys = nil
-	o.mu.Unlock()
-}
-
 func (o *cellRequestObserver) snapshot() ([]string, []caching.GenerationKey) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -217,7 +220,6 @@ func (o *cellRequestObserver) snapshot() ([]string, []caching.GenerationKey) {
 type cellRouterFixture struct {
 	router    *gin.Engine
 	admission *middleware.CellAdmission
-	cache     *caching.GenerationCache
 	coalescer *caching.Coalescer
 	observer  *cellRequestObserver
 }
@@ -245,10 +247,6 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache, err := caching.NewGenerationCache(caching.GenerationCacheLimits{MaxBytes: 1 << 20, MaxCellBytes: 1 << 19, MaxEntries: 128})
-	if err != nil {
-		t.Fatal(err)
-	}
 	coalescer, err := caching.NewCoalescer(caching.CoalescerLimits{MaxFlights: 32, MaxWaiters: 32})
 	if err != nil {
 		t.Fatal(err)
@@ -271,13 +269,16 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 		observer.record("admission")
 		ctx.Next()
 	})
-	api.Use(PinResolvedGeneration())
+	api.Use(PinResolvedGeneration(logger))
 	api.Use(func(ctx *gin.Context) {
 		observer.record("pin")
 		ctx.Next()
 	})
-	api.Use(CacheGenerationResponses(cache, coalescer))
+	api.Use(CacheGenerationResponses(coalescer, logger))
 	api.Use(func(ctx *gin.Context) {
+		if configured := runtimes["cell-a"]; configured != nil && configured.invalidGenerationSelection {
+			ctx.Set(generationFlagSetsContextKey, "invalid")
+		}
 		if value, ok := ctx.Get(generationKeyContextKey); ok {
 			observer.recordKey(value.(caching.GenerationKey))
 		}
@@ -289,7 +290,7 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 		ctx.String(http.StatusOK, "flush")
 		ctx.Writer.Flush()
 	})
-	return cellRouterFixture{router: router, admission: admission, cache: cache, coalescer: coalescer, observer: observer}
+	return cellRouterFixture{router: router, admission: admission, coalescer: coalescer, observer: observer}
 }
 
 func cellRequest(method, path, credential string) *http.Request {
@@ -309,7 +310,7 @@ func TestUnknownRouteNotFound(t *testing.T) {
 	if pins, _, _ := runtimeA.counts(); pins != 0 || runtimeA.reads.Load() != 0 {
 		t.Fatalf("unknown route touched cell state: pins %d, reads %d", pins, runtimeA.reads.Load())
 	}
-	if fixture.cache.Stats().Entries != 0 || fixture.coalescer.Stats().Flights != 0 {
+	if fixture.cachedResponseCount(runtimeA) != 0 || fixture.coalescer.Stats().Flights != 0 {
 		t.Fatal("unknown route touched cache or flight state")
 	}
 	response = httptest.NewRecorder()
@@ -333,8 +334,8 @@ type releaseCheckingWriter struct {
 func (w *releaseCheckingWriter) Write(body []byte) (int, error) {
 	_, releases, _ := w.runtime.counts()
 	requests, _ := w.admission.Usage("cell-a")
-	if releases != 0 || requests != 1 {
-		w.t.Errorf("final write after release: releases %d, admissions %d", releases, requests)
+	if releases != 1 || requests != 1 {
+		w.t.Errorf("final write pin/permit state: releases %d, admissions %d", releases, requests)
 	}
 	w.writes++
 	return w.ResponseRecorder.Write(body)
@@ -363,6 +364,31 @@ func (l *recordingLogger) contains(value string) bool {
 	return strings.Contains(strings.Join(l.entries, "\n"), value)
 }
 
+func (l *recordingLogger) count(value string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count := 0
+	for _, entry := range l.entries {
+		if strings.Contains(entry, value) {
+			count++
+		}
+	}
+	return count
+}
+
+func assertGenerationDiagnostic(t *testing.T, logger *recordingLogger, cause string) {
+	t.Helper()
+	if got := logger.count(cause); got != 1 {
+		t.Errorf("diagnostic cause %q logged %d times, want once; entries %v", cause, got, logger.entries)
+	}
+	if !logger.contains("/api/splitChanges") || !logger.contains("cell-a") {
+		t.Errorf("diagnostic lacks route or opaque cell identity: %v", logger.entries)
+	}
+	if logger.contains("sdk-a") || logger.contains("Authorization") || logger.contains("since=-1") {
+		t.Errorf("diagnostic leaked request credentials or raw query: %v", logger.entries)
+	}
+}
+
 func TestSDKHandlersPinResolvedGeneration(t *testing.T) {
 	runtimeA := newSplitCellRuntime("cell-a", 1)
 	runtimeB := newSplitCellRuntime("cell-b", 9)
@@ -388,76 +414,176 @@ func TestSDKHandlersPinResolvedGeneration(t *testing.T) {
 	if runtimeA.reads.Load() != 1 {
 		t.Fatalf("store reads = %d, want one pinned read", runtimeA.reads.Load())
 	}
-	if runtimeA.insertionCount() != 1 {
-		t.Fatalf("generation-fenced insertions = %d, want one", runtimeA.insertionCount())
+	if fixture.cachedResponseCount(runtimeA) != 1 {
+		t.Fatalf("generation-fenced insertions = %d, want one", fixture.cachedResponseCount(runtimeA))
 	}
 	if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 		t.Fatalf("completed request retained admission: %d requests, %d bytes", requests, bytes)
 	}
-	testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t)
+	testSDKHandlersPinResolvedGenerationDependencyFailures(t)
 }
 
-func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testing.T) {
-	t.Run("retired insertion serves the pinned response uncached", func(t *testing.T) {
-		runtime := newSplitCellRuntime("cell-a", 1)
-		runtime.insertErr = ErrStaleGenerationInsertion
-		runtime.insertSkipsCallback = true
-		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
-		response := httptest.NewRecorder()
-		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
-		if response.Code != http.StatusOK || response.Body.Len() == 0 {
-			t.Fatalf("stale insertion changed pinned response: status %d, body length %d", response.Code, response.Body.Len())
+func TestGenerationPinReleasedBeforeSlowWrite(t *testing.T) {
+	runtime := newSplitCellRuntime("cell-a", 1)
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	started := make(chan struct{}, 1)
+	releaseWriter := make(chan struct{})
+	writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: started, release: releaseWriter}
+	done := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseWriter) }) }
+	go func() {
+		defer close(done)
+		fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+	}()
+	defer func() { unblock(); <-done }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response write did not start")
+	}
+	_, releases, _ := runtime.counts()
+	requests, _ := fixture.admission.Usage("cell-a")
+	require.Equal(t, 1, releases, "generation pin must be released before the blocked write")
+	require.Equal(t, int64(1), requests, "admission permit must remain held through the write")
+	unblock()
+	<-done
+	_, releases, _ = runtime.counts()
+	require.Equal(t, 1, releases, "deferred cleanup must be exact-once")
+	requests, bytes := fixture.admission.Usage("cell-a")
+	require.Zero(t, requests)
+	require.Zero(t, bytes)
+}
+
+func TestNewGenerationSeesNoOldResponse(t *testing.T) {
+	runtime := newSplitCellRuntime("cell-a", 1)
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	path := "/api/splitChanges?since=-1&s=1.3"
+	first := httptest.NewRecorder()
+	fixture.router.ServeHTTP(first, cellRequest(http.MethodGet, path, "sdk-a"))
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	require.Equal(t, int64(1), decodeRuleChanges(t, first).FeatureFlags.Till)
+
+	next := runtime.identitySnapshot()
+	next.Generation++
+	runtime.setIdentity(next)
+	replacement := &psmocks.ProxySplitStorageMock{}
+	replacement.On("ChangesSince", int64(-1), []string(nil)).Return(&dtos.SplitChangesDTO{Since: -1, Till: 2, Splits: []dtos.SplitDTO{}}, nil).Run(func(mock.Arguments) { runtime.reads.Add(1) }).Once()
+	runtime.deps.SplitStorage = replacement
+	second := httptest.NewRecorder()
+	fixture.router.ServeHTTP(second, cellRequest(http.MethodGet, path, "sdk-a"))
+	require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+	require.Equal(t, int64(2), decodeRuleChanges(t, second).FeatureFlags.Till)
+	require.Equal(t, int32(2), runtime.reads.Load(), "new generation reused the old response")
+	require.Equal(t, 2, fixture.cachedResponseCount(runtime))
+}
+
+func testSDKHandlersPinResolvedGenerationDependencyFailures(t *testing.T) {
+	t.Run("invalid effective selection falls back to pinned matcher", func(t *testing.T) {
+		serve := func(invalid bool) (*testCellRuntime, cellRouterFixture, *httptest.ResponseRecorder) {
+			runtime := newSplitCellRuntime("cell-a", 1)
+			runtime.invalidGenerationSelection = invalid
+			runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a"})
+			fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1&sets=unsupported,a", "sdk-a"))
+			return runtime, fixture, response
 		}
-		if fixture.cache.Stats().Entries != 0 || runtime.insertionCount() != 1 {
-			t.Fatalf("stale insertion retained data or skipped its fence: entries %d, attempts %d", fixture.cache.Stats().Entries, runtime.insertionCount())
-		}
+		_, baselineFixture, baselineResponse := serve(false)
+		runtime, fixture, response := serve(true)
+		require.Equal(t, http.StatusOK, baselineResponse.Code)
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Equal(t, baselineResponse.Body.String(), response.Body.String())
+		require.Equal(t, int32(1), runtime.reads.Load())
+		_, baselineKeys := baselineFixture.observer.snapshot()
+		_, keys := fixture.observer.snapshot()
+		require.Len(t, baselineKeys, 1)
+		require.Len(t, keys, 1)
+		require.Equal(t, baselineKeys[0], keys[0])
+		require.Equal(t, "a", keys[0].Selection)
+		storage := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		require.Len(t, storage.Calls, 1)
+		require.Equal(t, "ChangesSince", storage.Calls[0].Method)
+		require.Equal(t, []string{"a"}, storage.Calls[0].Arguments.Get(1))
 		pins, releases, _ := runtime.counts()
-		if pins != 1 || releases != 1 {
-			t.Fatalf("stale insertion pin cleanup = %d/%d", pins, releases)
-		}
-		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
-			t.Fatalf("stale insertion admission cleanup = %d/%d", requests, bytes)
-		}
-		if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
-			t.Fatalf("stale insertion flight cleanup = %#v", stats)
-		}
+		require.Equal(t, 1, pins)
+		require.Equal(t, 1, releases)
 	})
 
-	t.Run("real insertion errors remain failures", func(t *testing.T) {
+	t.Run("pin release failure is logged after a successful response", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
-		runtime.insertErr = errors.New("insertion failed")
-		runtime.insertSkipsCallback = true
-		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		logger := &recordingLogger{}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
+		baseline := httptest.NewRecorder()
+		fixture.router.ServeHTTP(baseline, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if baseline.Code != http.StatusOK || baseline.Body.Len() == 0 {
+			t.Fatalf("release failure baseline = %d, body %d", baseline.Code, baseline.Body.Len())
+		}
+		runtime.releaseErr = errors.New("release failed")
 		response := httptest.NewRecorder()
 		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
-		if response.Code != http.StatusInternalServerError {
-			t.Fatalf("real insertion error status = %d", response.Code)
+		if response.Code != baseline.Code || response.Body.String() != baseline.Body.String() {
+			t.Fatalf("release failure changed successful response: %d/%q, want %d/%q", response.Code, response.Body.String(), baseline.Code, baseline.Body.String())
 		}
-		if pins, releases, _ := runtime.counts(); pins != 1 || releases != 1 {
-			t.Fatalf("real insertion error pin cleanup = %d/%d", pins, releases)
+		if pins, releases, _ := runtime.counts(); pins != 2 || releases != 2 {
+			t.Fatalf("release failure pin cleanup = %d/%d", pins, releases)
 		}
+		assertGenerationDiagnostic(t, logger, "release failed")
 	})
 
 	t.Run("base-only pin fails before non-nil legacy stores", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
 		runtime.baseOnly = true
+		logger := &recordingLogger{}
 		runtime.controller = NewSdkServerController(
-			logging.NewLogger(nil), nil, runtime.deps.SplitStorage, nil, runtime.deps.RuleBasedSegmentStorage,
+			logger, nil, runtime.deps.SplitStorage, nil, runtime.deps.RuleBasedSegmentStorage,
 			flagsets.NewMatcher(false, nil), nil, specs.FLAG_V1_3,
 		)
-		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
 		response := httptest.NewRecorder()
 		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
 		if response.Code != http.StatusInternalServerError {
 			t.Fatalf("base-only pin status = %d", response.Code)
 		}
-		if runtime.reads.Load() != 0 || fixture.cache.Stats().Entries != 0 {
-			t.Fatalf("base-only pin read legacy state: reads %d, entries %d", runtime.reads.Load(), fixture.cache.Stats().Entries)
+		if runtime.reads.Load() != 0 || fixture.cachedResponseCount(runtime) != 0 {
+			t.Fatalf("base-only pin read legacy state: reads %d, entries %d", runtime.reads.Load(), fixture.cachedResponseCount(runtime))
 		}
 		if pins, releases, _ := runtime.counts(); pins != 1 || releases != 1 {
 			t.Fatalf("base-only pin cleanup = %d/%d", pins, releases)
 		}
+		assertGenerationDiagnostic(t, logger, "missing SDK dependency view")
 	})
+}
+
+func TestGenerationErrorLoggingSkipsExpectedTermination(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{name: "admission overload", err: middleware.ErrAdmissionOverloaded, status: http.StatusServiceUnavailable},
+		{name: "flight overload", err: caching.ErrTooManyFlights, status: http.StatusServiceUnavailable},
+		{name: "waiter overload", err: caching.ErrTooManyWaiters, status: http.StatusServiceUnavailable},
+		{name: "cancellation", err: context.Canceled, status: http.StatusOK},
+		{name: "deadline", err: context.DeadlineExceeded, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := &recordingLogger{}
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/splitChanges?since=-1", nil)
+			serveGenerationError(ctx, tc.err, logger)
+			if recorder.Code != tc.status || recorder.Body.Len() != 0 {
+				t.Fatalf("expected termination = %d, body %q, want %d and empty", recorder.Code, recorder.Body.String(), tc.status)
+			}
+			if len(logger.entries) != 0 {
+				t.Fatalf("expected termination logged entries: %v", logger.entries)
+			}
+			if tc.status == http.StatusServiceUnavailable && recorder.Header().Get("Retry-After") != "1" {
+				t.Fatalf("overload Retry-After = %q, want 1", recorder.Header().Get("Retry-After"))
+			}
+		})
+	}
 }
 
 func TestRepeatedSetsCannotAliasDifferentPayloads(t *testing.T) {
@@ -473,8 +599,8 @@ func TestRepeatedSetsCannotAliasDifferentPayloads(t *testing.T) {
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("repeated sets status = %d", response.Code)
 			}
-			if runtime.reads.Load() != 0 || fixture.cache.Stats().Entries != 0 || fixture.coalescer.Stats().Flights != 0 {
-				t.Fatalf("repeated sets touched serving state: reads %d, entries %d", runtime.reads.Load(), fixture.cache.Stats().Entries)
+			if runtime.reads.Load() != 0 || fixture.cachedResponseCount(runtime) != 0 || fixture.coalescer.Stats().Flights != 0 {
+				t.Fatalf("repeated sets touched serving state: reads %d, entries %d", runtime.reads.Load(), fixture.cachedResponseCount(runtime))
 			}
 		})
 	}
@@ -483,9 +609,23 @@ func TestRepeatedSetsCannotAliasDifferentPayloads(t *testing.T) {
 	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
 	response := httptest.NewRecorder()
 	fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1&sets=a,b", "sdk-a"))
-	if response.Code != http.StatusOK || runtime.reads.Load() != 1 || fixture.cache.Stats().Entries != 1 {
-		t.Fatalf("single effective selection response = %d, reads %d, entries %d", response.Code, runtime.reads.Load(), fixture.cache.Stats().Entries)
+	if response.Code != http.StatusOK || runtime.reads.Load() != 1 || fixture.cachedResponseCount(runtime) != 1 {
+		t.Fatalf("single effective selection response = %d, reads %d, entries %d", response.Code, runtime.reads.Load(), fixture.cachedResponseCount(runtime))
 	}
+}
+
+func TestMySegmentsStorageErrorWritesOnlyErrorResponse(t *testing.T) {
+	runtime := newSplitCellRuntime("cell-a", 1)
+	segments := &psmocks.ProxySegmentStorageMock{}
+	segments.On("SegmentsFor", "user").Return([]string(nil), errors.New("forced segment lookup failure")).Once()
+	runtime.deps.SegmentStorage = segments
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	response := httptest.NewRecorder()
+	fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/mySegments/user", "sdk-a"))
+	if response.Code != http.StatusInternalServerError || response.Body.String() != "{}" {
+		t.Fatalf("segment lookup error response = %d, body %q; want only the empty 500 object", response.Code, response.Body.String())
+	}
+	segments.AssertExpectations(t)
 }
 
 func TestSDKHandlersDoNotLogCredentials(t *testing.T) {
@@ -540,141 +680,8 @@ func TestGzipQualityFailuresDoNotShareIdentityState(t *testing.T) {
 	if response.Code != http.StatusOK || runtime.reads.Load() != 2 {
 		t.Fatalf("zero-quality passthrough status = %d, reads %d", response.Code, runtime.reads.Load())
 	}
-	if fixture.cache.Stats().Entries != 1 {
-		t.Fatalf("invalid or zero-quality encoding changed identity cache entries: %d", fixture.cache.Stats().Entries)
-	}
-}
-
-func TestChargedInsertionRefusalKeepsPinnedResponseServable(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		interfere func(*testing.T, *caching.GenerationCache, caching.GenerationKey, caching.GenerationResponse)
-	}{
-		{
-			name: "newer fence",
-			interfere: func(t *testing.T, cache *caching.GenerationCache, key caching.GenerationKey, _ caching.GenerationResponse) {
-				next := key.GenerationIdentity
-				next.Generation++
-				require.True(t, cache.Publish(next))
-			},
-		},
-		{
-			name: "reserved capacity becomes unfeasible",
-			interfere: func(t *testing.T, cache *caching.GenerationCache, key caching.GenerationKey, response caching.GenerationResponse) {
-				other := key
-				other.Cell = "cell-b"
-				other.Incarnation = "cell-b-inc"
-				otherResponse := response
-				otherResponse.Key = other
-				require.Equal(t, caching.RetainedGenerationResponseSize(response), caching.RetainedGenerationResponseSize(otherResponse))
-				require.True(t, cache.Publish(other.GenerationIdentity))
-				pending, err := cache.BeginInsert(other)
-				require.NoError(t, err)
-				require.True(t, pending.Commit(otherResponse))
-				_, ok := cache.Get(other)
-				require.True(t, ok)
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			runtime := newSplitCellRuntime("cell-a", 1)
-			key := caching.GenerationKey{
-				GenerationIdentity: runtime.identity,
-				Route:              "/api/splitChanges",
-				Path:               "/api/splitChanges",
-				Query:              "since=-1",
-				Representation:     "flags",
-				Encoding:           "identity",
-			}
-			response := caching.GenerationResponse{
-				Key:          key,
-				UpperCursors: runtime.cursors,
-				StatusCode:   http.StatusOK,
-				Header:       http.Header{"Content-Type": {"application/json"}},
-				Body:         []byte(`{"splits":[]}`),
-				Successful:   true,
-				Equivalent:   true,
-				Published:    true,
-			}
-			size := caching.RetainedGenerationResponseSize(response)
-			cache, err := caching.NewGenerationCache(caching.GenerationCacheLimits{
-				MaxBytes: size, MaxCellBytes: size, ReservedCellBytes: size, MaxEntries: 4,
-			})
-			require.NoError(t, err)
-			require.True(t, cache.Publish(key.GenerationIdentity))
-			admission, err := middleware.NewCellAdmission(middleware.CellAdmissionLimits{Requests: 1, Bytes: size})
-			require.NoError(t, err)
-			registry, err := middleware.NewCredentialRegistry([]proxyconf.CredentialBinding{
-				{Credential: "sdk-a", CellReference: "cell-a", Scopes: []string{proxyconf.ScopeSDK}},
-			}, nil)
-			require.NoError(t, err)
-			resolver := middleware.NewRequestResolver(registry, func(reference string) (any, bool) {
-				return runtime, reference == "cell-a"
-			})
-
-			started := make(chan struct{})
-			release := make(chan struct{})
-			var retained bool
-			var insertErr error
-			var chargedAfterInsert int64
-			router := gin.New()
-			api := router.Group("/api")
-			api.Use(resolver.ResolveCredentials(proxyconf.ScopeSDK))
-			api.Use(resolver.BindResolvedCell())
-			api.Use(admission.Middleware())
-			api.Use(PinResolvedGeneration())
-			api.GET("/splitChanges", func(ctx *gin.Context) {
-				permit, ok := middleware.CellPermitFromContext(ctx)
-				require.True(t, ok)
-				pin, ok := GenerationPinFromContext(ctx)
-				require.True(t, ok)
-				retained, insertErr = insertGenerationResponseCharged(pin, cache, key, response, func(size int64) error {
-					if err := permit.Charge(size); err != nil {
-						return err
-					}
-					close(started)
-					<-release
-					return nil
-				}, permit.Rollback)
-				_, chargedAfterInsert = admission.Usage("cell-a")
-				if insertErr != nil {
-					serveGenerationError(ctx, insertErr)
-					return
-				}
-				finishGenerationWrite(ctx, response, size)
-			})
-
-			recorder := httptest.NewRecorder()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				router.ServeHTTP(recorder, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
-			}()
-			select {
-			case <-started:
-			case <-time.After(2 * time.Second):
-				t.Fatal("retained admission charge did not start")
-			}
-			tc.interfere(t, cache, key, response)
-			close(release)
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				t.Fatal("charged insertion refusal did not finish")
-			}
-			require.NoError(t, insertErr)
-			require.False(t, retained)
-			if chargedAfterInsert != 0 {
-				t.Errorf("refused insertion retained an orphan admission charge of %d bytes", chargedAfterInsert)
-			}
-			require.Equal(t, http.StatusOK, recorder.Code)
-			require.Equal(t, response.Body, recorder.Body.Bytes())
-			_, ok := cache.Get(key)
-			require.False(t, ok)
-			requests, bytes := admission.Usage("cell-a")
-			require.Zero(t, requests)
-			require.Zero(t, bytes)
-		})
+	if fixture.cachedResponseCount(runtime) != 1 {
+		t.Fatalf("invalid or zero-quality encoding changed identity cache entries: %d", fixture.cachedResponseCount(runtime))
 	}
 }
 
@@ -746,8 +753,8 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		request.Header.Set("Accept-Encoding", "gzip;q=0")
 		response := httptest.NewRecorder()
 		fixture.router.ServeHTTP(response, request)
-		if response.Code != http.StatusOK || runtime.reads.Load() != 1 || fixture.cache.Stats().Entries != 0 {
-			t.Fatalf("uncached response = %d, reads %d, entries %d", response.Code, runtime.reads.Load(), fixture.cache.Stats().Entries)
+		if response.Code != http.StatusOK || runtime.reads.Load() != 1 || fixture.cachedResponseCount(runtime) != 0 {
+			t.Fatalf("uncached response = %d, reads %d, entries %d", response.Code, runtime.reads.Load(), fixture.cachedResponseCount(runtime))
 		}
 		events, _ := fixture.observer.snapshot()
 		if strings.Join(events, ",") != "admission,pin,handler" {
@@ -775,16 +782,15 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
 			t.Fatalf("uncached over-limit response = %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
 		}
-		if runtime.reads.Load() != 1 || runtime.insertionCount() != 0 {
-			t.Fatalf("uncached over-limit reads/insertions = %d/%d", runtime.reads.Load(), runtime.insertionCount())
+		if runtime.reads.Load() != 1 || fixture.cachedResponseCount(runtime) != 0 {
+			t.Fatalf("uncached over-limit reads/insertions = %d/%d", runtime.reads.Load(), fixture.cachedResponseCount(runtime))
 		}
 		pins, releases, _ := runtime.counts()
 		if pins != 1 || releases != 1 {
 			t.Fatalf("uncached over-limit pins/releases = %d/%d", pins, releases)
 		}
-		stats := fixture.cache.Stats()
-		if stats.Entries != 0 || stats.Pending != 0 || stats.Bytes != 0 || fixture.coalescer.Stats().Flights != 0 {
-			t.Fatalf("uncached over-limit retained cache/flight state: %#v, flights %d", stats, fixture.coalescer.Stats().Flights)
+		if fixture.coalescer.Stats().Flights != 0 {
+			t.Fatalf("uncached over-limit leaked flight: %#v", fixture.coalescer.Stats())
 		}
 		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 			t.Fatalf("uncached over-limit leaked admission: %d requests, %d bytes", requests, bytes)
@@ -808,8 +814,8 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		identityFixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": identityRuntime}, 1, int64(identity.Body.Len()), logging.NewLogger(nil))
 		identityLimited := httptest.NewRecorder()
 		identityFixture.router.ServeHTTP(identityLimited, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
-		if identityLimited.Code != http.StatusServiceUnavailable || identityLimited.Body.Len() != 0 || identityFixture.cache.Stats().Entries != 0 {
-			t.Errorf("identity allocation refusal retained or served data: %d, body %d, entries %d", identityLimited.Code, identityLimited.Body.Len(), identityFixture.cache.Stats().Entries)
+		if identityLimited.Code != http.StatusServiceUnavailable || identityLimited.Body.Len() != 0 || identityFixture.cachedResponseCount(identityRuntime) != 0 {
+			t.Errorf("identity allocation refusal retained or served data: %d, body %d, entries %d", identityLimited.Code, identityLimited.Body.Len(), identityFixture.cachedResponseCount(identityRuntime))
 		}
 		if requests, bytes := identityFixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 			t.Fatalf("identity allocation refusal leaked admission: %d/%d", requests, bytes)
@@ -822,13 +828,8 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		limitedRequest := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
 		limitedRequest.Header.Set("Accept-Encoding", "gzip")
 		gzipFixture.router.ServeHTTP(gzipLimited, limitedRequest)
-		if gzipLimited.Code != http.StatusServiceUnavailable || gzipLimited.Body.Len() != 0 || gzipFixture.cache.Stats().Entries != 0 {
-			t.Errorf("gzip allocation refusal retained or served data: %d, body %d, entries %d", gzipLimited.Code, gzipLimited.Body.Len(), gzipFixture.cache.Stats().Entries)
-		}
-		charges := gzipRuntime.insertionCharges()
-		wantConstructionCharge := int64(identity.Body.Len() + compressed.Body.Len())
-		if len(charges) != 1 || charges[0] != wantConstructionCharge {
-			t.Errorf("gzip reached retained cloning with charges %v, want exactly %d raw plus compressed bytes", charges, wantConstructionCharge)
+		if gzipLimited.Code != http.StatusServiceUnavailable || gzipLimited.Body.Len() != 0 || gzipFixture.cachedResponseCount(gzipRuntime) != 0 {
+			t.Errorf("gzip allocation refusal retained or served data: %d, body %d, entries %d", gzipLimited.Code, gzipLimited.Body.Len(), gzipFixture.cachedResponseCount(gzipRuntime))
 		}
 		if requests, bytes := gzipFixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 			t.Fatalf("gzip allocation refusal leaked admission: %d/%d", requests, bytes)
@@ -840,8 +841,8 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		tightRequest := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
 		tightRequest.Header.Set("Accept-Encoding", "gzip")
 		tightFixture.router.ServeHTTP(tightResponse, tightRequest)
-		if tightResponse.Code != http.StatusServiceUnavailable || tightRuntime.insertionCount() != 0 || tightFixture.cache.Stats().Entries != 0 {
-			t.Errorf("gzip output was allocated before its charge: status %d, insertions %d, entries %d", tightResponse.Code, tightRuntime.insertionCount(), tightFixture.cache.Stats().Entries)
+		if tightResponse.Code != http.StatusServiceUnavailable || tightFixture.cachedResponseCount(tightRuntime) != 0 {
+			t.Errorf("gzip output was allocated before its charge: status %d, entries %d", tightResponse.Code, tightFixture.cachedResponseCount(tightRuntime))
 		}
 		if requests, bytes := tightFixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 			t.Fatalf("tight gzip refusal leaked admission: %d/%d", requests, bytes)
@@ -851,7 +852,7 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		if len(keys) != 2 {
 			t.Fatalf("encoding fixture observed %d keys", len(keys))
 		}
-		retained, ok := fixture.cache.Get(keys[1])
+		retained, ok := runtime.responsesForGeneration(keys[1].Generation).Get(keys[1])
 		if !ok {
 			t.Fatal("gzip encoding fixture was not retained")
 		}
@@ -862,8 +863,8 @@ func testServingAdmissionByteAndUncachedOrdering(t *testing.T) {
 		feasibleRequest := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
 		feasibleRequest.Header.Set("Accept-Encoding", "gzip")
 		feasibleFixture.router.ServeHTTP(feasibleResponse, feasibleRequest)
-		if feasibleResponse.Code != http.StatusOK || feasibleFixture.cache.Stats().Entries != 1 {
-			t.Fatalf("exact allocation charges rejected a feasible response: %d, entries %d", feasibleResponse.Code, feasibleFixture.cache.Stats().Entries)
+		if feasibleResponse.Code != http.StatusOK || feasibleFixture.cachedResponseCount(feasibleRuntime) != 1 {
+			t.Fatalf("exact allocation charges rejected a feasible response: %d, entries %d", feasibleResponse.Code, feasibleFixture.cachedResponseCount(feasibleRuntime))
 		}
 		if requests, bytes := feasibleFixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 			t.Fatalf("feasible gzip response leaked admission: %d/%d", requests, bytes)
@@ -882,6 +883,219 @@ func assertPinIdentitySequence(t *testing.T, runtime *testCellRuntime, want cach
 			t.Fatalf("pin identity %d changed after recovery: %#v, want %#v", index, identity, want)
 		}
 	}
+}
+
+func measuredIdentityGenerationResponseSize(t *testing.T) int64 {
+	t.Helper()
+	runtime := newSplitCellRuntime("cell-a", 1)
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	response := httptest.NewRecorder()
+	fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+	require.Equal(t, http.StatusOK, response.Code)
+	_, keys := fixture.observer.snapshot()
+	require.Len(t, keys, 1)
+	retained, ok := runtime.responsesForGeneration(keys[0].Generation).Get(keys[0])
+	require.True(t, ok)
+	return caching.RetainedGenerationResponseSize(retained)
+}
+
+type channelBlockingWriter struct {
+	*httptest.ResponseRecorder
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (w *channelBlockingWriter) Write(body []byte) (int, error) {
+	w.once.Do(func() {
+		w.started <- struct{}{}
+		<-w.release
+	})
+	return w.ResponseRecorder.Write(body)
+}
+
+type generationRouteResult struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func TestChargedCacheAndFlightResponses(t *testing.T) {
+	responseSize := measuredIdentityGenerationResponseSize(t)
+
+	t.Run("coalesced waiter charges one returned clone", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, 4*responseSize, logging.NewLogger(nil))
+		storageStarted := make(chan struct{})
+		releaseStorage := make(chan struct{})
+		runtime.onRead = func() {
+			close(storageStarted)
+			<-releaseStorage
+		}
+		leaderWriteStarted := make(chan struct{}, 1)
+		releaseLeaderWrite := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockLeader := func() { releaseOnce.Do(func() { close(releaseLeaderWrite) }) }
+		defer unblockLeader()
+		results := make(chan generationRouteResult, 2)
+		go func() {
+			writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: leaderWriteStarted, release: releaseLeaderWrite}
+			fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+		}()
+		select {
+		case <-storageStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not reach its storage read")
+		}
+		go func() {
+			writer := httptest.NewRecorder()
+			fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+		}()
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		close(releaseStorage)
+		select {
+		case <-leaderWriteStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not reach its charged final write")
+		}
+		var waiter generationRouteResult
+		select {
+		case waiter = <-results:
+		case <-time.After(2 * time.Second):
+			t.Fatal("coalesced waiter did not finish while leader write was blocked")
+		}
+		if waiter.status != http.StatusOK || waiter.body == "" {
+			unblockLeader()
+			<-results
+			t.Fatalf("coalesced waiter = %d, body %q; one returned clone should fit", waiter.status, waiter.body)
+		}
+		unblockLeader()
+		leader := <-results
+		if leader.status != http.StatusOK || leader.body == "" {
+			t.Fatalf("coalesced leader = %d, body %q", leader.status, leader.body)
+		}
+		if runtime.reads.Load() != 1 || fixture.cachedResponseCount(runtime) != 1 {
+			t.Fatalf("coalesced responses read/retained unexpected state: reads %d, entries %d", runtime.reads.Load(), fixture.cachedResponseCount(runtime))
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+			t.Fatalf("coalesced responses leaked admission: %d/%d", requests, bytes)
+		}
+		if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("coalesced responses leaked flights: %#v", stats)
+		}
+	})
+
+	t.Run("uncacheable response is charged its retained size exactly once", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, 4*responseSize, logging.NewLogger(nil))
+		writeStarted := make(chan struct{}, 1)
+		releaseWrite := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+		defer unblock()
+		results := make(chan generationRouteResult, 1)
+		go func() {
+			writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: writeStarted, release: releaseWrite}
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+			request.Header.Set("Accept-Encoding", "gzip;q=0")
+			fixture.router.ServeHTTP(writer, request)
+			results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+		}()
+		select {
+		case <-writeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("uncacheable response did not reach its final write")
+		}
+		_, charged := fixture.admission.Usage("cell-a")
+		unblock()
+		result := <-results
+		if result.status != http.StatusOK || result.body == "" {
+			t.Fatalf("uncacheable response = %d, body %q", result.status, result.body)
+		}
+		if charged != responseSize {
+			t.Fatalf("uncacheable response held %d bytes at final write, want its retained size %d once", charged, responseSize)
+		}
+		if fixture.cachedResponseCount(runtime) != 0 {
+			t.Fatalf("uncacheable response was retained: %d entries", fixture.cachedResponseCount(runtime))
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+			t.Fatalf("uncacheable response leaked admission: %d/%d", requests, bytes)
+		}
+	})
+
+	t.Run("concurrent warm cache responses respect exact byte capacity", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 4, 3*responseSize, logging.NewLogger(nil))
+		warm := httptest.NewRecorder()
+		fixture.router.ServeHTTP(warm, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if warm.Code != http.StatusOK || warm.Body.Len() == 0 || runtime.reads.Load() != 1 {
+			t.Fatalf("warm response = %d, body %d, reads %d", warm.Code, warm.Body.Len(), runtime.reads.Load())
+		}
+
+		const requestCount = 4
+		writeStarted := make(chan struct{}, requestCount)
+		releaseWrites := make(chan struct{})
+		results := make(chan generationRouteResult, requestCount)
+		var wg sync.WaitGroup
+		wg.Add(requestCount)
+		for i := 0; i < requestCount; i++ {
+			go func() {
+				defer wg.Done()
+				writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: writeStarted, release: releaseWrites}
+				fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+				results <- generationRouteResult{status: writer.Code, header: writer.Header().Clone(), body: writer.Body.String()}
+			}()
+		}
+		for i := 0; i < requestCount-1; i++ {
+			select {
+			case <-writeStarted:
+			case <-time.After(2 * time.Second):
+				close(releaseWrites)
+				t.Fatal("feasible warm-cache responses did not reach their writes")
+			}
+		}
+		var overloaded generationRouteResult
+		select {
+		case overloaded = <-results:
+		case <-time.After(2 * time.Second):
+			close(releaseWrites)
+			t.Fatal("over-limit warm-cache response did not finish")
+		}
+		if overloaded.status != http.StatusServiceUnavailable || overloaded.header.Get("Retry-After") != "1" || overloaded.body != "" {
+			close(releaseWrites)
+			t.Fatalf("warm-cache overload = %d, Retry-After %q, body %q", overloaded.status, overloaded.header.Get("Retry-After"), overloaded.body)
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != requestCount-1 || bytes != (requestCount-1)*responseSize {
+			close(releaseWrites)
+			t.Fatalf("blocked warm-cache admission = %d requests/%d bytes, want %d/%d", requests, bytes, requestCount-1, (requestCount-1)*responseSize)
+		}
+		close(releaseWrites)
+		for i := 0; i < requestCount-1; i++ {
+			result := <-results
+			if result.status != http.StatusOK || result.body == "" {
+				t.Fatalf("feasible warm-cache response = %d, body %q", result.status, result.body)
+			}
+		}
+		wg.Wait()
+		if runtime.reads.Load() != 1 {
+			t.Fatalf("warm-cache requests repeated storage reads: %d", runtime.reads.Load())
+		}
+		if fixture.cachedResponseCount(runtime) != 1 {
+			t.Fatalf("warm-cache requests changed cached response count: %d", fixture.cachedResponseCount(runtime))
+		}
+		if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("warm-cache requests leaked flights: %#v", stats)
+		}
+		if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
+			t.Fatalf("warm-cache requests leaked admission: %d/%d", requests, bytes)
+		}
+		pins, releases, _ := runtime.counts()
+		if pins != requestCount+1 || releases != requestCount+1 {
+			t.Fatalf("warm-cache pin cleanup = %d/%d, want %d", pins, releases, requestCount+1)
+		}
+	})
 }
 
 func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {
@@ -906,7 +1120,7 @@ func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {
 	permitB.Release()
 	permitB2.Release()
 	var wg sync.WaitGroup
-	errors := make(chan int, 4)
+	statuses := make(chan int, 4)
 	for i := 0; i < 4; i++ {
 		credential := "sdk-a"
 		if i%2 == 1 {
@@ -918,13 +1132,13 @@ func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {
 			response := httptest.NewRecorder()
 			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", credential))
 			if response.Code != http.StatusOK {
-				errors <- response.Code
+				statuses <- response.Code
 			}
 		}()
 	}
 	wg.Wait()
-	close(errors)
-	for status := range errors {
+	close(statuses)
+	for status := range statuses {
 		t.Errorf("request after stress removal status = %d", status)
 	}
 	for _, cell := range []string{"cell-a", "cell-b"} {
@@ -987,8 +1201,8 @@ func testOverloadPanicAndCancellationPromotion(t *testing.T) {
 			}
 		}
 		events, keys := fixture.observer.snapshot()
-		if ok != 2 || failed != 1 || runtime.reads.Load() != 2 || runtime.insertionCount() != 1 || fixture.cache.Stats().Entries != 1 {
-			t.Fatalf("panic promotion ok/failed/reads/inserts/entries = %d/%d/%d/%d/%d, events %v, keys %#v", ok, failed, runtime.reads.Load(), runtime.insertionCount(), fixture.cache.Stats().Entries, events, keys)
+		if ok != 2 || failed != 1 || runtime.reads.Load() != 2 || fixture.cachedResponseCount(runtime) != 1 {
+			t.Fatalf("panic promotion ok/failed/reads/inserts/entries = %d/%d/%d/%d/%d, events %v, keys %#v", ok, failed, runtime.reads.Load(), fixture.cachedResponseCount(runtime), fixture.cachedResponseCount(runtime), events, keys)
 		}
 		pins, releases, _ := runtime.counts()
 		if pins != 3 || releases != 3 {
@@ -1043,8 +1257,8 @@ func testOverloadPanicAndCancellationPromotion(t *testing.T) {
 			}
 		}
 		events, keys := fixture.observer.snapshot()
-		if runtime.reads.Load() != 2 || runtime.insertionCount() != 1 || fixture.cache.Stats().Entries != 1 {
-			t.Fatalf("cancellation promotion reads/inserts/entries = %d/%d/%d, events %v, keys %#v", runtime.reads.Load(), runtime.insertionCount(), fixture.cache.Stats().Entries, events, keys)
+		if runtime.reads.Load() != 2 || fixture.cachedResponseCount(runtime) != 1 {
+			t.Fatalf("cancellation promotion reads/inserts/entries = %d/%d/%d, events %v, keys %#v", runtime.reads.Load(), fixture.cachedResponseCount(runtime), fixture.cachedResponseCount(runtime), events, keys)
 		}
 		pins, releases, _ := runtime.counts()
 		if pins != 3 || releases != 3 {
@@ -1106,8 +1320,8 @@ func TestRequestCancellationReleasesAdmissionAndPins(t *testing.T) {
 	}
 	_, releases, _ := runtimeA.counts()
 	requests, _ := fixture.admission.Usage("cell-a")
-	if releases != 0 || requests != 1 {
-		t.Fatalf("pin or permit released before cancellation: releases %d, admissions %d", releases, requests)
+	if releases != 1 || requests != 1 {
+		t.Fatalf("blocked write pin/permit state: releases %d, admissions %d", releases, requests)
 	}
 	next := runtimeA.identitySnapshot()
 	next.Generation++
@@ -1190,8 +1404,8 @@ func testFlushCancellationBoundsPinAge(t *testing.T) {
 	}
 	_, releases, _ := runtime.counts()
 	requests, _ := fixture.admission.Usage("cell-a")
-	if releases != 0 || requests != 1 {
-		t.Fatalf("flush released pin or permit early: releases %d, admissions %d", releases, requests)
+	if releases != 1 || requests != 1 {
+		t.Fatalf("blocked flush pin/permit state: releases %d, admissions %d", releases, requests)
 	}
 	next := runtime.identitySnapshot()
 	next.Generation++
@@ -1233,4 +1447,193 @@ func testFlushCancellationBoundsPinAge(t *testing.T) {
 	if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
 		t.Fatalf("flush cancellation leaked flights: %#v", stats)
 	}
+}
+
+type upstreamFetcherFunc func(*service.FlagRequestParams) (dtos.FFResponse, error)
+
+func (f upstreamFetcherFunc) Fetch(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+	return f(params)
+}
+
+func (f upstreamFetcherFunc) IsProxy() bool { return false }
+
+type testUpstreamResponse struct {
+	ffSince int64
+	ffTill  int64
+	rbSince int64
+	rbTill  int64
+}
+
+func (r testUpstreamResponse) NeedsAnotherFetch() bool { return false }
+func (r testUpstreamResponse) RuleBasedSegments() []dtos.RuleBasedSegmentDTO {
+	return []dtos.RuleBasedSegmentDTO{}
+}
+func (r testUpstreamResponse) FeatureFlags() []dtos.SplitDTO { return []dtos.SplitDTO{} }
+func (r testUpstreamResponse) FFTill() int64                 { return r.ffTill }
+func (r testUpstreamResponse) RBTill() int64                 { return r.rbTill }
+func (r testUpstreamResponse) FFSince() int64                { return r.ffSince }
+func (r testUpstreamResponse) RBSince() int64                { return r.rbSince }
+
+func decodeRuleChanges(t *testing.T, response *httptest.ResponseRecorder) dtos.RuleChangesDTO {
+	t.Helper()
+	var changes dtos.RuleChangesDTO
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &changes))
+	return changes
+}
+
+func TestOldSinceRoutesUpstreamWithoutCaching(t *testing.T) {
+	t.Run("feature_flags", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		splits.On("ChangesSince", int64(5), []string(nil)).Return(&dtos.SplitChangesDTO{}, storage.ErrSinceParamTooOld).Twice()
+		var calls atomic.Int32
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			calls.Add(1)
+			if params.ChangeNumber() != 5 {
+				t.Errorf("upstream feature-flag cursor = %d, want 5", params.ChangeNumber())
+			}
+			return testUpstreamResponse{ffSince: 5, ffTill: 105, rbSince: -1, rbTill: 1}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		for i := 0; i < 2; i++ {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			changes := decodeRuleChanges(t, response)
+			require.Equal(t, int64(105), changes.FeatureFlags.Till)
+		}
+		require.Equal(t, int32(2), calls.Load(), "upstream old-since response was retained")
+		splits.AssertNumberOfCalls(t, "ChangesSince", 2)
+	})
+
+	t.Run("rule_based_segments", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		ruleBased := runtime.deps.RuleBasedSegmentStorage.(*psmocks.MockProxyRuleBasedSegmentStorage)
+		ruleBased.On("ChangesSince", int64(7)).Return(&dtos.RuleBasedSegmentsDTO{}, storage.ErrSinceParamTooOld).Twice()
+		var calls atomic.Int32
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			calls.Add(1)
+			if params.ChangeNumberRB() != 7 {
+				t.Errorf("upstream rule-based cursor = %d, want 7", params.ChangeNumberRB())
+			}
+			return testUpstreamResponse{ffSince: -1, ffTill: 1, rbSince: 7, rbTill: 107}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+		for i := 0; i < 2; i++ {
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1&rbSince=7&s=1.3", "sdk-a"))
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			changes := decodeRuleChanges(t, response)
+			require.Equal(t, int64(107), changes.RuleBasedSegments.Till)
+		}
+		require.Equal(t, int32(2), calls.Load(), "upstream old-since response was retained")
+		ruleBased.AssertNumberOfCalls(t, "ChangesSince", 2)
+	})
+
+	t.Run("identical_requests", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		splits.On("ChangesSince", int64(5), []string(nil)).Return(&dtos.SplitChangesDTO{}, storage.ErrSinceParamTooOld).Twice()
+		var calls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var startOnce sync.Once
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			calls.Add(1)
+			startOnce.Do(func() { close(started) })
+			<-release
+			return testUpstreamResponse{ffSince: 5, ffTill: 105, rbSince: -1, rbTill: 1}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 2)
+		responses := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		t.Cleanup(func() { unblock(); wg.Wait() })
+		go func() {
+			defer wg.Done()
+			fixture.router.ServeHTTP(responses[0], cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("old-since request did not reach upstream")
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fixture.router.ServeHTTP(responses[1], cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+		}()
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		unblock()
+		wg.Wait()
+		for _, response := range responses {
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			require.Equal(t, int64(105), decodeRuleChanges(t, response).FeatureFlags.Till)
+		}
+		require.Equal(t, int32(1), calls.Load(), "identical old-since requests did not coalesce")
+		third := httptest.NewRecorder()
+		fixture.router.ServeHTTP(third, cellRequest(http.MethodGet, "/api/splitChanges?since=5&rbSince=-1&s=1.3", "sdk-a"))
+		require.Equal(t, http.StatusOK, third.Code, third.Body.String())
+		require.Equal(t, int32(2), calls.Load(), "coalesced upstream response was retained")
+	})
+
+	t.Run("different_cursors", func(t *testing.T) {
+		runtime := newSplitCellRuntime("cell-a", 1)
+		splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+		for _, since := range []int64{5, 6} {
+			splits.On("ChangesSince", since, []string(nil)).Return(&dtos.SplitChangesDTO{}, storage.ErrSinceParamTooOld).Once()
+		}
+		var calls atomic.Int32
+		bothStarted := make(chan struct{})
+		var once sync.Once
+		runtime.deps.Fetcher = upstreamFetcherFunc(func(params *service.FlagRequestParams) (dtos.FFResponse, error) {
+			if calls.Add(1) == 2 {
+				once.Do(func() { close(bothStarted) })
+			}
+			select {
+			case <-bothStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("different cursors were incorrectly coalesced")
+			}
+			since := params.ChangeNumber()
+			return testUpstreamResponse{ffSince: since, ffTill: 100 + since, rbSince: -1, rbTill: 1}, nil
+		})
+		fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 2)
+		responses := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i, since := range []int64{5, 6} {
+			go func(i int, since int64) {
+				defer wg.Done()
+				path := fmt.Sprintf("/api/splitChanges?since=%d&rbSince=-1&s=1.3", since)
+				fixture.router.ServeHTTP(responses[i], cellRequest(http.MethodGet, path, "sdk-a"))
+			}(i, since)
+		}
+		wg.Wait()
+		require.Equal(t, int32(2), calls.Load())
+		for i, wantTill := range []int64{105, 106} {
+			require.Equal(t, http.StatusOK, responses[i].Code, responses[i].Body.String())
+			require.Equal(t, wantTill, decodeRuleChanges(t, responses[i]).FeatureFlags.Till)
+		}
+	})
+}
+
+func TestSDKHandlersDoNotLogUserKey(t *testing.T) {
+	const userKey = "raw-user-key-that-must-not-be-logged"
+	runtime := newSplitCellRuntime("cell-a", 1)
+	segments := &psmocks.ProxySegmentStorageMock{}
+	segments.On("SegmentsFor", userKey).Return([]string(nil), errors.New("forced segment lookup failure")).Twice()
+	runtime.deps.SegmentStorage = segments
+	logger := &recordingLogger{}
+	fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
+	for _, path := range []string{"/api/mySegments/" + userKey, "/api/memberships/" + userKey} {
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, path, "sdk-a"))
+		require.Equal(t, http.StatusInternalServerError, response.Code)
+	}
+	require.True(t, logger.contains("forced segment lookup failure"), "underlying error was not logged")
+	require.False(t, logger.contains(userKey), "raw user key reached the log sink")
+	segments.AssertExpectations(t)
 }

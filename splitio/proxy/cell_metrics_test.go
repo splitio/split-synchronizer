@@ -29,7 +29,7 @@ func TestCellMetricsBoundedLabelsAndCounters(t *testing.T) {
 
 	t.Run("real transitions have exact bounded counters", func(t *testing.T) {
 		metrics := newMetrics(t)
-		for _, err := range []error{nil, ErrGenerationDeferred, fmt.Errorf("reserve: %w", ErrResourceExhausted), ErrCandidateInFlight, context.Canceled, errors.New("refresh rejected")} {
+		for _, err := range []error{nil, ErrGenerationDeferred, ErrCandidateInFlight, context.Canceled, errors.New("refresh rejected")} {
 			if !metrics.RecordRefreshTransition("cell-a", err) {
 				t.Fatalf("record refresh %v", err)
 			}
@@ -87,7 +87,7 @@ func TestCellMetricsBoundedLabelsAndCounters(t *testing.T) {
 		}
 
 		want := CellMetricsSnapshot{
-			Refresh:          RefreshMetrics{Succeeded: 1, Rejected: 1, Deferred: 3, GenerationCapDeferred: 1},
+			Refresh:          RefreshMetrics{Succeeded: 1, Rejected: 1, Deferred: 2, GenerationCapDeferred: 1},
 			Admission:        AdmissionMetrics{Admitted: 1, Rejected: 1, Deferred: 2},
 			Health:           HealthMetrics{Healthy: 1, Unhealthy: 1},
 			Cursor:           1234,
@@ -162,4 +162,70 @@ func TestCellMetricsBoundedLabelsAndCounters(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCellMetricsGlobalSnapshotTimeoutSubset(t *testing.T) {
+	metrics := &CellMetrics{}
+	start := make(chan struct{})
+	done := make(chan struct{})
+	violations := make(chan GlobalMetricsSnapshot, 1)
+	const readerCount = 4
+	readerDone := make([]<-chan struct{}, readerCount)
+	var stopOnce sync.Once
+	stopReaders := func() {
+		stopOnce.Do(func() { close(done) })
+	}
+	joinReaders := func() bool {
+		joined := true
+		for _, completed := range readerDone {
+			select {
+			case <-completed:
+			case <-time.After(2 * time.Second):
+				joined = false
+			}
+		}
+		return joined
+	}
+	for reader := 0; reader < readerCount; reader++ {
+		completed := make(chan struct{})
+		readerDone[reader] = completed
+		go func() {
+			defer close(completed)
+			<-start
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					snapshot := metrics.GlobalSnapshot()
+					if snapshot.PreAuthTimeouts > snapshot.PreAuthDrops {
+						select {
+						case violations <- snapshot:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+	t.Cleanup(func() {
+		stopReaders()
+		if !joinReaders() {
+			t.Error("global snapshot readers did not finish during cleanup")
+		}
+	})
+	close(start)
+	for update := 0; update < 100000; update++ {
+		metrics.RecordPreAuthDrop(context.DeadlineExceeded)
+	}
+	stopReaders()
+	if !joinReaders() {
+		t.Fatal("global snapshot readers did not finish")
+	}
+	select {
+	case snapshot := <-violations:
+		t.Fatalf("timeout count exceeded drop count: %+v", snapshot)
+	default:
+	}
 }

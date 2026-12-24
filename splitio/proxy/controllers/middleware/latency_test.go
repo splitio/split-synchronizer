@@ -87,13 +87,14 @@ func TestCellTelemetryMiddlewareAttributesOnlyResolvedCell(t *testing.T) {
 		downstreamStatus int
 		wantCell         string
 		wantStatus       int
+		wantHTTP         int
 	}{
-		{name: "resolved cell", path: "/api/splitChanges", credential: credentialA, scope: "sdk", bindCell: true, downstreamStatus: http.StatusOK, wantCell: cellA, wantStatus: http.StatusOK},
-		{name: "peer cell", path: "/api/splitChanges", credential: credentialB, scope: "sdk", bindCell: true, downstreamStatus: http.StatusOK, wantCell: cellB, wantStatus: http.StatusOK},
-		{name: "post resolution rejection", path: "/api/splitChanges", credential: credentialA, scope: "sdk", bindCell: true, downstreamStatus: http.StatusServiceUnavailable, wantCell: cellA, wantStatus: http.StatusServiceUnavailable},
-		{name: "pre auth rejection", path: "/api/splitChanges", credential: "not-a-configured-credential", scope: "sdk", bindCell: true, downstreamStatus: http.StatusOK},
-		{name: "forbidden rejection", path: "/api/splitChanges", credential: credentialA, scope: "admin", bindCell: true, downstreamStatus: http.StatusOK},
-		{name: "unknown route", path: "/api/not-a-route", credential: credentialA},
+		{name: "resolved cell", path: "/api/splitChanges", credential: credentialA, scope: "sdk", bindCell: true, downstreamStatus: http.StatusOK, wantCell: cellA, wantStatus: http.StatusOK, wantHTTP: http.StatusOK},
+		{name: "peer cell", path: "/api/splitChanges", credential: credentialB, scope: "sdk", bindCell: true, downstreamStatus: http.StatusOK, wantCell: cellB, wantStatus: http.StatusOK, wantHTTP: http.StatusOK},
+		{name: "post resolution rejection", path: "/api/splitChanges", credential: credentialA, scope: "sdk", bindCell: true, downstreamStatus: http.StatusServiceUnavailable, wantCell: cellA, wantStatus: http.StatusServiceUnavailable, wantHTTP: http.StatusServiceUnavailable},
+		{name: "pre auth rejection", path: "/api/splitChanges", credential: "not-a-configured-credential", scope: "sdk", bindCell: true, downstreamStatus: http.StatusOK, wantHTTP: http.StatusUnauthorized},
+		{name: "forbidden rejection", path: "/api/splitChanges", credential: credentialA, scope: "admin", bindCell: true, downstreamStatus: http.StatusOK, wantHTTP: http.StatusForbidden},
+		{name: "unknown route", path: "/api/not-a-route", credential: credentialA, wantHTTP: http.StatusNotFound},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,7 +113,9 @@ func TestCellTelemetryMiddlewareAttributesOnlyResolvedCell(t *testing.T) {
 			router.GET("/api/splitChanges", handlers...)
 			router.NoRoute(tracker.Track)
 
-			request(router, tc.path, tc.credential)
+			if got := request(router, tc.path, tc.credential); got != tc.wantHTTP {
+				t.Errorf("HTTP status = %d, want %d", got, tc.wantHTTP)
+			}
 			var wantReferences []string
 			if tc.wantCell != "" {
 				wantReferences = []string{tc.wantCell}

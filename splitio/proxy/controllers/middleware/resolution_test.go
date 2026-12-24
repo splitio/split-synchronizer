@@ -103,8 +103,8 @@ func TestRequestCredentialFailureMatrix(t *testing.T) {
 					if lookups.Load() != tc.wantLookups {
 						t.Fatalf("cell lookups = %d, want %d", lookups.Load(), tc.wantLookups)
 					}
-					if response.Code == http.StatusServiceUnavailable && response.Body.Len() != 0 {
-						t.Fatalf("uninitialized response exposed a cell payload: %q", response.Body.String())
+					if response.Body.Len() != 0 {
+						t.Fatalf("rejected response exposed a payload: %q", response.Body.String())
 					}
 				})
 			}
@@ -136,8 +136,4 @@ func forbiddenCredential(scope string) string {
 		return "telemetry-secret"
 	}
 	return "events-secret"
-}
-
-func TestConflictingCredentialSelectorExactStatus(t *testing.T) {
-	t.Skip("OI10: API-owner exact conflicting-credential-selector HTTP status unavailable")
 }

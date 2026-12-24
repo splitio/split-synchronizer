@@ -25,8 +25,11 @@ import (
 )
 
 const (
-	maxLargeSegmentRedirects      = 10
-	largeSegmentStringHeaderBytes = int64(2 * strconv.IntSize / 8)
+	maxLargeSegmentRedirects         = 10
+	largeSegmentRestoreReadBatchSize = 512
+	largeSegmentStringHeaderBytes    = int64(2 * strconv.IntSize / 8)
+	largeSegmentEntityOwnershipBytes = int64(64)
+	largeSegmentCursorOwnershipBytes = int64(64)
 )
 
 var (
@@ -43,20 +46,54 @@ var (
 // CellLargeSegments is an immutable, deterministic large-segment generation view.
 type CellLargeSegments struct {
 	entities map[string]persistent.LargeSegmentEntity
+	cursors  map[string]int64
+}
+
+// CellLargeSegmentSnapshotEntity flattens the legacy entity JSON and adds its effective cursor.
+// A nil EffectiveCursor decodes legacy arrays with definition-cursor fallback.
+type CellLargeSegmentSnapshotEntity struct {
+	persistent.LargeSegmentEntity
+	// EffectiveCursor is the durable resume cursor, which may be newer than the definition cursor.
+	EffectiveCursor *int64 `json:"effectiveCursor,omitempty"`
 }
 
 // NewCellLargeSegments validates and takes an independent copy of a complete generation.
 func NewCellLargeSegments(entities []persistent.LargeSegmentEntity) (*CellLargeSegments, error) {
-	cell := &CellLargeSegments{entities: make(map[string]persistent.LargeSegmentEntity, len(entities))}
+	return newCellLargeSegmentsWithCursors(entities, nil)
+}
+
+func newCellLargeSegmentsWithCursors(entities []persistent.LargeSegmentEntity, cursors map[string]int64) (*CellLargeSegments, error) {
+	cell := &CellLargeSegments{
+		entities: make(map[string]persistent.LargeSegmentEntity, len(entities)),
+		cursors:  make(map[string]int64, len(entities)),
+	}
 	for _, entity := range entities {
 		cloned, err := validatedCellLargeSegmentEntity(entity)
 		if err != nil {
 			return nil, err
 		}
-		if _, exists := cell.entities[cloned.Name()]; exists {
-			return nil, fmt.Errorf("duplicate large segment %q", cloned.Name())
+		name := cloned.Name()
+		if _, exists := cell.entities[name]; exists {
+			return nil, fmt.Errorf("duplicate large segment %q", name)
 		}
-		cell.entities[cloned.Name()] = cloned
+		cursor := cloned.ChangeNumber()
+		if cursors != nil {
+			var exists bool
+			cursor, exists = cursors[name]
+			if !exists {
+				return nil, fmt.Errorf("large segment %q effective cursor is required", name)
+			}
+		}
+		if err := validateCellLargeSegmentCursor(name, cloned.ChangeNumber(), cursor); err != nil {
+			return nil, err
+		}
+		cell.entities[name] = cloned
+		cell.cursors[name] = cursor
+	}
+	for name := range cursors {
+		if _, exists := cell.entities[name]; !exists {
+			return nil, fmt.Errorf("unknown large segment %q effective cursor", name)
+		}
 	}
 	return cell, nil
 }
@@ -67,15 +104,30 @@ func validatedCellLargeSegmentEntity(entity persistent.LargeSegmentEntity) (pers
 	})
 }
 
+func validateCellLargeSegmentCursor(name string, definition, effective int64) error {
+	if effective < -1 {
+		return fmt.Errorf("large segment %q effective cursor must be at least -1", name)
+	}
+	if effective < definition {
+		return fmt.Errorf("large segment %q effective cursor %d is behind definition cursor %d", name, effective, definition)
+	}
+	return nil
+}
+
 // ConservativeBytes returns retained map, definition and membership ownership without materializing an export.
 func (c *CellLargeSegments) ConservativeBytes() int64 {
 	total := int64(64)
+	const perEntityOwnership = largeSegmentEntityOwnershipBytes + largeSegmentCursorOwnershipBytes
 	for _, entity := range c.entities {
 		size := entity.EstimateBytes()
-		if size > math.MaxInt64-64 || total > math.MaxInt64-(size+64) {
+		if size > math.MaxInt64-perEntityOwnership {
 			return math.MaxInt64
 		}
-		total += size + 64
+		owned := size + perEntityOwnership
+		if total > math.MaxInt64-owned {
+			return math.MaxInt64
+		}
+		total += owned
 	}
 	return total
 }
@@ -92,9 +144,13 @@ func (c *CellLargeSegments) Clone(maxBytes, sharedStoreBytes int64) (*CellLargeS
 	if owned+sharedStoreBytes > maxBytes {
 		return nil, ErrLargeSegmentEnvelopeExceeded
 	}
-	cloned := &CellLargeSegments{entities: make(map[string]persistent.LargeSegmentEntity, len(c.entities))}
+	cloned := &CellLargeSegments{
+		entities: make(map[string]persistent.LargeSegmentEntity, len(c.entities)),
+		cursors:  make(map[string]int64, len(c.cursors)),
+	}
 	for name, entity := range c.entities {
 		cloned.entities[name] = entity.Clone()
+		cloned.cursors[name] = c.cursors[name]
 	}
 	return cloned, nil
 }
@@ -113,31 +169,41 @@ func (c *CellLargeSegments) Export() []persistent.LargeSegmentEntity {
 	return entities
 }
 
+// ExportSnapshot returns a deterministic, detached snapshot with every effective cursor present.
+func (c *CellLargeSegments) ExportSnapshot() []CellLargeSegmentSnapshotEntity {
+	entities := c.Export()
+	snapshot := make([]CellLargeSegmentSnapshotEntity, 0, len(entities))
+	for _, entity := range entities {
+		cursor := c.cursors[entity.Name()]
+		snapshot = append(snapshot, CellLargeSegmentSnapshotEntity{
+			LargeSegmentEntity: entity,
+			EffectiveCursor:    &cursor,
+		})
+	}
+	return snapshot
+}
+
 // RestoreCellLargeSegments admits source, decode and candidate ownership before reading.
 // It admits candidate entities incrementally, commits the complete durable generation, then publishes it.
+func addBytes(a, b int64) (int64, error) {
+	if a > math.MaxInt64-b {
+		return 0, errors.New("byte total overflows int64")
+	}
+	return a + b, nil
+}
+
 func RestoreCellLargeSegments(
 	ctx context.Context,
 	source io.Reader,
 	sourceBytes int64,
 	durable *persistent.LargeSegmentsStorage,
 	maxBytes int64,
-	reservation *Reservation,
 	publish func(*CellLargeSegments) error,
-) (resultErr error) {
-	if reservation == nil {
-		return errors.New("large segment restore requires an admitted reservation")
-	}
-	defer func() {
-		_, err := reservation.CompleteMeasured(0)
-		resultErr = errors.Join(resultErr, err)
-	}()
+) error {
 	if durable == nil || source == nil || sourceBytes < 0 || maxBytes <= 0 {
 		return errors.New("large segment restore requires a source, durable store and positive envelope")
 	}
 	if sourceBytes > maxBytes || sourceBytes > (math.MaxInt64-maxBytes)/2 {
-		return ErrLargeSegmentEnvelopeExceeded
-	}
-	if reservation.Reserved() < 2*sourceBytes+maxBytes {
 		return ErrLargeSegmentEnvelopeExceeded
 	}
 
@@ -150,22 +216,34 @@ func RestoreCellLargeSegments(
 	if delimiter, ok := opening.(json.Delim); !ok || delimiter != '[' {
 		return errors.New("decoding large segment restore: expected an entity array")
 	}
-	candidate := &CellLargeSegments{entities: make(map[string]persistent.LargeSegmentEntity)}
+	candidate := &CellLargeSegments{
+		entities: make(map[string]persistent.LargeSegmentEntity),
+		cursors:  make(map[string]int64),
+	}
 	owned := int64(64)
 	for decoder.More() {
-		var entity persistent.LargeSegmentEntity
-		if err := decoder.Decode(&entity); err != nil {
+		var snapshot CellLargeSegmentSnapshotEntity
+		if err := decoder.Decode(&snapshot); err != nil {
+			if name := snapshot.Name(); name != "" {
+				return fmt.Errorf("decoding large segment restore entity %q: %w", name, err)
+			}
 			return fmt.Errorf("decoding large segment restore entity: %w", err)
 		}
+		entity := snapshot.LargeSegmentEntity
 		name := entity.Name()
 		if _, exists := candidate.entities[name]; exists {
 			return fmt.Errorf("duplicate large segment %q", name)
 		}
 		size := entity.EstimateBytes()
-		if size > math.MaxInt64-64 || owned > math.MaxInt64-(size+64) {
+		const perEntityOwnership = largeSegmentEntityOwnershipBytes + largeSegmentCursorOwnershipBytes
+		if size > math.MaxInt64-perEntityOwnership {
 			return ErrLargeSegmentEnvelopeExceeded
 		}
-		nextOwned := owned + size + 64
+		entityOwnership := size + perEntityOwnership
+		if owned > math.MaxInt64-entityOwnership {
+			return ErrLargeSegmentEnvelopeExceeded
+		}
+		nextOwned := owned + entityOwnership
 		if nextOwned > maxBytes {
 			return ErrLargeSegmentEnvelopeExceeded
 		}
@@ -173,7 +251,15 @@ func RestoreCellLargeSegments(
 		if err != nil {
 			return fmt.Errorf("validating large segment restore: %w", err)
 		}
+		cursor := cloned.ChangeNumber()
+		if snapshot.EffectiveCursor != nil {
+			cursor = *snapshot.EffectiveCursor
+		}
+		if err := validateCellLargeSegmentCursor(name, cloned.ChangeNumber(), cursor); err != nil {
+			return fmt.Errorf("validating large segment restore: %w", err)
+		}
 		candidate.entities[name] = cloned
+		candidate.cursors[name] = cursor
 		owned = nextOwned
 	}
 	if _, err := decoder.Token(); err != nil {
@@ -187,7 +273,7 @@ func RestoreCellLargeSegments(
 		return fmt.Errorf("decoding large segment restore trailer: %w", err)
 	}
 
-	commitErr := durable.ReplaceAll(candidate.Export())
+	commitErr := durable.ReplaceAllWithCursors(candidate.Export(), cloneCursors(candidate.cursors))
 	if commitErr != nil && !errors.Is(commitErr, persistent.ErrLargeSegmentCommitCommitted) {
 		return fmt.Errorf("committing large segment restore: %w", commitErr)
 	}
@@ -404,22 +490,15 @@ type LargeSegmentProtocolLimits struct {
 	MaxKeys int64
 }
 
-// DownloadCellLargeSegment downloads and parses one CSV definition within explicit bounds. The admitted reservation is
-// released exactly once on every return path. Dependency-internal transient allocations remain outside this local bound.
+// DownloadCellLargeSegment downloads and parses one CSV definition within explicit bounds. Response bodies and gzip
+// readers are closed on every return path, and close errors join the returned error. Dependency-internal transient
+// allocations remain outside this local bound.
 func DownloadCellLargeSegment(
 	ctx context.Context,
 	client *http.Client,
 	definition *dtos.LargeSegmentRFDResponseDTO,
 	limits LargeSegmentProtocolLimits,
-	reservation *Reservation,
 ) (segment *dtos.LargeSegment, resultErr error) {
-	if reservation == nil {
-		return nil, errors.New("large segment download requires an admitted reservation")
-	}
-	defer func() {
-		_, err := reservation.CompleteMeasured(0)
-		resultErr = errors.Join(resultErr, err)
-	}()
 	if client == nil || definition == nil {
 		return nil, errors.New("large segment download requires a client and definition")
 	}
@@ -439,7 +518,7 @@ func DownloadCellLargeSegment(
 	if err == nil {
 		required, err = addBytes(required, limits.MaxKeys*largeSegmentStringHeaderBytes)
 	}
-	if err != nil || reservation.Reserved() < required {
+	if err != nil {
 		return nil, ErrLargeSegmentEnvelopeExceeded
 	}
 	rfd := definition.RFD
@@ -575,24 +654,21 @@ func (a *largeSegmentRestoreAdmission) Read(buffer []byte) (int, error) {
 	if a.err != nil {
 		return 0, a.err
 	}
-	for idx := range buffer {
-		var one [1]byte
-		read, err := a.reader.Read(one[:])
-		if read == 1 {
-			if admissionErr := a.consume(one[0]); admissionErr != nil {
-				a.err = admissionErr
-				return idx, a.err
-			}
-			buffer[idx] = one[0]
-		}
-		if err != nil {
-			return idx + read, err
-		}
-		if read == 0 {
-			return idx, io.ErrNoProgress
+	if len(buffer) == 0 {
+		return 0, nil
+	}
+	readBuffer := buffer
+	if len(readBuffer) > largeSegmentRestoreReadBatchSize {
+		readBuffer = readBuffer[:largeSegmentRestoreReadBatchSize]
+	}
+	read, err := a.reader.Read(readBuffer)
+	for idx := 0; idx < read; idx++ {
+		if admissionErr := a.consume(readBuffer[idx]); admissionErr != nil {
+			a.err = admissionErr
+			return idx, a.err
 		}
 	}
-	return len(buffer), nil
+	return read, err
 }
 
 func (a *largeSegmentRestoreAdmission) consume(value byte) error {
@@ -639,7 +715,7 @@ func (a *largeSegmentRestoreAdmission) startContainer(delimiter byte) error {
 	}
 	switch path {
 	case restoreJSONEntity:
-		if err := a.add(320); err != nil { // 256 entity estimate plus 64 map ownership.
+		if err := a.add(256 + largeSegmentEntityOwnershipBytes + largeSegmentCursorOwnershipBytes); err != nil { // Entity plus entity/cursor map ownership.
 			return err
 		}
 	case restoreJSONRFD:
