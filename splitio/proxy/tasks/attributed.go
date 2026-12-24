@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -24,6 +26,16 @@ var (
 	ErrInvalidAttributedPayload = errors.New("invalid attributed payload")
 	// ErrInvalidAttributedQueueConfig reports invalid queue limits or recorder registration.
 	ErrInvalidAttributedQueueConfig = errors.New("invalid attributed queue configuration")
+	// ErrAttributedPinRelease classifies a generation pin release failure without its cause text.
+	ErrAttributedPinRelease = errors.New("attributed generation pin release failed")
+)
+
+const (
+	attributedDiagnosticIdentifierBytes = 128
+	attributedDiagnosticBytes           = 1024
+	attributedRejectionSummaryInterval  = 100
+	attributedPanicStackBytes           = 4096
+	attributedPanicDiagnosticBytes      = attributedDiagnosticBytes + 1 + attributedPanicStackBytes
 )
 
 // AttributedKind identifies the submission class used for offline policy.
@@ -79,7 +91,7 @@ func NewAttributedPayload(
 	cloned := append([]byte(nil), body...)
 	if pin != nil {
 		if err := pin.Release(); err != nil {
-			return AttributedPayload{}, fmt.Errorf("releasing attributed generation pin: %w", err)
+			return AttributedPayload{}, fmt.Errorf("%w: %w", ErrAttributedPinRelease, err)
 		}
 	}
 	if cell == "" || path == "" || kind.String() == "unknown" {
@@ -146,18 +158,12 @@ type AttributedCount struct {
 	Bytes int64
 }
 
-// AttributedAccounting contains mutually exclusive terminal outcomes and cumulative accepted work.
+// AttributedAccounting reports dropped offers and accepted work without a terminal receiver outcome.
 type AttributedAccounting struct {
-	// Accepted counts all batches accepted for delivery.
-	Accepted AttributedCount
-	// Forwarded counts acknowledged successful deliveries.
-	Forwarded AttributedCount
-	// Rejected counts definitive receiver rejections.
-	Rejected AttributedCount
 	// DroppedBeforeAcceptance counts offers that never entered accepted work.
-	DroppedBeforeAcceptance AttributedCount
+	DroppedBeforeAcceptance int64
 	// Undrained counts accepted work without a known terminal receiver outcome.
-	Undrained AttributedCount
+	Undrained int64
 }
 
 // AttributedQueueConfig configures independent cells and optional process-wide queued overlap.
@@ -179,13 +185,22 @@ type attributedQueueItem struct {
 	reservation *processQueueReservation
 }
 
+type attributedRejectionIdentity struct {
+	cellReference string
+	kind          AttributedKind
+	path          string
+	errorType     string
+}
+
 type attributedCellQueue struct {
-	recorder     AttributedRecorder
-	queue        chan attributedQueueItem
-	done         chan struct{}
-	active       AttributedCount
-	accounting   AttributedAccounting
-	reservations map[*processQueueReservation]struct{}
+	recorder             AttributedRecorder
+	queue                chan attributedQueueItem
+	done                 chan struct{}
+	active               AttributedCount
+	accounting           AttributedAccounting
+	reservations         map[*processQueueReservation]struct{}
+	lastRejection        *attributedRejectionIdentity
+	suppressedRejections int
 }
 
 // AttributedQueue owns one delivery goroutine and one bounded queue per configured cell.
@@ -257,12 +272,12 @@ func (q *AttributedQueue) Start() {
 		return
 	}
 	q.started = true
-	for _, cell := range q.cells {
-		go q.run(cell)
+	for cellReference, cell := range q.cells {
+		go q.run(cellReference, cell)
 	}
 }
 
-func (q *AttributedQueue) run(cell *attributedCellQueue) {
+func (q *AttributedQueue) run(cellReference string, cell *attributedCellQueue) {
 	defer func() {
 		q.admission.Lock()
 		q.workersAccepting = false
@@ -271,7 +286,14 @@ func (q *AttributedQueue) run(cell *attributedCellQueue) {
 	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			q.logger.Error(fmt.Sprintf("attributed queue goroutine panic (%T)\n%s", recovered, debug.Stack()))
+			header := boundedAttributedDiagnostic(fmt.Sprintf(
+				"attributed queue goroutine panic cell=%q panic_type=%T",
+				boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
+				recovered,
+			), attributedDiagnosticBytes)
+			stack := boundedAttributedDiagnostic(string(debug.Stack()), attributedPanicStackBytes)
+			message := boundedAttributedDiagnostic(header+"\n"+stack, attributedPanicDiagnosticBytes)
+			q.logger.Error(message)
 			q.finalize(ErrAttributedWorkerPanic)
 		}
 	}()
@@ -284,31 +306,106 @@ func (q *AttributedQueue) run(cell *attributedCellQueue) {
 				return
 			}
 			err := cell.recorder.Record(q.ctx, item.payload)
-			q.finish(cell, item, err)
+			q.finish(cellReference, cell, item, err)
 		}
 	}
 }
 
-func (q *AttributedQueue) finish(cell *attributedCellQueue, item attributedQueueItem, err error) {
+func boundedAttributedDiagnostic(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	value = strings.ToValidUTF8(value, "\uFFFD")
+	if len(value) <= maxBytes {
+		return value
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
+}
+
+// pendingRejectionSummary reports the remembered identity and its suppressed total when the
+// periodic summaries have not covered them yet. Callers hold q.mu.
+func pendingRejectionSummary(cell *attributedCellQueue) (*attributedRejectionIdentity, int) {
+	if cell.lastRejection == nil || cell.suppressedRejections%attributedRejectionSummaryInterval == 0 {
+		return nil, 0
+	}
+	previous := *cell.lastRejection
+	return &previous, cell.suppressedRejections
+}
+
+func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue, item attributedQueueItem, err error) {
+	identity := attributedRejectionIdentity{}
+	if err != nil {
+		identity = attributedRejectionIdentity{
+			cellReference: boundedAttributedDiagnostic(cellReference, attributedDiagnosticIdentifierBytes),
+			kind:          item.payload.Kind(),
+			path:          boundedAttributedDiagnostic(item.payload.Path(), attributedDiagnosticIdentifierBytes),
+			errorType:     fmt.Sprintf("%T", err),
+		}
+	}
+
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.final {
+		q.mu.Unlock()
 		return
 	}
 	if errors.Is(err, ErrReceiverOutcomeUnknown) || (q.ctx.Err() != nil && errors.Is(err, q.ctx.Err())) {
+		item.reservation.release()
+		delete(cell.reservations, item.reservation)
+		q.mu.Unlock()
 		return
 	}
 	cell.active.Items--
 	cell.active.Bytes -= item.payload.Bytes()
+	suppressed := 0
+	var flush *attributedRejectionIdentity
+	flushSuppressed := 0
 	if err != nil {
-		cell.accounting.Rejected.Items++
-		cell.accounting.Rejected.Bytes += item.payload.Bytes()
+		if cell.lastRejection != nil && *cell.lastRejection == identity {
+			cell.suppressedRejections++
+		} else {
+			flush, flushSuppressed = pendingRejectionSummary(cell)
+			cell.lastRejection = &identity
+			cell.suppressedRejections = 0
+		}
+		suppressed = cell.suppressedRejections
 	} else {
-		cell.accounting.Forwarded.Items++
-		cell.accounting.Forwarded.Bytes += item.payload.Bytes()
+		flush, flushSuppressed = pendingRejectionSummary(cell)
+		cell.lastRejection = nil
+		cell.suppressedRejections = 0
 	}
 	item.reservation.release()
 	delete(cell.reservations, item.reservation)
+	q.mu.Unlock()
+	if flush != nil {
+		message := fmt.Sprintf(
+			"attributed recorder rejection final suppressed_total=%d cell=%q kind=%s path=%q error_type=%s",
+			flushSuppressed,
+			flush.cellReference,
+			flush.kind.String(),
+			flush.path,
+			flush.errorType,
+		)
+		q.logger.Warning(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
+	}
+	if err != nil && (suppressed == 0 || suppressed%attributedRejectionSummaryInterval == 0) {
+		summary := ""
+		if suppressed > 0 {
+			summary = fmt.Sprintf("suppressed=%d ", suppressed)
+		}
+		message := fmt.Sprintf(
+			"attributed recorder rejection %scell=%q kind=%s path=%q error_type=%s",
+			summary,
+			identity.cellReference,
+			identity.kind.String(),
+			identity.path,
+			identity.errorType,
+		)
+		q.logger.Warning(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
+	}
 }
 
 // Stage admits one immutable batch or accounts it once as dropped before acceptance.
@@ -320,27 +417,27 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 		return ErrUnknownAttributedCell
 	}
 	if !q.accepting {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrAttributedQueueClosed
 	}
 	if err := q.ctx.Err(); err != nil {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return err
 	}
 	if q.offline && payload.kind == AttributedTelemetry {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return nil
 	}
 	if payload.kind.String() == "unknown" || payload.path == "" {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrInvalidAttributedPayload
 	}
 	if cell.active.Items >= q.limits.Items || payload.Bytes() > q.limits.Bytes-cell.active.Bytes {
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrQueueFull
 	}
 	var reservation *processQueueReservation
@@ -348,7 +445,7 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 		var err error
 		reservation, err = q.process.reserveQueue(1, payload.Bytes())
 		if err != nil {
-			q.drop(cell, payload)
+			q.drop(cell)
 			return err
 		}
 	}
@@ -357,7 +454,7 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 	defer q.admission.RUnlock()
 	if !q.workersAccepting {
 		reservation.release()
-		q.drop(cell, payload)
+		q.drop(cell)
 		if err := q.ctx.Err(); err != nil {
 			return err
 		}
@@ -367,20 +464,17 @@ func (q *AttributedQueue) Stage(ctx context.Context, payload AttributedPayload) 
 	case cell.queue <- item:
 		cell.active.Items++
 		cell.active.Bytes += payload.Bytes()
-		cell.accounting.Accepted.Items++
-		cell.accounting.Accepted.Bytes += payload.Bytes()
 		cell.reservations[reservation] = struct{}{}
 		return nil
 	default:
 		reservation.release()
-		q.drop(cell, payload)
+		q.drop(cell)
 		return ErrQueueFull
 	}
 }
 
-func (q *AttributedQueue) drop(cell *attributedCellQueue, payload AttributedPayload) {
-	cell.accounting.DroppedBeforeAcceptance.Items++
-	cell.accounting.DroppedBeforeAcceptance.Bytes += payload.Bytes()
+func (q *AttributedQueue) drop(cell *attributedCellQueue) {
+	cell.accounting.DroppedBeforeAcceptance++
 }
 
 // Accounting returns a consistent terminal or in-progress snapshot for one exact cell.
@@ -466,8 +560,7 @@ func (q *AttributedQueue) finalize(err error) {
 	}
 	defer close(q.drainDone)
 	for _, cell := range q.cells {
-		cell.accounting.Undrained.Items += cell.active.Items
-		cell.accounting.Undrained.Bytes += cell.active.Bytes
+		cell.accounting.Undrained += cell.active.Items
 		cell.active = AttributedCount{}
 		for reservation := range cell.reservations {
 			reservation.release()

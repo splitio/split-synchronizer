@@ -6,12 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers"
 	"github.com/stretchr/testify/assert"
@@ -28,11 +31,14 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 	metadata := &dtos.Metadata{SDKVersion: "go-1.2.3", MachineIP: "1.2.3.4", MachineName: "machine"}
 
 	t.Run("legacy payload and HTTP status are compatible", func(t *testing.T) {
-		received := make(chan []byte, 1)
+		type readResult struct {
+			body []byte
+			err  error
+		}
+		received := make(chan readResult, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
-			require.NoError(t, err)
-			received <- body
+			received <- readResult{body: body, err: err}
 			w.WriteHeader(http.StatusBadGateway)
 		}))
 		defer server.Close()
@@ -43,8 +49,9 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		require.NoError(t, listener.Submit(impressions, metadata))
 
 		select {
-		case body := <-received:
-			assert.JSONEq(t, `{"impressions":[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on","time":1,"changeNumber":2,"label":"label"}]}],"sdkVersion":"go-1.2.3","machineIP":"1.2.3.4","machineName":"machine"}`, string(body))
+		case result := <-received:
+			require.NoError(t, result.err)
+			assert.JSONEq(t, `{"impressions":[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on","time":1,"changeNumber":2,"label":"label"}]}],"sdkVersion":"go-1.2.3","machineIP":"1.2.3.4","machineName":"machine"}`, string(result.body))
 		case <-time.After(2 * time.Second):
 			t.Fatal("listener did not post the legacy payload")
 		}
@@ -91,6 +98,51 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		defer cancel()
 		require.NoError(t, listener.Drain(ctx))
 		assert.Equal(t, impressionlistener.ListenerLossCounters{TransportErrors: 1}, listener.LossCounters())
+	})
+
+	t.Run("blocking Stop joins without cancelling in flight post", func(t *testing.T) {
+		started := make(chan *http.Request, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseTransport := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseTransport()
+		transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			started <- request
+			<-release
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		})
+		listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 1, &http.Client{Transport: transport})
+		require.NoError(t, err)
+		require.NoError(t, listener.Start())
+		require.NoError(t, listener.Submit(impressions, metadata))
+
+		var request *http.Request
+		select {
+		case request = <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("listener request did not start")
+		}
+		stopped := make(chan error, 1)
+		go func() { stopped <- listener.Stop(true) }()
+		require.Eventually(t, func() bool {
+			return listener.LossCounters().Undrained == 1
+		}, 2*time.Second, time.Millisecond)
+		assert.NoError(t, request.Context().Err(), "Stop must not cancel the request it joins")
+		select {
+		case err := <-stopped:
+			t.Fatalf("Stop returned before the in-flight post completed: %v", err)
+		default:
+		}
+		releaseTransport()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop did not join the in-flight post")
+		}
 	})
 
 	t.Run("expired drain counts queued and in flight work as undrained", func(t *testing.T) {
@@ -143,6 +195,99 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		require.ErrorIs(t, listener.Drain(joinedCtx), context.Canceled)
 	})
 
+	t.Run("concurrent drain returns the stored terminal error", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		cancelled := make(chan struct{})
+		allowReturn := make(chan struct{})
+		var allowReturnOnce sync.Once
+		releaseTransport := func() { allowReturnOnce.Do(func() { close(allowReturn) }) }
+		defer releaseTransport()
+		transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			started <- struct{}{}
+			<-request.Context().Done()
+			close(cancelled)
+			<-allowReturn
+			return nil, request.Context().Err()
+		})
+		listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 1, &http.Client{Transport: transport})
+		require.NoError(t, err)
+		require.NoError(t, listener.Start())
+		require.NoError(t, listener.Submit(impressions, metadata))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("listener request did not start")
+		}
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		defer cancelA()
+		readyA := &drainReadyContext{Context: ctxA, ready: make(chan struct{})}
+		drainedA := make(chan error, 1)
+		go func() { drainedA <- listener.Drain(readyA) }()
+		select {
+		case <-readyA.ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first drain did not reach its select")
+		}
+
+		ctxB, cancelB := context.WithCancel(context.Background())
+		defer cancelB()
+		readyB := &drainReadyContext{Context: ctxB, ready: make(chan struct{})}
+		drainedB := make(chan error, 1)
+		go func() { drainedB <- listener.Drain(readyB) }()
+		select {
+		case <-readyB.ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second drain did not reach its select")
+		}
+
+		cancelA()
+		select {
+		case err := <-drainedA:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("first drain did not honor its context")
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("listener transport did not observe cancellation")
+		}
+		releaseTransport()
+		select {
+		case err := <-drainedB:
+			require.ErrorIs(t, err, context.Canceled, "joined drain must return the stored terminal error")
+		case <-time.After(2 * time.Second):
+			t.Fatal("joined drain did not return after worker exit")
+		}
+	})
+
+	t.Run("submit after stop is logged by the proxy caller", func(t *testing.T) {
+		listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 1, nil)
+		require.NoError(t, err)
+		require.NoError(t, listener.Start())
+		require.NoError(t, listener.Stop(true))
+		require.ErrorIs(t, listener.Submit(impressions, metadata), impressionlistener.ErrNotRunning)
+
+		logs := &lifecycleLogBuffer{}
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: logs})
+		sink := &lifecycleDeferredSink{}
+		controller := controllers.NewEventsServerController(logger, sink, sink, sink, listener, func(string) bool { return true })
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		body := `[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on"}]}]`
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/testImpressions/bulk", bytes.NewBufferString(body))
+		controller.TestImpressionsBulk(ctx)
+		assert.Equal(t, http.StatusOK, recorder.Code)
+		assert.Equal(t, int32(1), sink.stages.Load())
+		require.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "error pushing impressions to listener:") &&
+				strings.Contains(logs.String(), impressionlistener.ErrNotRunning.Error())
+		}, 2*time.Second, time.Millisecond, "the caller must handle Submit's terminal error")
+		assert.NotContains(t, logs.String(), "keyName")
+		assert.NotContains(t, logs.String(), "user")
+	})
+
 	t.Run("multi environment start rejects before callbacks", func(t *testing.T) {
 		listener := &lifecycleListenerFake{}
 		require.ErrorIs(t, impressionlistener.StartMultiEnvironmentListener(listener), impressionlistener.ErrMultiEnvironmentAttributionUnsupported)
@@ -167,6 +312,17 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 	})
 }
 
+type drainReadyContext struct {
+	context.Context
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (c *drainReadyContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.ready) })
+	return c.Context.Done()
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -189,6 +345,23 @@ func (l *lifecycleListenerFake) Start() error {
 }
 
 func (*lifecycleListenerFake) Stop(bool) error { return nil }
+
+type lifecycleLogBuffer struct {
+	mu sync.Mutex
+	bytes.Buffer
+}
+
+func (b *lifecycleLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.Write(p)
+}
+
+func (b *lifecycleLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.String()
+}
 
 type lifecycleDeferredSink struct {
 	stages atomic.Int32

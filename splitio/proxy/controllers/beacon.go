@@ -19,6 +19,8 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 )
 
+const maxBeaconJSONDepth = 64
+
 var (
 	// ErrInvalidAttributedBeaconConfig reports incomplete strict beacon bounds or adapters.
 	ErrInvalidAttributedBeaconConfig = errors.New("invalid attributed beacon configuration")
@@ -96,7 +98,14 @@ type beaconReadError struct {
 func (e *beaconReadError) Error() string { return e.err.Error() }
 func (e *beaconReadError) Unwrap() error { return e.err }
 
-func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, rejectDuplicates bool) (beaconMessage, error) {
+func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, strict bool) (beaconMessage, error) {
+	rejectDuplicates := strict
+	// Only strict beacons add the 64-level guard. Legacy keeps the accepted depth it had with
+	// json.Unmarshal, which is the standard library's own nesting limit.
+	maxDepth := 0
+	if strict {
+		maxDepth = maxBeaconJSONDepth
+	}
 	var message beaconMessage
 	var items int
 	var expandedBytes int64
@@ -158,7 +167,7 @@ func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, rejectDuplicates
 			if err != nil {
 				return message, err
 			}
-			scannedItems, err := scanBeaconValue(decoder, true, rejectDuplicates, limits.MaxItems)
+			scannedItems, err := scanBeaconValue(decoder, true, rejectDuplicates, 0, limits.MaxItems, maxDepth)
 			if err != nil {
 				return message, err
 			}
@@ -170,7 +179,7 @@ func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, rejectDuplicates
 			items = scannedItems
 			expandedBytes = int64(len(message.Entries))
 		default:
-			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0); err != nil {
+			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0, 0, maxDepth); err != nil {
 				return message, err
 			}
 		}
@@ -221,7 +230,7 @@ func isJSONSpace(value byte) bool {
 	return value == ' ' || value == '\n' || value == '\r' || value == '\t'
 }
 
-func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, maxItems int) (int, error) {
+func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, depth, maxItems, maxDepth int) (int, error) {
 	token, err := decoder.Token()
 	if err != nil {
 		return 0, err
@@ -232,6 +241,10 @@ func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, max
 			return 1, nil
 		}
 		return 0, nil
+	}
+
+	if maxDepth > 0 && depth >= maxDepth {
+		return 0, errors.New("beacon JSON nesting depth limit exceeded")
 	}
 
 	switch delimiter {
@@ -251,7 +264,7 @@ func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, max
 				return 0, fmt.Errorf("duplicate JSON field %q", canonical)
 			}
 			seen[canonical] = struct{}{}
-			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0); err != nil {
+			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, depth+1, 0, maxDepth); err != nil {
 				return 0, err
 			}
 		}
@@ -269,7 +282,7 @@ func scanBeaconValue(decoder *json.Decoder, topLevel, rejectDuplicates bool, max
 	case '[':
 		items := 0
 		for decoder.More() {
-			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, 0); err != nil {
+			if _, err := scanBeaconValue(decoder, false, rejectDuplicates, depth+1, 0, maxDepth); err != nil {
 				return 0, err
 			}
 			items++
@@ -347,33 +360,41 @@ func serveBeacon(
 	}
 	body, err := decodeBeaconMessage(ctx, limits, strict)
 	if err != nil {
-		if logger != nil {
-			logger.Error("Error decoding beacon request body: ", err)
-		}
 		var readErr *beaconReadError
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) || !errors.As(err, &readErr) {
+			if logger != nil {
+				// Client errors stay off Error, and the message never carries request data.
+				logger.Debug("Invalid beacon request body")
+			}
 			ctx.JSON(http.StatusBadRequest, nil)
-		} else {
-			ctx.JSON(http.StatusInternalServerError, nil)
+			return
 		}
+		if logger != nil {
+			logger.Error("Error decoding beacon request body: ", err)
+		}
+		ctx.JSON(http.StatusInternalServerError, nil)
 		return
 	}
 	metadata := dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}
 	if !strict {
 		if !validateCredential(body.Token) {
 			if logger != nil {
-				logger.Error("Unknown/invalid token when parsing beacon request")
+				logger.Debug("Invalid credential on beacon request")
 			}
 			ctx.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
-		writeBeaconStageResult(ctx, stageLegacy(metadata, body.Entries), false, queueFullMessage, unknownStageMessage)
+		writeBeaconStageResult(ctx, stageLegacy(metadata, body.Entries), false, queueFullMessage, unknownStageMessage, nil)
 		return
 	}
 
 	if err := checkBeaconCredentialConflict(ctx.Request, body.Token); err != nil {
-		ctx.AbortWithStatus(http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errors.Is(err, middleware.ErrConflictingCredentialSelector) {
+			status = http.StatusUnauthorized
+		}
+		ctx.AbortWithStatus(status)
 		return
 	}
 	resolution, err := config.Resolve(ctx.Request.Context(), body.Token, scope)
@@ -408,10 +429,10 @@ func serveBeacon(
 	if err == nil {
 		err = config.Queue.Stage(ctx.Request.Context(), payload)
 	}
-	writeBeaconStageResult(ctx, err, config.SupportedSDKQueueFullRetry, queueFullMessage, unknownStageMessage)
+	writeBeaconStageResult(ctx, err, config.SupportedSDKQueueFullRetry, queueFullMessage, unknownStageMessage, logger)
 }
 
-func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRetry bool, queueFullMessage, unknownStageMessage string) {
+func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRetry bool, queueFullMessage, unknownStageMessage string, logger logging.LoggerInterface) {
 	if err == nil {
 		ctx.JSON(http.StatusNoContent, nil)
 		return
@@ -428,7 +449,31 @@ func writeBeaconStageResult(ctx *gin.Context, err error, supportedSDKQueueFullRe
 		}
 		return
 	}
+	if logger != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		logger.Error(fmt.Sprintf("Error staging attributed beacon payload: error_type=%T category=%s", err, beaconStageErrorCategory(err)))
+	}
 	ctx.AbortWithStatusJSON(http.StatusInternalServerError, unknownStageMessage)
+}
+
+// beaconStageErrorCategory classifies a staging failure without logging any error text, which
+// can carry request or store data.
+func beaconStageErrorCategory(err error) string {
+	switch {
+	case errors.Is(err, tasks.ErrAttributedPinRelease):
+		return "pin_release"
+	case errors.Is(err, tasks.ErrQueueFull):
+		return "queue_full"
+	case errors.Is(err, tasks.ErrAttributedQueueClosed):
+		return "queue_closed"
+	case errors.Is(err, tasks.ErrInvalidAttributedPayload):
+		return "invalid_payload"
+	case errors.Is(err, tasks.ErrProcessSubmissionOverloaded):
+		return "process_overloaded"
+	case errors.Is(err, tasks.ErrUnknownAttributedCell):
+		return "unknown_cell"
+	default:
+		return "unclassified"
+	}
 }
 
 func abortBeaconOverloaded(ctx *gin.Context) {

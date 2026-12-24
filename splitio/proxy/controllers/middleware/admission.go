@@ -130,7 +130,6 @@ func (p *CellPermit) Charge(bytes int64) error {
 	return nil
 }
 
-// Release returns all request and byte capacity exactly once.
 // Rollback removes one exact prior charge without releasing the permit's other charges.
 func (p *CellPermit) Rollback(bytes int64) error {
 	if bytes < 0 {
@@ -146,6 +145,7 @@ func (p *CellPermit) Rollback(bytes int64) error {
 	return nil
 }
 
+// Release returns all request and byte capacity exactly once.
 func (p *CellPermit) Release() {
 	p.once.Do(func() {
 		p.state.mu.Lock()

@@ -136,10 +136,6 @@ func TestHistoryTombstoneAndRollbackReplay(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "large.db")
 		db, err := persistent.NewBoltWrapper(path, nil)
 		require.NoError(t, err)
-		require.NoError(t, db.Discard())
-
-		db, err = persistent.NewBoltWrapper(path, nil)
-		require.NoError(t, err)
 		previous := testGenerationManifest()
 		require.NoError(t, db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, previous) }))
 		withLargeCursor := previous

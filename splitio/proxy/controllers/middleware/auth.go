@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"crypto/subtle"
+	"crypto/sha256"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -9,15 +9,15 @@ import (
 
 // APIKeyValidator is a small component that validates apikeys
 type APIKeyValidator struct {
-	apikeys map[string]struct{}
+	apikeys map[[sha256.Size]byte]struct{}
 }
 
 // NewAPIKeyValidator instantiates an apikey validation component
 func NewAPIKeyValidator(apikeys []string) *APIKeyValidator {
-	toRet := &APIKeyValidator{apikeys: make(map[string]struct{})}
+	toRet := &APIKeyValidator{apikeys: make(map[[sha256.Size]byte]struct{}, len(apikeys))}
 
 	for _, key := range apikeys {
-		toRet.apikeys[key] = struct{}{}
+		toRet.apikeys[sha256.Sum256([]byte(key))] = struct{}{}
 	}
 
 	return toRet
@@ -25,17 +25,8 @@ func NewAPIKeyValidator(apikeys []string) *APIKeyValidator {
 
 // IsValid checks if an apikey is valid
 func (v *APIKeyValidator) IsValid(apikey string) bool {
-	valid := false
-	for configured := range v.apikeys {
-		if credentialsEqual(configured, apikey) {
-			valid = true
-		}
-	}
+	_, valid := v.apikeys[sha256.Sum256([]byte(apikey))]
 	return valid
-}
-
-func credentialsEqual(configured, presented string) bool {
-	return subtle.ConstantTimeCompare([]byte(configured), []byte(presented)) == 1
 }
 
 // AsMiddleware is a function to be used as a gin middleware

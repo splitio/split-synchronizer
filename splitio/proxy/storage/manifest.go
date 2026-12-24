@@ -45,7 +45,6 @@ type GenerationManifest struct {
 	SpecVersion     string            `json:"spec_version"`
 	FlagSets        []string          `json:"flag_sets"`
 	Generation      uint64            `json:"generation"`
-	Incarnation     uint64            `json:"incarnation"`
 	HistoryFloor    int64             `json:"history_floor"`
 	Cursors         GenerationCursors `json:"cursors"`
 	Complete        bool              `json:"complete"`
@@ -85,9 +84,6 @@ func validateGenerationManifest(manifest GenerationManifest) error {
 	}
 	if manifest.Generation == 0 {
 		return errors.New("generation manifest generation must be positive")
-	}
-	if manifest.Incarnation == 0 {
-		return errors.New("generation manifest incarnation must be positive")
 	}
 	if manifest.HistoryFloor < -1 {
 		return fmt.Errorf("generation manifest history floor %d is invalid", manifest.HistoryFloor)

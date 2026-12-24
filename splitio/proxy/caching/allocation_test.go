@@ -8,10 +8,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestMakeProxyCacheUsesConfiguredLimitAndSmallInitialCapacity(t *testing.T) {
-	t.Run("ZeroUsesLegacyDefault", func(t *testing.T) {
-		if got := cacheSizeOrDefault(0); got != cacheSize {
-			t.Fatalf("zero cache size = %d, want legacy default %d", got, cacheSize)
+func TestMakeProxyCacheWithSize(t *testing.T) {
+	t.Run("NonPositiveUsesLegacyDefault", func(t *testing.T) {
+		for _, size := range []int{0, -1} {
+			if got := cacheSizeOrDefault(size); got != cacheSize {
+				t.Fatalf("cache size %d resolved to %d, want legacy default %d", size, got, cacheSize)
+			}
 		}
 		if got := cacheSizeOrDefault(1); got != 1 {
 			t.Fatalf("configured cache size = %d, want 1", got)

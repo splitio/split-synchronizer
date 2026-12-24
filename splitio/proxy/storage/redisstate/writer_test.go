@@ -4740,13 +4740,21 @@ func ftSeedLease(t *testing.T, srv *ftServer, keys Keys) {
 }
 
 func ftWriter(t *testing.T, srv *ftServer, prefix string, opts Options, log *wtLogger) (*Writer, Keys, *config.RedisConfig) {
+	return ftWriterWithWrapper(t, srv, prefix, opts, log, nil)
+}
+
+func ftWriterWithWrapper(t *testing.T, srv *ftServer, prefix string, opts Options, log *wtLogger, wrapClient func(Client, Keys) Client) (*Writer, Keys, *config.RedisConfig) {
 	t.Helper()
 	cfg := srv.cfg(prefix)
-	client, err := commonsredis.NewRedisClient(cfg, log)
+	rawClient, err := commonsredis.NewRedisClient(cfg, log)
 	require.NoError(t, err)
-	keys, err := NewKeys(client.Prefix(), "ft-key", "")
+	keys, err := NewKeys(rawClient.Prefix(), "ft-key", "")
 	require.NoError(t, err)
 	ftSeedLease(t, srv, keys)
+	var client Client = rawClient
+	if wrapClient != nil {
+		client = wrapClient(client, keys)
+	}
 	w, err := NewWriter(client, keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
@@ -4768,11 +4776,33 @@ func (l *wtLogger) ftErrors() []string {
 	return append([]string(nil), l.errors...)
 }
 
+// The purge handles flag and rule-based-segment indexes, and purgeLastCount is the final Redis read for each target.
+const startupPurgeReadCount = 2
+
+// ftPurgeReadCounter exposes completion of the purge's last Redis read, rather than only counting script starts.
+type ftPurgeReadCounter struct {
+	Client
+	purgeLastKey string
+	reads        atomic.Int32
+}
+
+func (c *ftPurgeReadCounter) Get(key string) (string, error) {
+	value, err := c.Client.Get(key)
+	if err == nil && key == c.purgeLastKey {
+		c.reads.Add(1)
+	}
+	return value, err
+}
+
 // (1) CLIENT PAUSE longer than the writer's call timeout while it writes.
 func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	srv := ftStartRedis(t)
 	log := &wtLogger{}
-	w, _, _ := ftWriter(t, srv, "ftpause", ftOpts(), log)
+	var client *ftPurgeReadCounter
+	w, keys, _ := ftWriterWithWrapper(t, srv, "ftpause", ftOpts(), log, func(rawClient Client, keys Keys) Client {
+		client = &ftPurgeReadCounter{Client: rawClient, purgeLastKey: keys.Unprefixed().PurgeLast()}
+		return client
+	})
 
 	const segCount, keysPer = 5, 3000
 	src := &ftSource{flagsCn: 1}
@@ -4786,6 +4816,9 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	ftEventually(t, "initial resync", 15*time.Second, func() bool {
 		s := w.Status()
 		return src.passes.Load() >= 1 && s.Healthy && s.PendingChanges == 0
+	})
+	ftEventually(t, "startup purge", 15*time.Second, func() bool {
+		return client.reads.Load() >= startupPurgeReadCount && w.Status().PendingChanges == 0
 	})
 	require.Zero(t, w.Status().DroppedChanges)
 	baseErrors := len(log.ftErrors())
@@ -4854,8 +4887,6 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 
 	// consistency restored: the cursors and the member counts in Redis equal the source
 	ctx := context.Background()
-	keys, err := NewKeys(w.client.Prefix(), "ft-key", "")
-	require.NoError(t, err)
 	meta := keys.Meta()
 	flagCursor, err := srv.admin.HGet(ctx, meta, keys.FlagCursorField()).Result()
 	require.NoError(t, err)
