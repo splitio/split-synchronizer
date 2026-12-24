@@ -24,6 +24,9 @@ var (
 	ErrGenerationInvalidPublication = errors.New("generation: candidate does not extend the current cell generation")
 )
 
+// noRetainedHistoryFloor indicates that no history is retained.
+const noRetainedHistoryFloor int64 = -1
+
 // GenerationIdentity is the complete cell, environment, incarnation and generation identity.
 type GenerationIdentity struct {
 	// CellReference is the exact opaque registry reference for the cell.
@@ -127,13 +130,15 @@ func (s *GenerationStore) release() error {
 	s.mu.Unlock()
 
 	err := error(nil)
+	defer func() {
+		s.mu.Lock()
+		s.closeErr = err
+		close(done)
+		s.mu.Unlock()
+	}()
 	if closeFn != nil {
 		err = closeFn()
 	}
-	s.mu.Lock()
-	s.closeErr = err
-	close(done)
-	s.mu.Unlock()
 	return err
 }
 
@@ -204,7 +209,7 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 	if spec.Identity.CellReference == "" || spec.Identity.EnvironmentID == "" || spec.Identity.Incarnation == "" {
 		return nil, errors.New("generation: complete cell, environment and incarnation identity is required")
 	}
-	if spec.Identity.Number < 0 || spec.HistoryFloor < -1 {
+	if spec.Identity.Number < 0 || spec.HistoryFloor < noRetainedHistoryFloor {
 		return nil, errors.New("generation: generation must not be negative and history floor must not be less than -1")
 	}
 	if spec.FlagSpecVersion == "" {
@@ -476,13 +481,15 @@ func (s *GenerationSet) Close() error {
 	}
 	s.mu.Unlock()
 	err := error(nil)
+	defer func() {
+		s.mu.Lock()
+		s.closeErr = err
+		close(done)
+		s.mu.Unlock()
+	}()
 	if closePrevious {
 		err = previous.closeStores()
 	}
-	s.mu.Lock()
-	s.closeErr = err
-	close(done)
-	s.mu.Unlock()
 	return err
 }
 
@@ -598,11 +605,14 @@ func (p *GenerationPin) Release() error {
 	done := make(chan struct{})
 	p.releaseDone = done
 	p.mu.Unlock()
-	err := p.generation.releasePin()
-	p.mu.Lock()
-	p.releaseErr = err
-	close(done)
-	p.mu.Unlock()
+	err := error(nil)
+	defer func() {
+		p.mu.Lock()
+		p.releaseErr = err
+		close(done)
+		p.mu.Unlock()
+	}()
+	err = p.generation.releasePin()
 	return err
 }
 

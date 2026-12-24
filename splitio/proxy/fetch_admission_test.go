@@ -659,7 +659,7 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		assertFullCapacity(t, admission, 1)
 	})
 
-	t.Run("hook preserves serial-cell order and eventual completion", func(t *testing.T) {
+	t.Run("hook preserves serial-cell order and bounded cross-cell progress", func(t *testing.T) {
 		const capacity = int64(2)
 		queued := make(chan struct{}, 4)
 		admission, err := newFetchAdmissionWithWaiterQueued(conf.ResourceConfig{FetchPermits: capacity}, func() { queued <- struct{}{} })
@@ -730,6 +730,9 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 		}
 		if seen[cellGrant{cell: "A", turn: 0}] > seen[cellGrant{cell: "A", turn: 1}] {
 			t.Fatalf("cell A grants arrived out of order: %+v", seen)
+		}
+		if seen[cellGrant{cell: "B", turn: 0}] > seen[cellGrant{cell: "A", turn: 1}] {
+			t.Fatalf("cell B progressed after cell A second turn: %+v", seen)
 		}
 		for range 2 {
 			select {

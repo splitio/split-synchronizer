@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,6 +20,44 @@ func newTestGenerationStore(value string) (*GenerationStore, *atomic.Int64) {
 		closes.Add(1)
 		return nil
 	}), &closes
+}
+
+func newPanicTestGenerationStore(panicValue any) (*GenerationStore, *atomic.Int64) {
+	var closes atomic.Int64
+	return NewGenerationStore("shared-flags", func() error {
+		closes.Add(1)
+		panic(panicValue)
+	}), &closes
+}
+
+func requireGenerationClosePanic(t *testing.T, want any, closeFn func() error) {
+	t.Helper()
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = closeFn()
+	}()
+	if recovered != want {
+		t.Fatalf("close panic = %#v, want exact sentinel %#v", recovered, want)
+	}
+}
+
+func checkGenerationRepeatedCloseReturns(t *testing.T, name string, closeFn func() error) {
+	t.Helper()
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		// Only bounded completion is under test, not a panic-to-error policy.
+		_ = closeFn()
+	}()
+	select {
+	case recovered := <-done:
+		if recovered != nil {
+			t.Errorf("%s repeated call panicked: %v", name, recovered)
+		}
+	case <-time.After(time.Second):
+		t.Errorf("%s repeated call did not return within one second", name)
+	}
 }
 
 func testGenerationSpec(number int64, stores map[string]*GenerationStore) GenerationSpec {
@@ -68,8 +107,7 @@ func validateTestSnapshot(snapshot GenerationSnapshot) error {
 	return nil
 }
 
-func generationCloseWaiterAtTopFrame(targetFrame string) bool {
-	buffer := make([]byte, 1<<20)
+func generationCloseWaiterAtTopFrame(targetFrame string, buffer []byte) ([]byte, bool) {
 	for {
 		n := runtime.Stack(buffer, true)
 		if n == len(buffer) {
@@ -82,10 +120,10 @@ func generationCloseWaiterAtTopFrame(targetFrame string) bool {
 				continue
 			}
 			if strings.HasPrefix(strings.TrimSpace(lines[1]), targetFrame+"(") {
-				return true
+				return buffer, true
 			}
 		}
-		return false
+		return buffer, false
 	}
 }
 
@@ -93,11 +131,15 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
+	buffer := make([]byte, 1<<20)
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
 	for {
-		if generationCloseWaiterAtTopFrame(targetFrame) {
+		var found bool
+		buffer, found = generationCloseWaiterAtTopFrame(targetFrame, buffer)
+		if found {
 			return nil, false
 		}
-		runtime.Gosched()
 		select {
 		case err := <-laterDone:
 			t.Error("later close returned before entering its completion wait")
@@ -105,7 +147,7 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 		case <-deadline.C:
 			t.Errorf("later close did not enter completion wait at top frame %s", targetFrame)
 			return nil, false
-		default:
+		case <-poll.C:
 		}
 	}
 }
@@ -114,12 +156,13 @@ func runGatedConcurrentClose(
 	t *testing.T,
 	firstClose func() error,
 	laterClose func() error,
-	laterWaitFrame string,
+	laterWaitMethod any,
 	closeStarted <-chan struct{},
 	finishClose chan struct{},
 	checkImmediateState func(),
 ) (error, error) {
 	t.Helper()
+	laterWaitFrame := runtime.FuncForPC(reflect.ValueOf(laterWaitMethod).Pointer()).Name()
 	firstDone := make(chan error, 1)
 	laterDone := make(chan error, 1)
 	var finishOnce sync.Once
@@ -591,6 +634,54 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		}
 	})
 
+	t.Run("store close panic releases later waiter", func(t *testing.T) {
+		closePanic := errors.New("store close panic")
+		store, closes := newPanicTestGenerationStore(closePanic)
+		if err := store.retain(); err != nil {
+			t.Fatalf("retain: %v", err)
+		}
+		requireGenerationClosePanic(t, closePanic, store.release)
+		checkGenerationRepeatedCloseReturns(t, "store release", store.release)
+		if got := closes.Load(); got != 1 {
+			t.Errorf("store closes = %d, want exactly 1", got)
+		}
+	})
+
+	t.Run("set close panic releases later waiter", func(t *testing.T) {
+		closePanic := errors.New("set close panic")
+		store, closes := newPanicTestGenerationStore(closePanic)
+		generations := NewGenerationSet()
+		publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{"flags": store}))
+		requireGenerationClosePanic(t, closePanic, generations.Close)
+		checkGenerationRepeatedCloseReturns(t, "set close", generations.Close)
+		if got := closes.Load(); got != 1 {
+			t.Errorf("store closes = %d, want exactly 1", got)
+		}
+	})
+
+	t.Run("pin close panic releases later waiter", func(t *testing.T) {
+		closePanic := errors.New("pin close panic")
+		store, closes := newPanicTestGenerationStore(closePanic)
+		generations := NewGenerationSet()
+		publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{"flags": store}))
+		pin, err := generations.Pin()
+		if err != nil {
+			t.Fatalf("Pin: %v", err)
+		}
+		publishTestGeneration(t, generations, testGenerationSpec(2, map[string]*GenerationStore{}))
+		if got := closes.Load(); got != 0 {
+			t.Fatalf("store closes before pinned generation drained = %d, want 0", got)
+		}
+		requireGenerationClosePanic(t, closePanic, pin.Release)
+		checkGenerationRepeatedCloseReturns(t, "pin release", pin.Release)
+		if got := closes.Load(); got != 1 {
+			t.Errorf("store closes = %d, want exactly 1", got)
+		}
+		if err := generations.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
 	t.Run("pin release waits for concurrent close completion", func(t *testing.T) {
 		closeStarted := make(chan struct{})
 		finishClose := make(chan struct{})
@@ -609,7 +700,7 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 			t.Fatalf("Pin: %v", err)
 		}
 		publishTestGeneration(t, generations, testGenerationSpec(2, map[string]*GenerationStore{}))
-		firstErr, laterErr := runGatedConcurrentClose(t, pin.Release, pin.Release, "github.com/splitio/split-synchronizer/v5/splitio/proxy.(*GenerationPin).Release", closeStarted, finishClose, func() {
+		firstErr, laterErr := runGatedConcurrentClose(t, pin.Release, pin.Release, (*GenerationPin).Release, closeStarted, finishClose, func() {
 			if _, err := pin.Snapshot(); !errors.Is(err, ErrGenerationPinReleased) {
 				t.Errorf("Snapshot during release error = %v, want ErrGenerationPinReleased", err)
 			}
@@ -641,7 +732,7 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		})
 		generations := NewGenerationSet()
 		publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{"flags": store}))
-		firstErr, laterErr := runGatedConcurrentClose(t, generations.Close, generations.Close, "github.com/splitio/split-synchronizer/v5/splitio/proxy.(*GenerationSet).Close", closeStarted, finishClose, func() {
+		firstErr, laterErr := runGatedConcurrentClose(t, generations.Close, generations.Close, (*GenerationSet).Close, closeStarted, finishClose, func() {
 			if _, err := generations.Pin(); !errors.Is(err, ErrGenerationClosed) {
 				t.Errorf("Pin during close error = %v, want ErrGenerationClosed", err)
 			}
@@ -671,7 +762,7 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		if err := store.retain(); err != nil {
 			t.Fatalf("retain: %v", err)
 		}
-		firstErr, laterErr := runGatedConcurrentClose(t, store.release, store.release, "github.com/splitio/split-synchronizer/v5/splitio/proxy.(*GenerationStore).release", closeStarted, finishClose, func() {
+		firstErr, laterErr := runGatedConcurrentClose(t, store.release, store.release, (*GenerationStore).release, closeStarted, finishClose, func() {
 			if err := store.retain(); !errors.Is(err, ErrGenerationRetired) {
 				t.Errorf("retain during close error = %v, want ErrGenerationRetired", err)
 			}
