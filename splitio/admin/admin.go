@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net/http"
@@ -143,4 +144,9 @@ func (a *AdminServer) Start() error {
 		return a.server.ListenAndServeTLS("", "") // cert & key set in TLSConfig option
 	}
 	return a.server.ListenAndServe()
+}
+
+// Shutdown gracefully stops the admin HTTP server.
+func (a *AdminServer) Shutdown(ctx context.Context) error {
+	return a.server.Shutdown(ctx)
 }

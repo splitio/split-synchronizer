@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/signal"
@@ -41,6 +42,7 @@ type RuntimeImpl struct {
 	osSignals          chan os.Signal
 	appMonitor         application.MonitorIterface
 	servicesMonitor    services.MonitorIterface
+	proxyDrainHook     func(context.Context)
 }
 
 // NewRuntime constructs a RuntimeImpl object
@@ -68,6 +70,11 @@ func NewRuntime(
 		appMonitor:         appMonitor,
 		servicesMonitor:    servicesMonitor,
 	}
+}
+
+// SetProxyDrainHook registers the coordinated proxy shutdown hook.
+func (r *RuntimeImpl) SetProxyDrainHook(hook func(context.Context)) {
+	r.proxyDrainHook = hook
 }
 
 // RegisterShutdownHandler installs a shutdown handler that will be triggered when a SIGTERM/SIGQUIT/SIGINT is received
@@ -107,6 +114,12 @@ func (r *RuntimeImpl) Shutdown() {
 	}
 	r.appMonitor.Stop()
 	r.servicesMonitor.Stop()
+
+	if r.proxyDrainHook != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r.proxyDrainHook(ctx)
+	}
 
 	r.logger.Info(" * Shutdown complete - see you soon!")
 	r.blocker <- struct{}{}

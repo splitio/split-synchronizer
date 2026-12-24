@@ -661,9 +661,14 @@ func isolatedStartTest(t *testing.T) bool {
 	if os.Getenv(startChildEnv) == t.Name() {
 		return true
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("child run of %s exceeded its 90s cleanup bound: %v\n%s", t.Name(), ctx.Err(), out)
+	}
 	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatalf("child run of %s failed: %v\n%s", t.Name(), err, out)
 	}
@@ -2352,5 +2357,29 @@ func TestBootPeekFailureThenRedisFullReadFailsExits2(t *testing.T) {
 	}
 	if !logger.has("redis state holds no entities") {
 		t.Errorf("expected the empty redis state to fall back\nlogs:\n%s", logger.dump())
+	}
+}
+
+func TestOnlineStartFailsWhenSDKPortInUse(t *testing.T) {
+	if !isolatedStartTest(t) {
+		return
+	}
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	cfg.Storage.Redis.Enabled = false
+	cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
+	addr := net.JoinHostPort("0.0.0.0", strconv.FormatInt(cfg.Server.Port, 10))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("occupy SDK port: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	select {
+	case err := <-done:
+		assertStartExit(t, err, common.ExitTaskInitialization, logger)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Start did not return ExitTaskInitialization with the SDK port occupied\nlogs:\n%s", logger.dump())
 	}
 }

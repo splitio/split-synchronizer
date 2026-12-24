@@ -1,10 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -488,20 +488,26 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 
 	bootAdminServer.stop()
-	go func() {
-		if err := adminServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error(fmt.Sprintf("admin server stopped: %v", err))
-		}
-	}()
-
 	proxyAPI := New(proxyOptions)
-	go proxyAPI.Start()
+	rtm.SetProxyDrainHook(func(ctx context.Context) {
+		proxyShutdown(ctx, proxyAPI, adminServer,
+			impressionTask,
+			impressionCountTask,
+			eventsTask,
+			telemetryConfigTask,
+			telemetryUsageTask,
+			telemetryKeysClientSideTask,
+			telemetryKeysServerSideTask,
+		)
+	})
 
 	rtm.RegisterShutdownHandler()
 	// Past this point the process serves until shutdown, so the restored boot DB is kept.
 	keepBootDB = true
-	rtm.Block()
-	return nil
+	return serveUntilShutdown(rtm.Block,
+		serverSpec{name: "admin server", addr: serverAddr(cfg.Admin.Host, int(cfg.Admin.Port)), start: adminServer.Start, exitCode: common.ExitAdminError},
+		serverSpec{name: "proxy API", addr: serverAddr(cfg.Server.Host, int(cfg.Server.Port)), start: proxyAPI.Start, exitCode: common.ExitTaskInitialization},
+	)
 }
 
 var (

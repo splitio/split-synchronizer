@@ -1,7 +1,9 @@
 package caching
 
 import (
+	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -50,17 +52,49 @@ func MakeMySegmentsEntries(key string) []string {
 	}
 }
 
-// MakeProxyCache creates and configures a split-proxy-ready cache
-func MakeProxyCache() *gincache.Middleware {
-	return gincache.New(&gincache.Options{
+// ProxyCache evicts cached responses and prevents pre-eviction handlers from inserting into the current epoch.
+type ProxyCache struct {
+	*gincache.Middleware
+	epoch atomic.Uint64
+}
+
+func decorateKey(epoch uint64, rawKey string) string {
+	return strconv.FormatUint(epoch, 10) + "::" + rawKey
+}
+
+// MakeProxyCache creates and configures a split-proxy-ready cache.
+func MakeProxyCache() *ProxyCache {
+	cache := &ProxyCache{}
+	cache.Middleware = gincache.New(&gincache.Options{
 		SuccessfulOnly: true, // we're not interested in caching non-200 responses
 		Size:           cacheSize,
-		KeyFactory:     keyFactoryFN,
+		KeyFactory: func(ctx *gin.Context) string {
+			return decorateKey(cache.epoch.Load(), keyFactoryFN(ctx))
+		},
 		// we make each request handler responsible for generating the surrogates.
 		// this way we can use segment names as surrogates for mysegments & segment changes
 		// with a lot less work
 		SurrogateFactory: func(ctx *gin.Context) []string { return ctx.GetStringSlice(SurrogateContextKey) },
 	})
+	return cache
+}
+
+// Evict advances the epoch before removing the previously current raw key.
+func (c *ProxyCache) Evict(rawKey string) {
+	previousEpoch := c.epoch.Add(1) - 1
+	c.Middleware.Evict(decorateKey(previousEpoch, rawKey))
+}
+
+// EvictBySurrogate advances the epoch before evicting entries by surrogate.
+func (c *ProxyCache) EvictBySurrogate(surrogate string) {
+	c.epoch.Add(1)
+	c.Middleware.EvictBySurrogate(surrogate)
+}
+
+// EvictAll advances the epoch before evicting all entries.
+func (c *ProxyCache) EvictAll() {
+	c.epoch.Add(1)
+	c.Middleware.EvictAll()
 }
 
 func keyFactoryFN(ctx *gin.Context) string {

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 
-	"github.com/splitio/gincache"
 	"github.com/splitio/go-split-commons/v10/service"
 	cmnStorage "github.com/splitio/go-split-commons/v10/storage"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -23,6 +23,24 @@ import (
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
 )
+
+// Handle is the Gin middleware entry point implemented by HTTP caches.
+type Handle interface {
+	Handle(*gin.Context)
+}
+
+// CacheFlusher evicts HTTP cache entries.
+type CacheFlusher interface {
+	EvictAll()
+	Evict(key string)
+	EvictBySurrogate(surrogate string)
+}
+
+// Cache combines the middleware and eviction capabilities used by the proxy.
+type Cache interface {
+	Handle
+	CacheFlusher
+}
 
 // Options struct to set options for Proxy mode.
 type Options struct {
@@ -84,7 +102,7 @@ type Options struct {
 	Telemetry storage.ProxyEndpointTelemetry
 
 	// HTTP cache
-	Cache *gincache.Middleware
+	Cache Cache
 
 	// Proxy TLS configuration
 	TLSConfig *tls.Config
@@ -117,6 +135,11 @@ func (s *API) Start() error {
 		return s.server.ListenAndServeTLS("", "") // cert & key set in TLSConfig option
 	}
 	return s.server.ListenAndServe()
+}
+
+// Shutdown gracefully shuts down the SDK API server.
+func (s *API) Shutdown(ctx context.Context) error {
+	return s.server.Shutdown(ctx)
 }
 
 // New instantiates a new Server

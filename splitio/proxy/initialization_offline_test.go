@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -522,5 +526,114 @@ func TestOfflineWarnsWhenSnapshotReferencesLargeSegments(t *testing.T) {
 	}
 	if !strings.Contains(msg, "default treatment") {
 		t.Errorf("warning should say flags return the default treatment: %q", msg)
+	}
+}
+
+func offlineServingTestConfig(t *testing.T) *pconf.Main {
+	t.Helper()
+	cfg := startTestConfig(t, "", startTestPrefix(t))
+	cfg.Apikey = ""
+	cfg.Offline = true
+	cfg.Storage.Redis.Enabled = false
+	cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+	cfg.Admin.Username = ""
+	cfg.Admin.Password = ""
+	return cfg
+}
+
+func offlineServingAddresses(cfg *pconf.Main) (string, string) {
+	return net.JoinHostPort(cfg.Server.Host, strconv.FormatInt(cfg.Server.Port, 10)),
+		net.JoinHostPort(cfg.Admin.Host, strconv.FormatInt(cfg.Admin.Port, 10))
+}
+
+func waitForTCPListener(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("listener %s did not start: %v", addr, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestOfflineStartFailsWhenFinalServerPortInUse(t *testing.T) {
+	if !isolatedStartTest(t) {
+		return
+	}
+	tests := []struct {
+		name     string
+		admin    bool
+		wantCode int
+	}{
+		{name: "SDK", wantCode: common.ExitTaskInitialization},
+		{name: "admin", admin: true, wantCode: common.ExitAdminError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := offlineServingTestConfig(t)
+			_, adminAddr := offlineServingAddresses(cfg)
+			occupiedAddr := net.JoinHostPort("0.0.0.0", strconv.FormatInt(cfg.Server.Port, 10))
+			if tt.admin {
+				occupiedAddr = adminAddr
+			}
+			listener, err := net.Listen("tcp", occupiedAddr)
+			if err != nil {
+				t.Fatalf("occupy %s port: %v", tt.name, err)
+			}
+			defer func() { _ = listener.Close() }()
+
+			logger := &startTestLogger{}
+			done := startInBackground(logger, cfg)
+			select {
+			case err := <-done:
+				assertStartExit(t, err, tt.wantCode, logger)
+			case <-time.After(3 * time.Second):
+				t.Errorf("Start did not return initialization exit %d with the %s port occupied\nlogs:\n%s", tt.wantCode, tt.name, logger.dump())
+			}
+		})
+	}
+}
+
+func TestOfflineGracefulShutdownStopsSDKAndAdminServers(t *testing.T) {
+	if !isolatedStartTest(t) {
+		return
+	}
+	cfg := offlineServingTestConfig(t)
+	sdkAddr, adminAddr := offlineServingAddresses(cfg)
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForTCPListener(t, sdkAddr)
+	waitForTCPListener(t, adminAddr)
+
+	client := &http.Client{Timeout: time.Second}
+	response, err := client.Get("http://" + adminAddr + "/shutdown/stop/graceful")
+	if err != nil {
+		t.Fatalf("request graceful shutdown: %v\nlogs:\n%s", err, logger.dump())
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("graceful shutdown status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("graceful Start returned error: %v\nlogs:\n%s", err, logger.dump())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Start did not return after graceful shutdown\nlogs:\n%s", logger.dump())
+	}
+	for _, addr := range []string{sdkAddr, adminAddr} {
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			t.Errorf("old listener %s still accepts connections after Start returned", addr)
+		}
 	}
 }
