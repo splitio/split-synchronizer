@@ -1011,13 +1011,12 @@ func TestCommitRefusesDestinationWithGenerationManifest(t *testing.T) {
 	assert.Equal(t, int64(42), readStoredSplitCursor(t, path))
 }
 
-func TestIncrementalCommitIncarnationAndGenerationOrdering(t *testing.T) {
-	t.Run("older incarnation cannot overwrite a newer one", func(t *testing.T) {
+func TestIncrementalCommitGenerationOrdering(t *testing.T) {
+	t.Run("older generation cannot overwrite a newer one", func(t *testing.T) {
 		previousManifest := incrementalCommitManifest(7, 42)
 		path := newIncrementalCommitDestination(t, "current", "42", previousManifest)
 		persistence, _ := newIncrementalCommitCandidate(t, "stale", "43")
-		older := incrementalCommitManifest(8, 43)
-		older.Incarnation = previousManifest.Incarnation - 1
+		older := incrementalCommitManifest(6, 43)
 
 		err := persistence.CommitIncremental(context.Background(), path, older)
 		require.Error(t, err)
@@ -1025,19 +1024,7 @@ func TestIncrementalCommitIncarnationAndGenerationOrdering(t *testing.T) {
 		assert.NotErrorIs(t, err, ErrCandidatePersistenceUnchanged)
 		assert.Equal(t, previousManifest, readCommittedManifest(t, path))
 		assert.Equal(t, "current", readBoltContents(t, path)["flags"]["split-a"])
-	})
-
-	t.Run("newer incarnation may restart the generation sequence", func(t *testing.T) {
-		previousManifest := incrementalCommitManifest(7, 42)
-		path := newIncrementalCommitDestination(t, "current", "42", previousManifest)
-		persistence, _ := newIncrementalCommitCandidate(t, "new", "43")
-		restarted := incrementalCommitManifest(1, 43)
-		restarted.Incarnation = previousManifest.Incarnation + 1
-
-		require.NoError(t, persistence.CommitIncremental(context.Background(), path, restarted))
-		assert.Equal(t, restarted, readCommittedManifest(t, path))
-		assert.Equal(t, "new", readBoltContents(t, path)["flags"]["split-a"])
-		assert.Equal(t, int64(43), readStoredSplitCursor(t, path))
+		assert.Equal(t, int64(42), readStoredSplitCursor(t, path))
 	})
 
 	t.Run("same generation exact retry is unchanged without writes", func(t *testing.T) {
@@ -1248,7 +1235,6 @@ func TestGenerationPersistenceEndToEndReopen(t *testing.T) {
 		SpecVersion:     "1.2",
 		FlagSets:        []string{"set-a"},
 		Generation:      3,
-		Incarnation:     1,
 		HistoryFloor:    -1,
 		Cursors: GenerationCursors{
 			Splits:            42,
