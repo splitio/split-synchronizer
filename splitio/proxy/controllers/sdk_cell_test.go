@@ -211,13 +211,6 @@ func (o *cellRequestObserver) recordKey(key caching.GenerationKey) {
 	o.mu.Unlock()
 }
 
-func (o *cellRequestObserver) reset() {
-	o.mu.Lock()
-	o.events = nil
-	o.keys = nil
-	o.mu.Unlock()
-}
-
 func (o *cellRequestObserver) snapshot() ([]string, []caching.GenerationKey) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
