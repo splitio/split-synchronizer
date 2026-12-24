@@ -2,8 +2,10 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -32,9 +34,8 @@ func testGenerationManifest() GenerationManifest {
 		SpecVersion:     "1.2",
 		FlagSets:        []string{"set-a", "set-b"},
 		Generation:      7,
-		Incarnation:     3,
 		HistoryFloor:    11,
-		Cursors:         GenerationCursors{Splits: 21, RuleBasedSegments: 22, Segments: map[string]int64{"seg": 23}, LargeSegments: map[string]int64{}},
+		Cursors:         GenerationCursors{Splits: 21, RuleBasedSegments: 22, Segments: map[string]int64{"seg": 23}, LargeSegments: map[string]int64{"large": 24}},
 		Complete:        true,
 	}
 }
@@ -116,7 +117,6 @@ func TestGenerationManifestRoundTripAndIdentityValidation(t *testing.T) {
 		"flag sets":            func(m *GenerationManifest) { m.FlagSets = []string{"set-a"} },
 		"large segment cursor": func(m *GenerationManifest) { m.Cursors.LargeSegments = map[string]int64{"large": 12} },
 		"generation":           func(m *GenerationManifest) { m.Generation++ },
-		"incarnation":          func(m *GenerationManifest) { m.Incarnation++ },
 		"history floor":        func(m *GenerationManifest) { m.HistoryFloor-- },
 		"split cursor":         func(m *GenerationManifest) { m.Cursors.Splits++ },
 		"rule cursor":          func(m *GenerationManifest) { m.Cursors.RuleBasedSegments++ },
@@ -222,12 +222,14 @@ func TestReadGenerationManifestRejectsInvalidIdentityAndHistory(t *testing.T) {
 		wantErr string
 	}{
 		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
-		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
 		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
 		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
 			// Only the segment cursor falls below the floor; splits (21) and rule-based segments (22) stay above it.
 			m.Cursors.Segments["seg"] = m.HistoryFloor - 1
+		}, wantErr: "exceeds cursor 10"},
+		{name: "history above large segment cursor", mutate: func(m *GenerationManifest) {
+			m.Cursors.LargeSegments["large"] = m.HistoryFloor - 1
 		}, wantErr: "exceeds cursor 10"},
 	}
 
@@ -257,13 +259,14 @@ func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
 		{name: "incomplete", mutate: func(m *GenerationManifest) { m.Complete = false }},
 		{name: "unsupported schema", mutate: func(m *GenerationManifest) { m.Schema = generationManifestSchema + 1 }},
 		{name: "zero generation", mutate: func(m *GenerationManifest) { m.Generation = 0 }},
-		{name: "zero incarnation", mutate: func(m *GenerationManifest) { m.Incarnation = 0 }},
 		{name: "history below empty marker", mutate: func(m *GenerationManifest) { m.HistoryFloor = -2 }},
 		{name: "history above split cursor", mutate: func(m *GenerationManifest) { m.HistoryFloor = m.Cursors.Splits + 1 }},
 		{name: "history above segment cursor", mutate: func(m *GenerationManifest) {
 			m.Cursors.Segments["seg"] = m.HistoryFloor - 1
 		}, wantErr: "exceeds cursor 10"},
-		{name: "large segment cursor", mutate: func(m *GenerationManifest) { m.Cursors.LargeSegments = map[string]int64{"large": 1} }},
+		{name: "history above large segment cursor", mutate: func(m *GenerationManifest) {
+			m.Cursors.LargeSegments = map[string]int64{"large": 1}
+		}, wantErr: "exceeds cursor 1"},
 	}
 
 	for _, tt := range tests {
@@ -285,41 +288,47 @@ func TestWriteGenerationManifestRejectsInvalidManifests(t *testing.T) {
 	}
 }
 
-func TestGenerationManifestRequiresEmptyLargeSegmentCursors(t *testing.T) {
-	db := newManifestTestDB(t)
-	for name, cursors := range map[string]map[string]int64{"nil": nil, "empty": {}} {
-		t.Run(name, func(t *testing.T) {
+func TestGenerationManifestLargeSegmentCursorDurability(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manifest.db")
+	db, err := persistent.NewBoltWrapper(path, nil)
+	if err != nil {
+		t.Fatalf("opening manifest database: %v", err)
+	}
+	defer func() { _ = db.Discard() }()
+	for _, test := range []struct {
+		name    string
+		cursors map[string]int64
+	}{
+		{name: "nil"},
+		{name: "empty", cursors: map[string]int64{}},
+		{name: "nonempty", cursors: map[string]int64{"large": 24}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			manifest := testGenerationManifest()
-			manifest.Cursors.LargeSegments = cursors
+			manifest.Cursors.LargeSegments = test.cursors
 			writeManifestForTest(t, db, manifest)
 			got, err := ReadGenerationManifest(db)
 			if err != nil {
-				t.Fatalf("manifest with empty large segment cursors rejected: %v", err)
+				t.Fatalf("manifest with large segment cursors rejected: %v", err)
 			}
-			if len(got.Cursors.LargeSegments) != 0 {
-				t.Fatalf("large segment cursors = %v, want empty", got.Cursors.LargeSegments)
+			if !reflect.DeepEqual(got.Cursors.LargeSegments, test.cursors) {
+				t.Fatalf("large segment cursors = %v, want %v", got.Cursors.LargeSegments, test.cursors)
 			}
 		})
 	}
-
-	previous := testGenerationManifest()
-	writeManifestForTest(t, db, previous)
-	manifest := previous
-	manifest.Cursors.LargeSegments = map[string]int64{"large": 24}
-	err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
-	if !errors.Is(err, ErrLargeSegmentsRebuildRequired) {
-		t.Fatalf("writing large segment cursors: %v, want ErrLargeSegmentsRebuildRequired", err)
+	if err := db.Discard(); err != nil {
+		t.Fatalf("closing manifest database before reopen: %v", err)
 	}
-	durable, err := ReadGenerationManifest(db)
+	db, err = persistent.NewBoltWrapper(path, nil)
 	if err != nil {
-		t.Fatalf("reading previous manifest after rejected write: %v", err)
+		t.Fatalf("reopening manifest database: %v", err)
 	}
-	if !reflect.DeepEqual(durable, previous) {
-		t.Fatalf("rejected write replaced durable manifest:\n got %+v\nwant %+v", durable, previous)
+	got, err := ReadGenerationManifest(db)
+	if err != nil {
+		t.Fatalf("reading large segment cursors after reopen: %v", err)
 	}
-	writeRawManifestForTest(t, db, manifest)
-	if _, err := ReadGenerationManifest(db); !errors.Is(err, ErrLargeSegmentsRebuildRequired) {
-		t.Fatalf("reading large segment cursors: %v, want ErrLargeSegmentsRebuildRequired", err)
+	if want := testGenerationManifest(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reopened manifest mismatch:\n got %+v\nwant %+v", got, want)
 	}
 }
 
@@ -332,85 +341,63 @@ func oversizedManifestJSON(size int) []byte {
 	return append(encoded, bytes.Repeat([]byte(" "), size-len(encoded))...)
 }
 
-func TestWriteGenerationManifestRejectsOversizedManifest(t *testing.T) {
-	db := newManifestTestDB(t)
-	previous := testGenerationManifest()
-	writeManifestForTest(t, db, previous)
-	manifest := testGenerationManifest()
-	manifest.Generation++
-	manifest.Cursors.Segments = map[string]int64{string(bytes.Repeat([]byte("s"), maxGenerationManifestBytes)): 1}
-	err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
-	if err == nil {
-		t.Fatal("oversized manifest was written; it would fail every later restore")
-	}
-	durable, readErr := ReadGenerationManifest(db)
-	if readErr != nil {
-		t.Fatalf("rejected write destroyed the previous durable identity: %v", readErr)
-	}
-	if !reflect.DeepEqual(previous, durable) {
-		t.Fatalf("rejected write replaced durable identity:\n got %+v\nwant %+v", durable, previous)
-	}
-}
-
-func TestGenerationManifestEnclosingFeasibility(t *testing.T) {
-	manifest := testGenerationManifest()
-	manifest.Generation++
-	manifest.Cursors.Segments = map[string]int64{"segment-a": 23, "segment-b": 24}
-	const otherEnclosingBytes = int64(97)
-	required, err := GenerationManifestRequiredBytes(manifest, otherEnclosingBytes)
-	if err != nil {
-		t.Fatalf("calculating enclosing requirement: %v", err)
-	}
+func generationManifestWithSerializedSize(t *testing.T, manifest GenerationManifest, size int) GenerationManifest {
+	t.Helper()
+	manifest.Cursors.Segments = map[string]int64{"s": 23}
 	encoded, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	independentRequired := int64(len(encoded)) + otherEnclosingBytes + 64
-	for name := range manifest.Cursors.Segments {
-		independentRequired += int64(40 + len(name))
+	padding := size - len(encoded)
+	if padding < 0 {
+		t.Fatalf("base manifest has %d bytes, cannot fit %d", len(encoded), size)
 	}
-	for name := range manifest.Cursors.LargeSegments {
-		independentRequired += int64(40 + len(name))
+	manifest.Cursors.Segments = map[string]int64{strings.Repeat("s", padding+1): 23}
+	encoded, err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if required != independentRequired {
-		t.Fatalf("requirement = %d, independent encoded/other/64/cursor formula = %d", required, independentRequired)
+	if len(encoded) != size {
+		t.Fatalf("padded manifest has %d bytes, want %d", len(encoded), size)
 	}
-	if required <= int64(len(encoded))+otherEnclosingBytes {
-		t.Fatalf("requirement %d does not include cursor-map ownership beyond serialized %d", required, len(encoded))
-	}
+	return manifest
+}
 
-	for _, tt := range []struct {
-		name    string
-		limit   int64
-		wantErr bool
+func TestWriteGenerationManifestRejectsOversizedManifest(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		size int
 	}{
-		{name: "above envelope", limit: required - 1, wantErr: true},
-		{name: "at envelope", limit: required},
-		{name: "below envelope with headroom", limit: required + 1},
+		{name: "below limit", size: maxGenerationManifestBytes - 1},
+		{name: "at limit", size: maxGenerationManifestBytes},
+		{name: "above limit", size: maxGenerationManifestBytes + 1},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			db := newManifestTestDB(t)
 			previous := testGenerationManifest()
 			writeManifestForTest(t, db, previous)
-			err := db.Update(func(tx *bolt.Tx) error {
-				return WriteGenerationManifestWithinEnvelope(tx, manifest, GenerationManifestEnvelope{
-					MaxBytes:   tt.limit,
-					OtherBytes: otherEnclosingBytes,
-				})
-			})
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("write error = %v, wantErr %v", err, tt.wantErr)
-			}
-			got, readErr := ReadGenerationManifest(db)
+			manifest := testGenerationManifest()
+			manifest.Generation++
+			manifest = generationManifestWithSerializedSize(t, manifest, test.size)
+			err := db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, manifest) })
+			durable, readErr := ReadGenerationManifest(db)
 			if readErr != nil {
 				t.Fatalf("reading durable identity: %v", readErr)
 			}
-			want := manifest
-			if tt.wantErr {
-				want = previous
+			if test.size > maxGenerationManifestBytes {
+				if err == nil {
+					t.Fatal("oversized manifest was written; it would fail every later restore")
+				}
+				if !reflect.DeepEqual(previous, durable) {
+					t.Fatalf("rejected write replaced durable identity:\n got %+v\nwant %+v", durable, previous)
+				}
+				return
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("durable identity mismatch:\n got %+v\nwant %+v", got, want)
+			if err != nil {
+				t.Fatalf("manifest at %d bytes was rejected: %v", test.size, err)
+			}
+			if !reflect.DeepEqual(manifest, durable) {
+				t.Fatalf("accepted write changed durable identity:\n got %+v\nwant %+v", durable, manifest)
 			}
 		})
 	}
@@ -421,6 +408,50 @@ func TestSameManifestStateComparesEnvironmentID(t *testing.T) {
 	right.EnvironmentID = "other"
 	if sameManifestState(left, right) {
 		t.Fatal("manifests with different environment IDs compare equal")
+	}
+}
+
+func TestIncrementalCommitExactRetryIgnoresFlagSetOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		flagSets      []string
+		wantUnchanged bool
+	}{
+		{name: "reversed exact retry", flagSets: []string{"set-b", "set-a"}, wantUnchanged: true},
+		{name: "genuinely different flag sets", flagSets: []string{"set-a", "set-c"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			durableManifest := incrementalCommitManifest(6, 42)
+			path := newIncrementalCommitDestination(t, "unchanged", "42", durableManifest)
+			persistence, _ := newIncrementalCommitCandidate(t, "unchanged", "42")
+			candidateManifest := incrementalCommitManifest(6, 42)
+			candidateManifest.FlagSets = tt.flagSets
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("reading durable bytes before retry: %v", err)
+			}
+			var writes []string
+			observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
+
+			err = persistence.commitIncremental(context.Background(), path, candidateManifest, observe)
+			if tt.wantUnchanged {
+				if !errors.Is(err, ErrCandidatePersistenceUnchanged) {
+					t.Fatalf("reordered exact retry error = %v, want ErrCandidatePersistenceUnchanged", err)
+				}
+			} else if err == nil || errors.Is(err, ErrCandidatePersistenceUnchanged) || errors.Is(err, ErrCandidatePersistenceStale) || err.Error() != "candidate diverges from durable generation 6" {
+				t.Fatalf("different flag-set error = %v, want candidate diverges from durable generation 6", err)
+			}
+			if len(writes) != 0 {
+				t.Fatalf("retry performed manifest/entity writes: %v", writes)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("reading durable bytes after retry: %v", err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("retry changed durable bytes")
+			}
+		})
 	}
 }
 

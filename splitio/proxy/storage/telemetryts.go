@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/storage"
@@ -75,9 +76,11 @@ type CellTelemetryRegistry struct {
 	global ProxyEndpointTelemetry
 	config CellTelemetryRegistryConfig
 
-	mu    sync.RWMutex
-	cells map[string]*cellTelemetry
-	order []string
+	// mu guards cells and order.
+	mu                 sync.RWMutex
+	cells              map[string]*cellTelemetry
+	order              []string
+	droppedCellUpdates atomic.Uint64
 }
 
 type cellTelemetry struct {
@@ -135,12 +138,24 @@ func (r *CellTelemetryRegistry) cell(reference string, create bool) *cellTelemet
 		defer lock.RUnlock()
 		return r.cells[reference]
 	}
+	lock.RLock()
+	if cell, ok := r.cells[reference]; ok {
+		lock.RUnlock()
+		return cell
+	}
+	if len(r.cells) >= r.config.MaxCells {
+		lock.RUnlock()
+		r.droppedCellUpdates.Add(1)
+		return nil
+	}
+	lock.RUnlock()
 	lock.Lock()
 	defer lock.Unlock()
 	if cell, ok := r.cells[reference]; ok {
 		return cell
 	}
 	if len(r.cells) >= r.config.MaxCells {
+		r.droppedCellUpdates.Add(1)
 		return nil
 	}
 	cell := newCellTelemetry(r.config)
@@ -155,6 +170,11 @@ func (r *CellTelemetryRegistry) CellReferences() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return append([]string(nil), r.order...)
+}
+
+// DroppedCellUpdates returns the number of nonempty cell updates rejected because MaxCells was exhausted.
+func (r *CellTelemetryRegistry) DroppedCellUpdates() uint64 {
+	return r.droppedCellUpdates.Load()
 }
 
 // RemoveCell deletes exactly reference's counters, cursor and request metrics.
@@ -260,6 +280,17 @@ func (r *CellTelemetryRegistry) Counters(reference string) ([]int64, bool) {
 	cell.mu.Lock()
 	defer cell.mu.Unlock()
 	return append([]int64(nil), cell.counters...), true
+}
+
+// CounterSnapshot returns detached counters and the cursor from one cell-lock acquisition.
+func (r *CellTelemetryRegistry) CounterSnapshot(reference string) ([]int64, int64, bool) {
+	cell := r.cell(reference, false)
+	if cell == nil {
+		return nil, 0, false
+	}
+	cell.mu.Lock()
+	defer cell.mu.Unlock()
+	return append([]int64(nil), cell.counters...), cell.cursor, true
 }
 
 // Cursor returns exactly reference's independent cursor.

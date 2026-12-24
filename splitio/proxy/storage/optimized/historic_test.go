@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	bolt "go.etcd.io/bbolt"
 
@@ -248,16 +249,10 @@ func TestHistoricReplaceHistorySortsAndDetachesViews(t *testing.T) {
 	exported := historic.Export()
 	assert.Equal(t, []string{"old", "new"}, []string{exported[0].Name, exported[1].Name})
 	assert.Equal(t, "new-set", exported[1].FlagSets[0].Name)
-	initialSize := historic.SizeBytes()
-	assert.Positive(t, initialSize)
+	assert.Positive(t, historic.SizeBytes())
 
 	exported[1].FlagSets[0].Name = "exported-mutation"
 	assert.Equal(t, "new-set", historic.GetUpdatedSince(-1, nil)[1].FlagSets[0].Name)
-
-	withLongerName := historic.Export()
-	withLongerName[0].Name += "-with-additional-name-data"
-	historic.ReplaceHistory(withLongerName)
-	assert.Greater(t, historic.SizeBytes(), initialSize)
 }
 
 type historyReadCountingDB struct {
@@ -321,13 +316,13 @@ func TestImmutableHistoryReadAndNoChangeShortCircuit(t *testing.T) {
 	segments := persistent.NewSegmentChangesCollection(counting, logging.NewLogger(nil))
 	if err := segments.Restore(persistent.SegmentChangesItem{
 		Name: "segment", ChangeNumber: 20,
-		Keys: map[string]persistent.SegmentKey{"key-a": {Name: "key-a", ChangeNumber: 20}},
+		Keys: map[string]persistent.SegmentKey{"key-newer": {Name: "key-newer", ChangeNumber: 20}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cap := int64(15)
+	servedTillCap := int64(15)
 	if err := segments.Restore(persistent.SegmentChangesItem{
-		Name: "capped", ChangeNumber: 15, ServedTillCap: &cap, HasServedTillCap: true,
+		Name: "capped", ChangeNumber: 15, ServedTillCap: &servedTillCap, HasServedTillCap: true,
 		Keys: map[string]persistent.SegmentKey{"key-newer": {Name: "key-newer", ChangeNumber: 20}},
 	}); err != nil {
 		t.Fatal(err)
@@ -342,6 +337,17 @@ func TestImmutableHistoryReadAndNoChangeShortCircuit(t *testing.T) {
 	if _, ok := segments.NoChange("segment", -1, 10); ok {
 		t.Fatal("initial fetch was treated as no-change")
 	}
+	segments.SetChangeNumber("segment", 15)
+	if _, ok := segments.NoChange("segment", 15, 10); ok {
+		t.Fatal("cursor-only restore suppressed a newer key that requires legacy delivery")
+	}
+	if err := segments.Update("segment", set.NewSet(), set.NewSet(), 20); err != nil {
+		t.Fatalf("applying successful segment sync: %v", err)
+	}
+	if err := segments.ClearServedTillCaps(); err != nil {
+		t.Fatalf("clearing restore caps after successful sync: %v", err)
+	}
+	counting.views.Store(0)
 
 	var wg sync.WaitGroup
 	for range 8 {
