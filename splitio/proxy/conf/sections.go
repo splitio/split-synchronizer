@@ -187,13 +187,20 @@ type CellConfig struct {
 	Redis           json.RawMessage `json:"redis,omitempty"`
 }
 
+const maskedSecret = "********"
+
+func maskSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return maskedSecret
+}
+
 // MarshalJSON masks upstream credentials and omits reserved per-cell Redis configuration.
 func (c CellConfig) MarshalJSON() ([]byte, error) {
 	type cellConfigJSON CellConfig
 	masked := cellConfigJSON(c)
-	if masked.UpstreamAPIKey != "" {
-		masked.UpstreamAPIKey = "********"
-	}
+	masked.UpstreamAPIKey = maskSecret(masked.UpstreamAPIKey)
 	masked.Redis = nil
 	return json.Marshal(masked)
 }
@@ -209,18 +216,15 @@ type CredentialBinding struct {
 func (c CredentialBinding) MarshalJSON() ([]byte, error) {
 	type credentialBindingJSON CredentialBinding
 	masked := credentialBindingJSON(c)
-	if masked.Credential != "" {
-		masked.Credential = "********"
-	}
+	masked.Credential = maskSecret(masked.Credential)
 	return json.Marshal(masked)
 }
 
 // ResourceConfig configures shared multi-environment resource limits
 type ResourceConfig struct {
-	FetchPermits    int64 `json:"fetchPermits" s-def:"2"`
-	MaxJitterMs     int64 `json:"maxJitterMs" s-def:"1000"`
-	MaxProcessBytes int64 `json:"maxProcessBytes" s-def:"1073741824"`
-	MaxCellBytes    int64 `json:"maxCellBytes" s-def:"536870912"`
+	FetchPermits int64 `json:"fetchPermits" s-def:"1"`
+	MaxJitterMs  int64 `json:"maxJitterMs" s-def:"1000"`
+	MaxCellBytes int64 `json:"maxCellBytes" s-def:"536870912"`
 }
 
 // Validate rejects Redis state options the writer does not support. It accepts anything while the feature is disabled.
