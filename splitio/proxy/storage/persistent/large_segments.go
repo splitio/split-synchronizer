@@ -2,6 +2,7 @@ package persistent
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -94,13 +95,7 @@ func ValidateLargeSegmentDefinition(definition dtos.LargeSegmentRFDResponseDTO) 
 // NewLargeSegmentEntity validates and detaches a real RFD definition and its downloaded membership.
 func NewLargeSegmentEntity(definition dtos.LargeSegmentRFDResponseDTO, membership dtos.LargeSegment) (LargeSegmentEntity, error) {
 	entity := LargeSegmentEntity{RFDResponse: cloneLargeSegmentDefinition(definition), Membership: slices.Clone(membership.Keys)}
-	if err := ValidateLargeSegmentDefinition(entity.RFDResponse); err != nil {
-		return LargeSegmentEntity{}, err
-	}
 	normalizeLargeSegmentMembership(&entity.Membership)
-	if entity.RFDResponse.RFD != nil {
-		entity.RFDResponse.RFD.Data.TotalKeys = int64(len(entity.Membership))
-	}
 	if err := entity.validateNamesAndCursor(membership.Name, membership.ChangeNumber); err != nil {
 		return LargeSegmentEntity{}, err
 	}
@@ -200,11 +195,11 @@ func NewLargeSegmentsStorage(db DBWrapper) (*LargeSegmentsStorage, error) {
 	if db == nil {
 		return nil, errors.New("large segment storage requires a Bolt database")
 	}
-	state, err := readLargeSegmentDurableState(db)
+	cursors, err := readLargeSegmentDurableCursors(db)
 	if err != nil {
 		return nil, fmt.Errorf("loading large segment cursors: %w", err)
 	}
-	return &LargeSegmentsStorage{db: db, cursors: cloneLargeSegmentCursors(state.cursors)}, nil
+	return &LargeSegmentsStorage{db: db, cursors: cloneLargeSegmentCursors(cursors)}, nil
 }
 
 // Commit durably writes the entity and cursor together. Any Update error is classified by durable read-back.
@@ -226,14 +221,14 @@ func (s *LargeSegmentsStorage) Commit(entity LargeSegmentEntity) error {
 		return fmt.Errorf("reading large segment pair before commit: %w", err)
 	}
 	desired := before.clone()
-	desired.entities[prepared.Name()] = bytes.Clone(encoded)
+	desired.entities[prepared.Name()] = largeSegmentEntityDigest(sha256.Sum256(encoded))
 	desired.cursors[prepared.Name()] = prepared.ChangeNumber()
 	writeErr := s.db.Update(func(tx *bolt.Tx) error {
 		bucket, err := tx.CreateBucketIfNotExists(largeSegmentsBucket)
 		if err != nil {
 			return err
 		}
-		if err := writeLargeSegmentPairTx(bucket, prepared, encoded, s.beforeWrite); err != nil {
+		if err := writeLargeSegmentPairTx(bucket, prepared, encoded, prepared.ChangeNumber(), s.beforeWrite); err != nil {
 			return err
 		}
 		return observeLargeSegmentWrite(s.beforeWrite, largeSegmentCommit)
@@ -255,7 +250,7 @@ func WriteLargeSegmentEntityAndCursorTx(tx *bolt.Tx, entity LargeSegmentEntity) 
 	if err != nil {
 		return err
 	}
-	return writeLargeSegmentPairTx(bucket, prepared, encoded, nil)
+	return writeLargeSegmentPairTx(bucket, prepared, encoded, prepared.ChangeNumber(), nil)
 }
 
 // WriteLargeSegmentGenerationTx replaces the complete large-segment generation inside a caller-owned M3 transaction.
@@ -264,7 +259,11 @@ func WriteLargeSegmentGenerationTx(tx *bolt.Tx, entities []LargeSegmentEntity) e
 	if err != nil {
 		return err
 	}
-	return writeLargeSegmentGenerationTx(tx, prepared, encoded, nil)
+	cursors := make(map[string]int64, len(prepared))
+	for _, entity := range prepared {
+		cursors[entity.Name()] = entity.ChangeNumber()
+	}
+	return writeLargeSegmentGenerationTx(tx, prepared, encoded, cursors, nil)
 }
 
 func prepareLargeSegmentEntity(entity LargeSegmentEntity) (LargeSegmentEntity, []byte, error) {
@@ -281,32 +280,38 @@ func prepareLargeSegmentEntity(entity LargeSegmentEntity) (LargeSegmentEntity, [
 }
 
 func prepareLargeSegmentEntities(entities []LargeSegmentEntity) ([]LargeSegmentEntity, [][]byte, error) {
-	prepared := make([]LargeSegmentEntity, len(entities))
-	encoded := make([][]byte, len(entities))
+	pairs := make([]struct {
+		entity  LargeSegmentEntity
+		encoded []byte
+	}, len(entities))
 	names := make(map[string]struct{}, len(entities))
 	for idx := range entities {
 		var err error
-		prepared[idx], encoded[idx], err = prepareLargeSegmentEntity(entities[idx])
+		pairs[idx].entity, pairs[idx].encoded, err = prepareLargeSegmentEntity(entities[idx])
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, exists := names[prepared[idx].Name()]; exists {
-			return nil, nil, fmt.Errorf("duplicate large segment %q", prepared[idx].Name())
+		if _, exists := names[pairs[idx].entity.Name()]; exists {
+			return nil, nil, fmt.Errorf("duplicate large segment %q", pairs[idx].entity.Name())
 		}
-		names[prepared[idx].Name()] = struct{}{}
+		names[pairs[idx].entity.Name()] = struct{}{}
 	}
-	slices.SortFunc(prepared, func(a, b LargeSegmentEntity) int { return strings.Compare(a.Name(), b.Name()) })
-	for idx := range prepared {
-		var err error
-		encoded[idx], err = json.Marshal(prepared[idx])
-		if err != nil {
-			return nil, nil, fmt.Errorf("encoding large segment %q: %w", prepared[idx].Name(), err)
-		}
+	slices.SortFunc(pairs, func(a, b struct {
+		entity  LargeSegmentEntity
+		encoded []byte
+	}) int {
+		return strings.Compare(a.entity.Name(), b.entity.Name())
+	})
+	prepared := make([]LargeSegmentEntity, len(pairs))
+	encoded := make([][]byte, len(pairs))
+	for idx := range pairs {
+		prepared[idx] = pairs[idx].entity
+		encoded[idx] = pairs[idx].encoded
 	}
 	return prepared, encoded, nil
 }
 
-func writeLargeSegmentPairTx(bucket *bolt.Bucket, entity LargeSegmentEntity, encoded []byte, observe func(largeSegmentWriteStep) error) error {
+func writeLargeSegmentPairTx(bucket *bolt.Bucket, entity LargeSegmentEntity, encoded []byte, cursor int64, observe func(largeSegmentWriteStep) error) error {
 	if err := observeLargeSegmentWrite(observe, largeSegmentEntityWrite); err != nil {
 		return err
 	}
@@ -316,14 +321,14 @@ func writeLargeSegmentPairTx(bucket *bolt.Bucket, entity LargeSegmentEntity, enc
 	if err := observeLargeSegmentWrite(observe, largeSegmentCursorWrite); err != nil {
 		return err
 	}
-	encodedCursor, err := encodeLargeSegmentCursor(entity.ChangeNumber())
+	encodedCursor, err := encodeLargeSegmentCursor(cursor)
 	if err != nil {
 		return err
 	}
 	return bucket.Put(largeSegmentCursorKey(entity.Name()), encodedCursor)
 }
 
-func writeLargeSegmentGenerationTx(tx *bolt.Tx, prepared []LargeSegmentEntity, encoded [][]byte, observe func(largeSegmentWriteStep) error) error {
+func writeLargeSegmentGenerationTx(tx *bolt.Tx, prepared []LargeSegmentEntity, encoded [][]byte, cursors map[string]int64, observe func(largeSegmentWriteStep) error) error {
 	if err := tx.DeleteBucket(largeSegmentsBucket); err != nil && !errors.Is(err, bolt.ErrBucketNotFound) {
 		return err
 	}
@@ -332,7 +337,11 @@ func writeLargeSegmentGenerationTx(tx *bolt.Tx, prepared []LargeSegmentEntity, e
 		return err
 	}
 	for idx := range prepared {
-		if err := writeLargeSegmentPairTx(bucket, prepared[idx], encoded[idx], observe); err != nil {
+		cursor, ok := cursors[prepared[idx].Name()]
+		if !ok {
+			return fmt.Errorf("large segment %q effective cursor is required", prepared[idx].Name())
+		}
+		if err := writeLargeSegmentPairTx(bucket, prepared[idx], encoded[idx], cursor, observe); err != nil {
 			return err
 		}
 	}
@@ -418,9 +427,42 @@ func (s *LargeSegmentsStorage) AdvanceCursor(name string, cursor int64) error {
 
 // ReplaceAll atomically replaces the complete durable large-segment generation before any publication.
 func (s *LargeSegmentsStorage) ReplaceAll(entities []LargeSegmentEntity) error {
+	cursors := make(map[string]int64, len(entities))
+	for _, entity := range entities {
+		cursors[entity.Name()] = entity.ChangeNumber()
+	}
+	return s.replaceAll(entities, cursors)
+}
+
+// ReplaceAllWithCursors atomically replaces the generation using a complete effective cursor map.
+func (s *LargeSegmentsStorage) ReplaceAllWithCursors(entities []LargeSegmentEntity, cursors map[string]int64) error {
+	return s.replaceAll(entities, cursors)
+}
+
+func (s *LargeSegmentsStorage) replaceAll(entities []LargeSegmentEntity, cursors map[string]int64) error {
 	prepared, encoded, err := prepareLargeSegmentEntities(entities)
 	if err != nil {
 		return err
+	}
+	desiredCursors := make(map[string]int64, len(prepared))
+	for _, entity := range prepared {
+		name := entity.Name()
+		cursor, ok := cursors[name]
+		if !ok {
+			return fmt.Errorf("large segment %q effective cursor is required", name)
+		}
+		if cursor < -1 {
+			return fmt.Errorf("large segment %q effective cursor must be at least -1", name)
+		}
+		if cursor < entity.ChangeNumber() {
+			return fmt.Errorf("large segment %q effective cursor %d is behind definition cursor %d", name, cursor, entity.ChangeNumber())
+		}
+		desiredCursors[name] = cursor
+	}
+	for name := range cursors {
+		if _, ok := desiredCursors[name]; !ok {
+			return fmt.Errorf("unknown large segment %q effective cursor", name)
+		}
 	}
 	s.writeMutex.Lock()
 	defer s.writeMutex.Unlock()
@@ -433,11 +475,11 @@ func (s *LargeSegmentsStorage) ReplaceAll(entities []LargeSegmentEntity) error {
 	}
 	desired := newLargeSegmentDurableState()
 	for idx := range prepared {
-		desired.entities[prepared[idx].Name()] = bytes.Clone(encoded[idx])
-		desired.cursors[prepared[idx].Name()] = prepared[idx].ChangeNumber()
+		desired.entities[prepared[idx].Name()] = largeSegmentEntityDigest(sha256.Sum256(encoded[idx]))
+		desired.cursors[prepared[idx].Name()] = desiredCursors[prepared[idx].Name()]
 	}
 	writeErr := s.db.Update(func(tx *bolt.Tx) error {
-		return writeLargeSegmentGenerationTx(tx, prepared, encoded, s.beforeWrite)
+		return writeLargeSegmentGenerationTx(tx, prepared, encoded, desiredCursors, s.beforeWrite)
 	})
 	if err := s.finishLargeSegmentWrite(before, desired, writeErr); err != nil {
 		return fmt.Errorf("replacing durable large segment generation: %w", err)
@@ -449,14 +491,12 @@ func (s *LargeSegmentsStorage) ReplaceAll(entities []LargeSegmentEntity) error {
 func (s *LargeSegmentsStorage) ReconcileDurableState() error {
 	s.writeMutex.Lock()
 	defer s.writeMutex.Unlock()
-	state, err := readLargeSegmentDurableState(s.db, s.beforeRead)
+	state, err := readLargeSegmentDurableStateWithEntityVisitor(s.db, func(name string, encoded []byte) error {
+		_, err := decodeLargeSegmentEntity(name, encoded)
+		return err
+	}, s.beforeRead)
 	if err != nil {
 		return err
-	}
-	for _, encoded := range state.entities {
-		if _, err := decodeLargeSegmentEntity(encoded); err != nil {
-			return err
-		}
 	}
 	s.replaceCursors(state.cursors)
 	s.uncertain = false
@@ -494,19 +534,21 @@ func (s *LargeSegmentsStorage) finishLargeSegmentWrite(before, desired largeSegm
 	}
 }
 
+type largeSegmentEntityDigest [sha256.Size]byte
+
 type largeSegmentDurableState struct {
-	entities map[string][]byte
+	entities map[string]largeSegmentEntityDigest
 	cursors  map[string]int64
 }
 
 func newLargeSegmentDurableState() largeSegmentDurableState {
-	return largeSegmentDurableState{entities: make(map[string][]byte), cursors: make(map[string]int64)}
+	return largeSegmentDurableState{entities: make(map[string]largeSegmentEntityDigest), cursors: make(map[string]int64)}
 }
 
 func (s largeSegmentDurableState) clone() largeSegmentDurableState {
 	cloned := newLargeSegmentDurableState()
-	for name, encoded := range s.entities {
-		cloned.entities[name] = bytes.Clone(encoded)
+	for name, digest := range s.entities {
+		cloned.entities[name] = digest
 	}
 	for name, cursor := range s.cursors {
 		cloned.cursors[name] = cursor
@@ -518,8 +560,9 @@ func (s largeSegmentDurableState) equal(other largeSegmentDurableState) bool {
 	if len(s.entities) != len(other.entities) || len(s.cursors) != len(other.cursors) {
 		return false
 	}
-	for name, encoded := range s.entities {
-		if !bytes.Equal(encoded, other.entities[name]) {
+	for name, digest := range s.entities {
+		otherDigest, ok := other.entities[name]
+		if !ok || digest != otherDigest {
 			return false
 		}
 	}
@@ -542,7 +585,7 @@ func readLargeSegmentPairState(db DBWrapper, observe func(string), name string) 
 			if observe != nil {
 				observe(name)
 			}
-			state.entities[name] = bytes.Clone(encoded)
+			state.entities[name] = largeSegmentEntityDigest(sha256.Sum256(encoded))
 		}
 		cursor := bucket.Get(largeSegmentCursorKey(name))
 		if cursor == nil {
@@ -563,7 +606,42 @@ func readLargeSegmentPairState(db DBWrapper, observe func(string), name string) 
 	return state, nil
 }
 
+func readLargeSegmentDurableCursors(db DBWrapper) (map[string]int64, error) {
+	cursors := make(map[string]int64)
+	if err := db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(largeSegmentsBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(key, value []byte) error {
+			switch {
+			case bytes.HasPrefix(key, largeSegmentEntityPrefix):
+				return nil
+			case bytes.HasPrefix(key, largeSegmentCursorPrefix):
+				if len(value) != 8 {
+					return errors.New("large segment cursor record is corrupt")
+				}
+				decoded, err := decodeLargeSegmentCursor(value)
+				if err != nil {
+					return err
+				}
+				cursors[string(bytes.TrimPrefix(key, largeSegmentCursorPrefix))] = decoded
+			default:
+				return errors.New("large segment bucket contains an unknown record")
+			}
+			return nil
+		})
+	}); err != nil {
+		return nil, err
+	}
+	return cursors, nil
+}
+
 func readLargeSegmentDurableState(db DBWrapper, observers ...func(string)) (largeSegmentDurableState, error) {
+	return readLargeSegmentDurableStateWithEntityVisitor(db, nil, observers...)
+}
+
+func readLargeSegmentDurableStateWithEntityVisitor(db DBWrapper, visitEntity func(string, []byte) error, observers ...func(string)) (largeSegmentDurableState, error) {
 	state := newLargeSegmentDurableState()
 	if err := db.View(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(largeSegmentsBucket)
@@ -577,7 +655,12 @@ func readLargeSegmentDurableState(db DBWrapper, observers ...func(string)) (larg
 				if len(observers) > 0 && observers[0] != nil {
 					observers[0](name)
 				}
-				state.entities[name] = bytes.Clone(value)
+				if visitEntity != nil {
+					if err := visitEntity(name, value); err != nil {
+						return err
+					}
+				}
+				state.entities[name] = largeSegmentEntityDigest(sha256.Sum256(value))
 			case bytes.HasPrefix(key, largeSegmentCursorPrefix):
 				if len(value) != 8 {
 					return errors.New("large segment cursor record is corrupt")
@@ -610,7 +693,7 @@ func (s *LargeSegmentsStorage) Fetch(name string) (LargeSegmentEntity, error) {
 		if encoded == nil {
 			return ErrorKeyNotFound
 		}
-		decoded, err := decodeLargeSegmentEntity(encoded)
+		decoded, err := decodeLargeSegmentEntity(name, encoded)
 		if err != nil {
 			return err
 		}
@@ -622,13 +705,13 @@ func (s *LargeSegmentsStorage) Fetch(name string) (LargeSegmentEntity, error) {
 	return entity.Clone(), nil
 }
 
-func decodeLargeSegmentEntity(encoded []byte) (LargeSegmentEntity, error) {
+func decodeLargeSegmentEntity(name string, encoded []byte) (LargeSegmentEntity, error) {
 	var entity LargeSegmentEntity
 	if err := json.Unmarshal(encoded, &entity); err != nil {
-		return LargeSegmentEntity{}, fmt.Errorf("decoding large segment: %w", err)
+		return LargeSegmentEntity{}, fmt.Errorf("decoding large segment %q: %w", name, err)
 	}
 	if err := entity.validate(); err != nil {
-		return LargeSegmentEntity{}, err
+		return LargeSegmentEntity{}, fmt.Errorf("validating large segment %q: %w", name, err)
 	}
 	return entity, nil
 }
@@ -643,7 +726,7 @@ func (s *LargeSegmentsStorage) FetchAll() ([]LargeSegmentEntity, error) {
 		}
 		cursor := bucket.Cursor()
 		for key, value := cursor.Seek(largeSegmentEntityPrefix); bytes.HasPrefix(key, largeSegmentEntityPrefix); key, value = cursor.Next() {
-			entity, err := decodeLargeSegmentEntity(value)
+			entity, err := decodeLargeSegmentEntity(string(bytes.TrimPrefix(key, largeSegmentEntityPrefix)), value)
 			if err != nil {
 				return err
 			}

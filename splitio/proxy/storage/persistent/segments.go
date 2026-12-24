@@ -513,13 +513,15 @@ func (c *SegmentChangesCollectionImpl) ChangeNumber(segment string) int64 {
 	return -1
 }
 
-// SetChangeNumber returns changeNumber
+// SetChangeNumber updates cursor metadata and conservatively caps serving.
+// Cursor-only restoration must use the legacy path until caps are cleared.
 func (c *SegmentChangesCollectionImpl) SetChangeNumber(segment string, cn int64) {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	c.segmentsTill[segment] = cn
+	c.servedTillCaps[segment] = cn
 }
 
 // Names returns a snapshot copy of the segment names currently stored
@@ -534,7 +536,7 @@ func (c *SegmentChangesCollectionImpl) Names() []string {
 }
 
 // NoChange returns an empty response without Bolt fetch or decode only when since equals the complete durable cursor.
-// The history floor, served-till cap and empty key semantics are evaluated from cursor metadata under the map lock.
+// The history floor and served-till cap are evaluated from cursor metadata under the map lock.
 func (c *SegmentChangesCollectionImpl) NoChange(name string, since, historyFloor int64) (*dtos.SegmentChangesDTO, bool) {
 	if since < 0 || (historyFloor >= 0 && since < historyFloor) {
 		return nil, false

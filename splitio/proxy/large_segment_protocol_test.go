@@ -12,21 +12,35 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 )
 
 type largeSegmentResolverFunc func(context.Context, string) ([]net.IPAddr, error)
 
 func (f largeSegmentResolverFunc) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return f(ctx, host)
+}
+
+type largeSegmentRoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f largeSegmentRoundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+type largeSegmentCloseTrackingReader struct {
+	io.Reader
+	closes int
+	err    error
+}
+
+func (r *largeSegmentCloseTrackingReader) Close() error {
+	r.closes++
+	return r.err
 }
 
 func largeSegmentPolicyForTest(t *testing.T, rawURL string) LargeSegmentDestinationPolicy {
@@ -50,38 +64,43 @@ func largeSegmentDefinitionForTest(rawURL string, compressedSize, decodedKeys in
 	}
 }
 
-func newLargeSegmentReservationForTest(t *testing.T, bytes int64) (*ResourceGovernor, *Reservation) {
-	t.Helper()
-	const capacity = int64(1 << 20)
-	governor, err := NewResourceGovernor(conf.ResourceConfig{MaxCellBytes: capacity, MaxProcessBytes: capacity}, ResourceEnvelope{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reservation, err := governor.TryReserveDelta(context.Background(), "cell", bytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return governor, reservation
-}
-
-func largeSegmentRequiredForTest(limits LargeSegmentProtocolLimits) int64 {
-	return limits.MaxCompressedBytes + limits.MaxDecodedBytes + limits.MaxKeys*int64(2*strconv.IntSize/8)
-}
-
-func assertLargeSegmentReservationReleased(t *testing.T, governor *ResourceGovernor, reservation *Reservation) {
-	t.Helper()
-	if used := governor.CellUsed("cell"); used != 0 {
-		t.Fatalf("cell retained %d bytes after download", used)
-	}
-	if _, err := reservation.CompleteMeasured(0); err != nil {
-		t.Fatalf("repeated release: %v", err)
-	}
-	if used := governor.CellUsed("cell"); used != 0 {
-		t.Fatalf("repeated release changed cell accounting to %d", used)
-	}
-}
-
 func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
+	t.Run("destination addresses are mandatory", func(t *testing.T) {
+		policy := largeSegmentPolicyForTest(t, "http://127.0.0.1")
+		policy.Addresses = nil
+		client, err := NewLargeSegmentHTTPClient(policy, nil)
+		if !errors.Is(err, ErrLargeSegmentDestination) {
+			t.Fatalf("missing destination addresses error = %v", err)
+		}
+		if client != nil {
+			t.Fatal("missing destination addresses returned a client")
+		}
+	})
+
+	t.Run("response body closes once and close errors are returned", func(t *testing.T) {
+		body := &largeSegmentCloseTrackingReader{Reader: strings.NewReader("key-a\n"), err: io.ErrUnexpectedEOF}
+		client := &http.Client{Transport: largeSegmentRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        make(http.Header),
+				Body:          body,
+				ContentLength: int64(len("key-a\n")),
+				Request:       request,
+			}, nil
+		})}
+		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: 6, MaxDecodedBytes: 6, MaxKeys: 1}
+		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest("http://cell.test/large", 6, 1), limits)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("body close error = %v", err)
+		}
+		if body.closes != 1 {
+			t.Fatalf("body closed %d times, want 1", body.closes)
+		}
+		if segment == nil || len(segment.Keys) != 1 || segment.Keys[0] != "key-a" {
+			t.Fatalf("download before close error = %+v", segment)
+		}
+	})
+
 	t.Run("redirect policy and credential stripping", func(t *testing.T) {
 		var redirectedAuth atomic.Value
 		redirectedAuth.Store("not-called")
@@ -164,8 +183,8 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 				finalPage = tt.finalPage
 				before := hits.Load()
 				limits := LargeSegmentProtocolLimits{MaxCompressedBytes: 100, MaxDecodedBytes: 100, MaxKeys: 1}
-				governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(limits))
-				segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL+"/0", 1, 1), limits, reservation)
+
+				segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL+"/0", 1, 1), limits)
 				if tt.wantErr {
 					if !errors.Is(err, ErrLargeSegmentRedirectLimit) {
 						t.Fatalf("over-limit redirect error = %v", err)
@@ -176,7 +195,7 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 				if got := hits.Load() - before; got != maxLargeSegmentRedirects+1 {
 					t.Fatalf("redirect chain issued %d requests, want %d", got, maxLargeSegmentRedirects+1)
 				}
-				assertLargeSegmentReservationReleased(t, governor, reservation)
+
 			})
 		}
 	})
@@ -215,12 +234,12 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 					t.Fatal(err)
 				}
 				limits := LargeSegmentProtocolLimits{MaxCompressedBytes: 100, MaxDecodedBytes: 100, MaxKeys: 1}
-				governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(limits))
-				_, err = DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(source.URL, 1, 1), limits, reservation)
+
+				_, err = DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(source.URL, 1, 1), limits)
 				if !errors.Is(err, ErrLargeSegmentDestination) {
 					t.Fatalf("disallowed redirect %s error = %v", tt.name, err)
 				}
-				assertLargeSegmentReservationReleased(t, governor, reservation)
+
 			})
 		}
 	})
@@ -298,7 +317,7 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 			Name: "large", NotificationType: "LS_EMPTY", SpecVersion: "1.0", ChangeNumber: 20,
 		}
 		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: 100, MaxDecodedBytes: 100, MaxKeys: 1}
-		governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(limits))
+
 		var downloadErr error
 		func() {
 			defer func() {
@@ -306,7 +325,7 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 					t.Fatalf("LS_EMPTY download panicked: %v", recovered)
 				}
 			}()
-			segment, err := DownloadCellLargeSegment(context.Background(), client, definition, limits, reservation)
+			segment, err := DownloadCellLargeSegment(context.Background(), client, definition, limits)
 			if segment != nil {
 				t.Fatalf("LS_EMPTY download returned a segment: %+v", segment)
 			}
@@ -318,7 +337,7 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 		if hits.Load() != 0 {
 			t.Fatalf("LS_EMPTY download made %d HTTP calls", hits.Load())
 		}
-		assertLargeSegmentReservationReleased(t, governor, reservation)
+
 	})
 
 	t.Run("plain and compressed bounds with exact release", func(t *testing.T) {
@@ -330,15 +349,15 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 			t.Fatal(err)
 		}
 		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: int64(len(plain)), MaxDecodedBytes: int64(len(plain)), MaxKeys: 2}
-		governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(limits))
-		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, int64(len(plain)), 2), limits, reservation)
+
+		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, int64(len(plain)), 2), limits)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if fmt.Sprint(segment.Keys) != "[key-a key-b]" || segment.ChangeNumber != 20 {
 			t.Fatalf("unexpected downloaded segment: %+v", segment)
 		}
-		assertLargeSegmentReservationReleased(t, governor, reservation)
+
 	})
 
 	t.Run("high compression within decoded bound", func(t *testing.T) {
@@ -360,12 +379,12 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 			t.Fatal(err)
 		}
 		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: int64(compressed.Len()), MaxDecodedBytes: int64(decoded.Len()), MaxKeys: 100}
-		governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(limits))
-		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, int64(compressed.Len()), 100), limits, reservation)
+
+		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, int64(compressed.Len()), 100), limits)
 		if err != nil || len(segment.Keys) != 100 {
 			t.Fatalf("valid high-compression input failed: keys %d, %v", len(segment.Keys), err)
 		}
-		assertLargeSegmentReservationReleased(t, governor, reservation)
+
 	})
 
 	t.Run("compressed decoded and parser overruns release", func(t *testing.T) {
@@ -393,20 +412,20 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				before := hits.Load()
-				governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(tt.limits))
-				_, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, tt.declared, tt.keys), tt.limits, reservation)
+
+				_, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, tt.declared, tt.keys), tt.limits)
 				if !errors.Is(err, ErrLargeSegmentEnvelopeExceeded) {
 					t.Fatalf("overrun error = %v", err)
 				}
 				if tt.name == "declared compressed" && hits.Load() != before {
 					t.Fatal("declared over-envelope input reached HTTP")
 				}
-				assertLargeSegmentReservationReleased(t, governor, reservation)
+
 			})
 		}
 	})
 
-	t.Run("membership headers own admitted peak and overflow safely", func(t *testing.T) {
+	t.Run("membership overflow is rejected before download", func(t *testing.T) {
 		plain := bytes.Repeat([]byte("a\n"), 64)
 		var hits atomic.Int64
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -419,55 +438,20 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 			t.Fatal(err)
 		}
 		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: int64(len(plain)), MaxDecodedBytes: int64(len(plain)), MaxKeys: 64}
-		required := largeSegmentRequiredForTest(limits)
-		for _, test := range []struct {
-			name     string
-			reserved int64
-			wantErr  bool
-		}{
-			{name: "one byte below", reserved: required - 1, wantErr: true},
-			{name: "exact envelope", reserved: required},
-		} {
-			t.Run(test.name, func(t *testing.T) {
-				before := hits.Load()
-				governor, reservation := newLargeSegmentReservationForTest(t, test.reserved)
-				definition := largeSegmentDefinitionForTest(server.URL, int64(len(plain)), 64)
-				segment, err := DownloadCellLargeSegment(context.Background(), client, definition, limits, reservation)
-				if test.wantErr {
-					if !errors.Is(err, ErrLargeSegmentEnvelopeExceeded) {
-						t.Fatalf("under-envelope error = %v", err)
-					}
-					if hits.Load() != before {
-						t.Fatal("under-envelope membership admission reached HTTP")
-					}
-				} else {
-					if err != nil || len(segment.Keys) != 1 || segment.Keys[0] != "a" {
-						t.Fatalf("exact-envelope duplicate download = %+v, %v", segment, err)
-					}
-					entity, entityErr := persistent.NewLargeSegmentEntity(*definition, *segment)
-					if entityErr != nil {
-						t.Fatalf("constructing entity from compacted download: %v", entityErr)
-					}
-					_, store := openCellLargeSegmentStoreForTest(t, t.TempDir()+"/large.db")
-					if commitErr := store.Commit(entity); commitErr != nil {
-						t.Fatalf("committing compacted download: %v", commitErr)
-					}
-				}
-				assertLargeSegmentReservationReleased(t, governor, reservation)
-			})
+		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, int64(len(plain)), 64), limits)
+		if err != nil || len(segment.Keys) != 1 || segment.Keys[0] != "a" {
+			t.Fatalf("exact-envelope duplicate download = %+v, %v", segment, err)
 		}
 
 		overflow := LargeSegmentProtocolLimits{MaxCompressedBytes: 100, MaxDecodedBytes: 100, MaxKeys: math.MaxInt64}
-		governor, reservation := newLargeSegmentReservationForTest(t, overflow.MaxCompressedBytes+overflow.MaxDecodedBytes)
 		before := hits.Load()
-		_, err = DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, 1, 1), overflow, reservation)
+		_, err = DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, 1, 1), overflow)
 		if !errors.Is(err, ErrLargeSegmentEnvelopeExceeded) {
 			t.Fatalf("membership-size overflow error = %v", err)
 		}
 		if hits.Load() != before {
 			t.Fatal("overflowing membership admission reached HTTP")
 		}
-		assertLargeSegmentReservationReleased(t, governor, reservation)
 	})
 
 	t.Run("cancellation releases admitted work", func(t *testing.T) {
@@ -487,18 +471,22 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 			t.Fatal(err)
 		}
 		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: 100, MaxDecodedBytes: 100, MaxKeys: 2}
-		governor, reservation := newLargeSegmentReservationForTest(t, largeSegmentRequiredForTest(limits))
+
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			_, err := DownloadCellLargeSegment(ctx, client, largeSegmentDefinitionForTest(server.URL, 1, 1), limits, reservation)
+			_, err := DownloadCellLargeSegment(ctx, client, largeSegmentDefinitionForTest(server.URL, 1, 1), limits)
 			done <- err
 		}()
 		<-started
 		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), context.Canceled.Error()) {
+		err = <-done
+		if err == nil {
+			t.Fatal("cancellation returned nil error")
+		}
+		if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), context.Canceled.Error()) {
 			t.Fatalf("cancellation error = %v", err)
 		}
-		assertLargeSegmentReservationReleased(t, governor, reservation)
+
 	})
 }

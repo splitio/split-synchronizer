@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 
 	commonsstorage "github.com/splitio/go-split-commons/v10/storage"
 	commonstorage "github.com/splitio/split-synchronizer/v5/splitio/common/storage"
@@ -216,7 +215,7 @@ type candidateWriteObserver func(bucket, key string)
 func sameManifestState(left, right GenerationManifest) bool {
 	return left.Schema == right.Schema && left.CellID == right.CellID && left.EnvironmentID == right.EnvironmentID &&
 		left.EnvironmentHash == right.EnvironmentHash && left.SpecVersion == right.SpecVersion &&
-		slices.Equal(left.FlagSets, right.FlagSets) && left.HistoryFloor == right.HistoryFloor &&
+		sameFlagSets(left.FlagSets, right.FlagSets) && left.HistoryFloor == right.HistoryFloor &&
 		left.Cursors.Splits == right.Cursors.Splits &&
 		left.Cursors.RuleBasedSegments == right.Cursors.RuleBasedSegments &&
 		maps.Equal(left.Cursors.Segments, right.Cursors.Segments) &&
