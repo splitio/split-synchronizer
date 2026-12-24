@@ -10,12 +10,8 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 )
 
-// Covers explicit-byte reservations, permit lifetimes, and production-path fair turns.
-// This base has no obligation/dependency, governor, union/coarsening, or fallback
-// production type, so those T98 clauses have no executable production seam.
-// Scope (owner decision 2026-12-21): obligation, dependency, governor, union/coarsening and
-// bounded-fallback clauses are deferred to FME-22954 because their production types do not
-// exist yet. This test proves explicit-byte bounds, FIFO fair turns and eventual progress only.
+// Covers permit lifetimes, FIFO fair turns and eventual eligible progress
+// through the production admission path.
 func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 	t.Run("production FIFO admission grants bounded fair turns", func(t *testing.T) {
 		const (
@@ -172,72 +168,6 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("weight-two waiter did not cancel")
-		}
-	})
-
-	t.Run("explicit bytes are nonblocking and bounded", func(t *testing.T) {
-		budget, err := NewFetchByteBudget(10)
-		if err != nil {
-			t.Fatalf("NewFetchByteBudget failed: %v", err)
-		}
-		releaseDelta, err := budget.TryReserve(6)
-		if err != nil {
-			t.Fatalf("delta reservation failed: %v", err)
-		}
-		releaseCandidate, err := budget.TryReserve(4)
-		if err != nil {
-			t.Fatalf("candidate reservation failed: %v", err)
-		}
-
-		result := make(chan error, 1)
-		go func() {
-			_, reserveErr := budget.TryReserve(1)
-			result <- reserveErr
-		}()
-		select {
-		case reserveErr := <-result:
-			if !errors.Is(reserveErr, ErrFetchByteBudgetExceeded) {
-				t.Fatalf("full-budget reservation error = %v, want budget exceeded", reserveErr)
-			}
-		case <-time.After(250 * time.Millisecond):
-			t.Fatal("full-budget reservation blocked instead of failing immediately")
-		}
-
-		releaseDelta()
-		releaseDelta()
-		releaseReplacement, err := budget.TryReserve(6)
-		if err != nil {
-			t.Fatalf("replacement reservation after release failed: %v", err)
-		}
-		if _, err := budget.TryReserve(1); !errors.Is(err, ErrFetchByteBudgetExceeded) {
-			t.Fatalf("double release created capacity, error = %v", err)
-		}
-		releaseCandidate()
-		releaseReplacement()
-		releaseAll, err := budget.TryReserve(10)
-		if err != nil {
-			t.Fatalf("all bytes were not released: %v", err)
-		}
-		releaseAll()
-	})
-
-	t.Run("invalid limits and reservations are rejected", func(t *testing.T) {
-		for _, capacity := range []int64{-1, 0} {
-			if _, err := NewFetchByteBudget(capacity); err == nil {
-				t.Fatalf("capacity %d must be rejected", capacity)
-			}
-		}
-		budget, err := NewFetchByteBudget(2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, bytes := range []int64{-1, 0} {
-			if _, err := budget.TryReserve(bytes); !errors.Is(err, ErrInvalidFetchByteReservation) {
-				t.Fatalf("reservation %d error = %v, want invalid reservation", bytes, err)
-			}
-		}
-		if _, err := budget.TryReserve(3); !errors.Is(err, ErrFetchByteBudgetExceeded) {
-			t.Fatalf("oversized reservation error = %v, want budget exceeded", err)
 		}
 	})
 

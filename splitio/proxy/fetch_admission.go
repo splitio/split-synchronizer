@@ -223,52 +223,6 @@ func (a *FetchAdmission) RunSerial(ctx context.Context, flight *SerialFetchFligh
 	return flightCtx.Err()
 }
 
-var (
-	// ErrFetchByteBudgetExceeded reports that an explicit-byte reservation does
-	// not currently fit. TryReserve never waits for capacity to become available.
-	ErrFetchByteBudgetExceeded = errors.New("fetch accounting: byte budget exceeded")
-	// ErrInvalidFetchByteReservation reports a zero or negative byte reservation.
-	ErrInvalidFetchByteReservation = errors.New("fetch accounting: reservation bytes must be positive")
-)
-
-// FetchByteBudget bounds explicitly accounted bytes. Reservations are
-// nonblocking and their release functions are idempotent.
-type FetchByteBudget struct {
-	mu       sync.Mutex
-	capacity int64
-	used     int64
-}
-
-// NewFetchByteBudget constructs a byte budget with a positive capacity.
-func NewFetchByteBudget(capacity int64) (*FetchByteBudget, error) {
-	if capacity <= 0 {
-		return nil, fmt.Errorf("fetch accounting: capacity must be positive, got %d", capacity)
-	}
-	return &FetchByteBudget{capacity: capacity}, nil
-}
-
-// TryReserve reserves exactly bytes without blocking. The returned function
-// releases the same bytes once, even if called repeatedly.
-func (b *FetchByteBudget) TryReserve(bytes int64) (func(), error) {
-	if bytes <= 0 {
-		return nil, ErrInvalidFetchByteReservation
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if bytes > b.capacity-b.used {
-		return nil, ErrFetchByteBudgetExceeded
-	}
-	b.used += bytes
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			b.mu.Lock()
-			b.used -= bytes
-			b.mu.Unlock()
-		})
-	}, nil
-}
-
 // maxPlatformInt is the largest value of the platform int type, matching the
 // maxInt bound that conf/cells.go applies to FetchPermits.
 func maxPlatformInt() int64 {

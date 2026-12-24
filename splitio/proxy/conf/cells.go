@@ -366,15 +366,6 @@ func validateMultiEnvironment(config *Main) error {
 	if resources.MaxJitterMs > int64(math.MaxInt64)/int64(time.Millisecond) {
 		return errors.New("multi-environment resources.maxJitterMs exceeds the duration range")
 	}
-	if resources.MaxProcessBytes <= 0 {
-		return errors.New("multi-environment resources.maxProcessBytes must be positive")
-	}
-	if resources.MaxProcessBytes > maximumByteSetting {
-		return errors.New("multi-environment resources.maxProcessBytes must not exceed 1 TiB")
-	}
-	if resources.MaxProcessBytes > maxInt {
-		return errors.New("multi-environment resources.maxProcessBytes exceeds the platform int range")
-	}
 	if resources.MaxCellBytes <= 0 {
 		return errors.New("multi-environment resources.maxCellBytes must be positive")
 	}
@@ -383,9 +374,6 @@ func validateMultiEnvironment(config *Main) error {
 	}
 	if resources.MaxCellBytes > maxInt {
 		return errors.New("multi-environment resources.maxCellBytes exceeds the platform int range")
-	}
-	if resources.MaxCellBytes > resources.MaxProcessBytes {
-		return errors.New("multi-environment resources.maxCellBytes must not exceed maxProcessBytes")
 	}
 	return nil
 }

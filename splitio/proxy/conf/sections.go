@@ -222,10 +222,9 @@ func (c CredentialBinding) MarshalJSON() ([]byte, error) {
 
 // ResourceConfig configures shared multi-environment resource limits
 type ResourceConfig struct {
-	FetchPermits    int64 `json:"fetchPermits" s-def:"2"`
-	MaxJitterMs     int64 `json:"maxJitterMs" s-def:"1000"`
-	MaxProcessBytes int64 `json:"maxProcessBytes" s-def:"1073741824"`
-	MaxCellBytes    int64 `json:"maxCellBytes" s-def:"536870912"`
+	FetchPermits int64 `json:"fetchPermits" s-def:"1"`
+	MaxJitterMs  int64 `json:"maxJitterMs" s-def:"1000"`
+	MaxCellBytes int64 `json:"maxCellBytes" s-def:"536870912"`
 }
 
 // Validate rejects Redis state options the writer does not support. It accepts anything while the feature is disabled.

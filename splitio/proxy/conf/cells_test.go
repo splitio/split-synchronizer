@@ -23,7 +23,7 @@ func validMultiEnvironmentMain() Main {
 			{Credential: "new-secret", CellReference: "cell-a", Scopes: []string{ScopeSDK}},
 			{Credential: "events-secret", CellReference: "cell-b", Scopes: []string{ScopeEvents, ScopeTelemetry}},
 		},
-		Resources: ResourceConfig{FetchPermits: 4, MaxJitterMs: 25, MaxProcessBytes: 4096, MaxCellBytes: 1024},
+		Resources: ResourceConfig{FetchPermits: 4, MaxJitterMs: 25, MaxCellBytes: 1024},
 	}}
 	config.Admin.Username = "admin"
 	config.Admin.Password = "secret"
@@ -250,9 +250,7 @@ func TestValidateMultiEnvironment(t *testing.T) {
 		{name: "negative http timeout", mutate: func(m *Main) { m.Sync.Advanced.HTTPTimeoutMs = -1 }, wantErr: "sync.advanced.httpTimeoutMs must be at least 1000"},
 		{name: "zero initialization timeout", mutate: func(m *Main) { m.Initialization.TimeoutMs = 0 }, wantErr: "initialization.timeoutMS must be positive"},
 		{name: "negative initialization timeout", mutate: func(m *Main) { m.Initialization.TimeoutMs = -1 }, wantErr: "initialization.timeoutMS must be positive"},
-		{name: "zero process bytes", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 0 }, wantErr: "multi-environment resources.maxProcessBytes must be positive"},
 		{name: "negative cell bytes", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxCellBytes = -1 }, wantErr: "multi-environment resources.maxCellBytes must be positive"},
-		{name: "cell exceeds process", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxCellBytes = 4097 }, wantErr: "multi-environment resources.maxCellBytes must not exceed maxProcessBytes"},
 		{name: "offline conflict", mutate: func(m *Main) { m.Offline = true }, wantErr: "multi-environment offline cell"},
 		{name: "legacy redis state conflict", mutate: func(m *Main) { m.Storage.Redis.Enabled = true }, wantErr: "multi-environment mode and legacy Redis state are mutually exclusive"},
 		{name: "reserved per cell redis", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`{}`) }, wantErr: `multi-environment cell "cell-a" contains reserved per-cell Redis configuration`},
@@ -413,7 +411,7 @@ func TestMultiEnvironmentConfigApprovedDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	resources := config.MultiEnvironment.Resources
-	if resources.FetchPermits != 2 || resources.MaxProcessBytes != 1<<30 || resources.MaxCellBytes != 512<<20 || resources.MaxJitterMs != 1000 {
+	if resources.FetchPermits != 1 || resources.MaxCellBytes != 512<<20 || resources.MaxJitterMs != 1000 {
 		t.Fatalf("resource defaults = %+v", resources)
 	}
 }
@@ -441,9 +439,7 @@ func TestMultiEnvironmentConfigCellIdentityAndSelectionValidation(t *testing.T) 
 			m.MultiEnvironment.Cells[0].FlagSpecVersion = ""
 		}, want: "ROOT flagSpecVersion is invalid"},
 		{name: "invalid cell flag set", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"not a flag set"} }, want: "has invalid flagSetsFilter"},
-		{name: "process bytes above absolute bound", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 1<<40 + 1 }, want: "multi-environment resources.maxProcessBytes must not exceed 1 TiB"},
 		{name: "cell bytes above absolute bound", mutate: func(m *Main) {
-			m.MultiEnvironment.Resources.MaxProcessBytes = 1 << 40
 			m.MultiEnvironment.Resources.MaxCellBytes = 1<<40 + 1
 		}, want: "multi-environment resources.maxCellBytes must not exceed 1 TiB"},
 	}
@@ -750,19 +746,12 @@ func TestMultiEnvironmentValidationRejectsUnsafeAndAmbiguousSettings(t *testing.
 		}
 	})
 
-	t.Run("byte limit above platform int", func(t *testing.T) {
+	t.Run("cell byte limit above platform int", func(t *testing.T) {
 		if ^uint(0)>>32 != 0 {
 			t.Skip("maximum platform int exceeds the 1 TiB cap on 64-bit")
 		}
 		config := validMultiEnvironmentMain()
-		config.MultiEnvironment.Resources.MaxProcessBytes = maximumByteSetting
 		config.MultiEnvironment.Resources.MaxCellBytes = maximumByteSetting
-		if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "multi-environment resources.maxProcessBytes exceeds the platform int range") {
-			t.Fatalf("process byte limit above the platform int error = %v, want platform int bound", err)
-		}
-		platformMaxInt := int64(^uint(0) >> 1)
-		config.MultiEnvironment.Resources.MaxProcessBytes = platformMaxInt
-		config.MultiEnvironment.Resources.MaxCellBytes = platformMaxInt + 1
 		if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "multi-environment resources.maxCellBytes exceeds the platform int range") {
 			t.Fatalf("cell byte limit above the platform int error = %v, want platform int bound", err)
 		}

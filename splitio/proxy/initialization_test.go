@@ -1297,7 +1297,7 @@ func startMultiEnvironmentRejectionConfig(t *testing.T, secretPrefix string) (*p
 			{Credential: secretPrefix + "-sdk-credential", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK}},
 			{Credential: secretPrefix + "-events-credential", CellReference: "cell-b", Scopes: []string{pconf.ScopeEvents, pconf.ScopeTelemetry}},
 		},
-		Resources: pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1, MaxProcessBytes: 4096, MaxCellBytes: 1024},
+		Resources: pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1, MaxCellBytes: 1024},
 	}
 	if err := pconf.ValidateMultiEnvironment(cfg); err != nil {
 		t.Fatalf("invalid multi-environment test fixture: %v", err)
@@ -1468,9 +1468,7 @@ func TestStartRejectsInvalidMultiEnvironmentWithoutSideEffects(t *testing.T) {
 		{name: "negative http timeout", mutate: func(m *pconf.Main) { m.Sync.Advanced.HTTPTimeoutMs = -1 }},
 		{name: "zero initialization timeout", mutate: func(m *pconf.Main) { m.Initialization.TimeoutMs = 0 }},
 		{name: "negative initialization timeout", mutate: func(m *pconf.Main) { m.Initialization.TimeoutMs = -1 }},
-		{name: "zero process bytes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 0 }},
 		{name: "negative cell bytes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxCellBytes = -1 }},
-		{name: "cell exceeds process", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxCellBytes = 4097 }},
 		{name: "offline conflict", mutate: func(m *pconf.Main) { m.Offline = true }},
 		{name: "legacy redis state conflict", mutate: func(m *pconf.Main) { m.Storage.Redis.Enabled = true }},
 		{name: "reserved per cell redis", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`{}`) }},
