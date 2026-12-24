@@ -94,14 +94,14 @@ func (p *testGenerationPin) Insert(fn func() error) error {
 }
 
 func (p *testGenerationPin) Release() error {
-	var err error
 	p.once.Do(func() {
 		p.runtime.mu.Lock()
 		p.runtime.releases++
-		err = p.runtime.releaseErr
 		p.runtime.mu.Unlock()
 	})
-	return err
+	p.runtime.mu.Lock()
+	defer p.runtime.mu.Unlock()
+	return p.runtime.releaseErr
 }
 
 type baseOnlyGenerationPin struct {
@@ -343,8 +343,8 @@ type releaseCheckingWriter struct {
 func (w *releaseCheckingWriter) Write(body []byte) (int, error) {
 	_, releases, _ := w.runtime.counts()
 	requests, _ := w.admission.Usage("cell-a")
-	if releases != 0 || requests != 1 {
-		w.t.Errorf("final write after release: releases %d, admissions %d", releases, requests)
+	if releases != 1 || requests != 1 {
+		w.t.Errorf("final write pin/permit state: releases %d, admissions %d", releases, requests)
 	}
 	w.writes++
 	return w.ResponseRecorder.Write(body)
@@ -430,6 +430,38 @@ func TestSDKHandlersPinResolvedGeneration(t *testing.T) {
 		t.Fatalf("completed request retained admission: %d requests, %d bytes", requests, bytes)
 	}
 	testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t)
+}
+
+func TestGenerationPinReleasedBeforeSlowWrite(t *testing.T) {
+	runtime := newSplitCellRuntime("cell-a", 1)
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	started := make(chan struct{}, 1)
+	releaseWriter := make(chan struct{})
+	writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: started, release: releaseWriter}
+	done := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseWriter) }) }
+	go func() {
+		defer close(done)
+		fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+	}()
+	defer func() { unblock(); <-done }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response write did not start")
+	}
+	_, releases, _ := runtime.counts()
+	requests, _ := fixture.admission.Usage("cell-a")
+	require.Equal(t, 1, releases, "generation pin must be released before the blocked write")
+	require.Equal(t, int64(1), requests, "admission permit must remain held through the write")
+	unblock()
+	<-done
+	_, releases, _ = runtime.counts()
+	require.Equal(t, 1, releases, "deferred cleanup must be exact-once")
+	requests, bytes := fixture.admission.Usage("cell-a")
+	require.Zero(t, requests)
+	require.Zero(t, bytes)
 }
 
 func testSDKHandlersPinResolvedGenerationInsertionAndDependencyFailures(t *testing.T) {
@@ -1463,8 +1495,8 @@ func TestRequestCancellationReleasesAdmissionAndPins(t *testing.T) {
 	}
 	_, releases, _ := runtimeA.counts()
 	requests, _ := fixture.admission.Usage("cell-a")
-	if releases != 0 || requests != 1 {
-		t.Fatalf("pin or permit released before cancellation: releases %d, admissions %d", releases, requests)
+	if releases != 1 || requests != 1 {
+		t.Fatalf("blocked write pin/permit state: releases %d, admissions %d", releases, requests)
 	}
 	next := runtimeA.identitySnapshot()
 	next.Generation++
@@ -1547,8 +1579,8 @@ func testFlushCancellationBoundsPinAge(t *testing.T) {
 	}
 	_, releases, _ := runtime.counts()
 	requests, _ := fixture.admission.Usage("cell-a")
-	if releases != 0 || requests != 1 {
-		t.Fatalf("flush released pin or permit early: releases %d, admissions %d", releases, requests)
+	if releases != 1 || requests != 1 {
+		t.Fatalf("blocked flush pin/permit state: releases %d, admissions %d", releases, requests)
 	}
 	next := runtime.identitySnapshot()
 	next.Generation++

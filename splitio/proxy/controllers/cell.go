@@ -499,6 +499,10 @@ func writeGenerationResponse(ctx *gin.Context, response caching.GenerationRespon
 			return err
 		}
 	}
+	if pin, ok := GenerationPinFromContext(ctx); ok {
+		// The middleware defer reports release errors; client writes must not delay retirement.
+		_ = pin.Release()
+	}
 	header := ctx.Writer.Header()
 	for name, values := range response.Header {
 		header[name] = append([]string(nil), values...)
