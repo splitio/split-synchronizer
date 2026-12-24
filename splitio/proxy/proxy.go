@@ -47,6 +47,12 @@ type Options struct {
 	// HTTP port to use for the server
 	Port int
 
+	// OuterPreAuthMaxConnections overrides the outer connection bound when positive.
+	OuterPreAuthMaxConnections int
+
+	// OuterPreAuthWriteTimeout overrides the outer response write timeout when positive.
+	OuterPreAuthWriteTimeout time.Duration
+
 	// APIKeys used for authenticating proxy requests
 	APIKeys []string
 
@@ -119,6 +125,7 @@ type Options struct {
 type API struct {
 	server              *http.Server
 	maxConnections      int
+	logger              logging.LoggerInterface
 	sdkConroller        *controllers.SdkServerController
 	eventsConroller     *controllers.EventsServerController
 	telemetryController *controllers.TelemetryServerController
@@ -130,11 +137,14 @@ func (s *API) Start() error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		_ = listener.Close() // Serve closes on normal return; this also covers TLS setup errors.
+	}()
 	return s.serve(listener)
 }
 
 func (s *API) serve(listener net.Listener) error {
-	bounded := &connectionBoundListener{Listener: listener, slots: make(chan struct{}, s.maxConnections)}
+	bounded := &connectionBoundListener{Listener: listener, slots: make(chan struct{}, s.maxConnections), logger: s.logger}
 	if s.server.TLSConfig != nil {
 		return s.server.ServeTLS(bounded, "", "") // cert & key set in TLSConfig option
 	}
@@ -163,7 +173,8 @@ func (e *outerPreAuthAcceptError) Temporary() bool {
 
 type connectionBoundListener struct {
 	net.Listener
-	slots chan struct{}
+	slots  chan struct{}
+	logger logging.LoggerInterface
 }
 
 func (l *connectionBoundListener) Accept() (net.Conn, error) {
@@ -176,6 +187,9 @@ func (l *connectionBoundListener) Accept() (net.Conn, error) {
 		case l.slots <- struct{}{}:
 			return &connectionBoundConn{Conn: conn, slots: l.slots}, nil
 		default:
+			if l.logger != nil {
+				l.logger.Warning("outer pre-auth connection limit reached; rejecting excess connection")
+			}
 			if err := conn.Close(); err != nil {
 				return nil, &outerPreAuthAcceptError{err: fmt.Errorf("closing excess connection: %w", err)}
 			}
@@ -240,6 +254,15 @@ func New(options *Options) *API {
 	eventsController.Register(regular, beacon)
 	telemetryController.Register(regular, beacon)
 
+	maxConnections := options.OuterPreAuthMaxConnections
+	if maxConnections <= 0 {
+		maxConnections = outerPreAuthMaxConnections
+	}
+	writeTimeout := options.OuterPreAuthWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = outerPreAuthWriteTimeout
+	}
+
 	return &API{
 		server: &http.Server{
 			Addr:              fmt.Sprintf("0.0.0.0:%d", options.Port),
@@ -247,11 +270,12 @@ func New(options *Options) *API {
 			TLSConfig:         options.TLSConfig,
 			ReadHeaderTimeout: outerPreAuthReadHeaderTimeout,
 			ReadTimeout:       outerPreAuthReadTimeout,
-			WriteTimeout:      outerPreAuthWriteTimeout,
+			WriteTimeout:      writeTimeout,
 			IdleTimeout:       outerPreAuthIdleTimeout,
 			MaxHeaderBytes:    outerPreAuthMaxHeaderBytes,
 		},
-		maxConnections:      outerPreAuthMaxConnections,
+		maxConnections:      maxConnections,
+		logger:              options.Logger,
 		sdkConroller:        sdkController,
 		eventsConroller:     eventsController,
 		telemetryController: telemetryController,

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3086,9 +3087,17 @@ func newOuterPreAuthStartedTestServer(t *testing.T, configure func(*API)) *outer
 
 func newOuterPreAuthTestServerWithStart(t *testing.T, configure func(*API), useStart bool) *outerPreAuthTestServer {
 	t.Helper()
+	return newOuterPreAuthTestServerConfigured(t, nil, configure, useStart)
+}
+
+func newOuterPreAuthTestServerConfigured(t *testing.T, configureOptions func(*Options), configure func(*API), useStart bool) *outerPreAuthTestServer {
+	t.Helper()
 	opts := makeOpts()
 	opts.Port = 0
 	opts.Cache = nil
+	if configureOptions != nil {
+		configureOptions(opts)
+	}
 	api := New(opts)
 	api.server.ReadHeaderTimeout = outerPreAuthTestDeadline
 	api.server.ReadTimeout = outerPreAuthTestDeadline
@@ -3460,6 +3469,100 @@ func (l *outerPreAuthOneConnListener) Accept() (net.Conn, error) {
 		return l.conn, nil
 	}
 	return nil, net.ErrClosed
+}
+
+func TestOuterPreAuthOptionsOverrideResourceBounds(t *testing.T) {
+	tests := []struct {
+		name               string
+		maxConnections     int
+		writeTimeout       time.Duration
+		wantMaxConnections int
+		wantWriteTimeout   time.Duration
+	}{
+		{
+			name:               "defaults",
+			wantMaxConnections: 1024,
+			wantWriteTimeout:   30 * time.Second,
+		},
+		{
+			name:               "positive overrides",
+			maxConnections:     2048,
+			writeTimeout:       45 * time.Second,
+			wantMaxConnections: 2048,
+			wantWriteTimeout:   45 * time.Second,
+		},
+		{
+			name:               "negative values use defaults",
+			maxConnections:     -1,
+			writeTimeout:       -time.Second,
+			wantMaxConnections: 1024,
+			wantWriteTimeout:   30 * time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := makeOpts()
+			opts.Cache = nil
+			opts.OuterPreAuthMaxConnections = tc.maxConnections
+			opts.OuterPreAuthWriteTimeout = tc.writeTimeout
+
+			api := New(opts)
+			require.Equal(t, tc.wantMaxConnections, api.maxConnections)
+			require.Equal(t, tc.wantWriteTimeout, api.server.WriteTimeout)
+		})
+	}
+}
+
+func TestOuterPreAuthTLSStartFailureReleasesListener(t *testing.T) {
+	reservation, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := reservation.Addr().String()
+	require.NoError(t, reservation.Close())
+
+	opts := makeOpts()
+	opts.Cache = nil
+	opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	api := New(opts)
+	api.server.Addr = address
+
+	startErr := api.Start()
+	require.Error(t, startErr)
+	require.NotErrorIs(t, startErr, net.ErrClosed)
+	rebound, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("rebind after TLS setup failure: %v", err)
+	}
+	require.NoError(t, rebound.Close())
+}
+
+func TestOuterPreAuthLogsRejectedExcessConnection(t *testing.T) {
+	logs := &syncBuffer{}
+	s := newOuterPreAuthTestServerConfigured(t, func(opts *Options) {
+		opts.Logger = logging.NewLogger(&logging.LoggerOptions{
+			LogLevel:      logging.LevelInfo,
+			WarningWriter: logs,
+		})
+	}, func(api *API) {
+		api.server.IdleTimeout = time.Second
+	}, false)
+
+	first := s.dial(t)
+	defer func() { _ = first.Close() }() // Also release the admitted peer if an assertion fails.
+	_, err := outerPreAuthReadAuth(first, false)
+	require.NoError(t, err)
+
+	excess := s.dial(t)
+	excessIdentity := excess.LocalAddr().String()
+	outerPreAuthReadToClose(t, excess, nil)
+	require.NoError(t, excess.Close())
+	require.NoError(t, first.Close())
+	s.waitClosed(t)
+	s.requireRecovery(t)
+
+	require.Equal(t, 1, strings.Count(logs.String(), "outer pre-auth connection limit reached"))
+	require.NotContains(t, logs.String(), excessIdentity)
+	require.NotContains(t, logs.String(), "someApiKey")
 }
 
 func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
