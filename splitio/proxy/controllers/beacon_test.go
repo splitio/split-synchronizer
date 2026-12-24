@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -135,6 +136,23 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 				assert.Zero(t, fixture.queue.Accounting("cell-a").Accepted)
 			})
 		}
+	})
+
+	t.Run("legacy accepts nesting beyond the strict cap", func(t *testing.T) {
+		deep := strings.Repeat("[", 65) + "null" + strings.Repeat("]", 65)
+		body := `{"token":"secret","entries":[1],"unknown":` + deep + `}`
+		limits := BeaconLimits{MaxBodyBytes: int64(len(body)), MaxItems: 8, MaxExpandedBytes: int64(len(body))}
+
+		legacy := newBeaconFixture(t, limits, false)
+		legacy.controller.beacon.Store(nil)
+		response := legacy.post(body, "")
+		assert.Equal(t, http.StatusNoContent, response.Code)
+		assert.Equal(t, int32(1), legacy.legacySink.stages.Load())
+
+		strict := newBeaconFixture(t, limits, false)
+		strictResponse := strict.post(body, "Bearer secret")
+		assert.Equal(t, http.StatusBadRequest, strictResponse.Code)
+		assert.Zero(t, strict.queue.Accounting("cell-a").Accepted)
 	})
 
 	t.Run("process decode bound rejects without resolution", func(t *testing.T) {
@@ -279,7 +297,36 @@ func TestBeaconLogging(t *testing.T) {
 		}
 	})
 
-	t.Run("strict pin release failure logs one concrete error type", func(t *testing.T) {
+	t.Run("legacy client errors log debug without request data", func(t *testing.T) {
+		logs := &bytes.Buffer{}
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelDebug, DebugWriter: logs, ErrorWriter: logs})
+		sink := &beaconDeferredSink{}
+		controller := NewEventsServerController(logger, sink, sink, sink, nil, func(string) bool { return false })
+		for _, test := range []struct {
+			name       string
+			body       string
+			wantStatus int
+			wantLog    string
+		}{
+			{name: "malformed body", body: `{"token":"legacy-credential-marker","entries":[}`, wantStatus: http.StatusBadRequest, wantLog: "Invalid beacon request body"},
+			{name: "invalid credential", body: `{"token":"legacy-credential-marker","sdk":"legacy-sdk-marker","entries":[{"entry-marker":"payload-marker"}]}`, wantStatus: http.StatusUnauthorized, wantLog: "Invalid credential on beacon request"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				logs.Reset()
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/api/events/beacon", strings.NewReader(test.body))
+				controller.EventsBulkBeacon(ctx)
+				assert.Equal(t, test.wantStatus, recorder.Code)
+				assert.Contains(t, logs.String(), test.wantLog)
+				for _, marker := range []string{"legacy-credential-marker", "legacy-sdk-marker", "entry-marker", "payload-marker"} {
+					assert.NotContains(t, logs.String(), marker)
+				}
+			})
+		}
+	})
+
+	t.Run("strict pin release failure logs one concrete error type and category", func(t *testing.T) {
 		fixture := newBeaconFixture(t, defaultBeaconTestLimits(), false)
 		pinReleaseErr := errors.New("pin release sentinel" + strings.Repeat("x", 2048))
 		fixture.runtime.pin.err = pinReleaseErr
@@ -296,8 +343,8 @@ func TestBeaconLogging(t *testing.T) {
 		logs := fixture.logs.String()
 		const stagingLogPrefix = "Error staging attributed beacon payload: "
 		assert.Equal(t, 1, strings.Count(logs, stagingLogPrefix))
-		assert.Contains(t, logs, stagingLogPrefix+"error_type=*fmt.wrapError")
-		for _, marker := range []string{"pin release sentinel", "releasing attributed generation pin", "secret", "sdk-metadata-marker", "entries-marker", "payload-marker", `{"token"`} {
+		assert.Contains(t, logs, stagingLogPrefix+"error_type=*fmt.wrapErrors category=pin_release")
+		for _, marker := range []string{"pin release sentinel", "releasing attributed generation pin", tasks.ErrAttributedPinRelease.Error(), "secret", "sdk-metadata-marker", "entries-marker", "payload-marker", `{"token"`} {
 			assert.NotContains(t, logs, marker)
 		}
 	})
@@ -525,4 +572,24 @@ func (p *beaconTestPin) Release() error {
 		p.onRelease()
 	}
 	return p.err
+}
+
+func TestBeaconStageErrorCategory(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "pin release", err: fmt.Errorf("%w: %w", tasks.ErrAttributedPinRelease, errors.New("secret cause")), want: "pin_release"},
+		{name: "queue full", err: tasks.ErrQueueFull, want: "queue_full"},
+		{name: "queue closed", err: tasks.ErrAttributedQueueClosed, want: "queue_closed"},
+		{name: "invalid payload", err: tasks.ErrInvalidAttributedPayload, want: "invalid_payload"},
+		{name: "process overloaded", err: tasks.ErrProcessSubmissionOverloaded, want: "process_overloaded"},
+		{name: "unknown cell", err: tasks.ErrUnknownAttributedCell, want: "unknown_cell"},
+		{name: "arbitrary error", err: errors.New("untyped failure"), want: "unclassified"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, beaconStageErrorCategory(test.err))
+		})
+	}
 }

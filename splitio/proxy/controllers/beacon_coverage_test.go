@@ -109,7 +109,7 @@ func TestBeaconValueOffsetAndDelimiterCoverage(t *testing.T) {
 		opening, err := decoder.Token()
 		require.NoError(t, err)
 		require.Equal(t, json.Delim('{'), opening)
-		_, err = scanBeaconValue(decoder, false, false, 0, 0)
+		_, err = scanBeaconValue(decoder, false, false, 0, 0, 0)
 		assert.EqualError(t, err, "unexpected JSON delimiter")
 	})
 }

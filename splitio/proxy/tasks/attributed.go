@@ -26,6 +26,8 @@ var (
 	ErrInvalidAttributedPayload = errors.New("invalid attributed payload")
 	// ErrInvalidAttributedQueueConfig reports invalid queue limits or recorder registration.
 	ErrInvalidAttributedQueueConfig = errors.New("invalid attributed queue configuration")
+	// ErrAttributedPinRelease classifies a generation pin release failure without its cause text.
+	ErrAttributedPinRelease = errors.New("attributed generation pin release failed")
 )
 
 const (
@@ -89,7 +91,7 @@ func NewAttributedPayload(
 	cloned := append([]byte(nil), body...)
 	if pin != nil {
 		if err := pin.Release(); err != nil {
-			return AttributedPayload{}, fmt.Errorf("releasing attributed generation pin: %w", err)
+			return AttributedPayload{}, fmt.Errorf("%w: %w", ErrAttributedPinRelease, err)
 		}
 	}
 	if cell == "" || path == "" || kind.String() == "unknown" {
@@ -330,6 +332,16 @@ func boundedAttributedDiagnostic(value string, maxBytes int) string {
 	return value[:cut]
 }
 
+// pendingRejectionSummary reports the remembered identity and its suppressed total when the
+// periodic summaries have not covered them yet. Callers hold q.mu.
+func pendingRejectionSummary(cell *attributedCellQueue) (*attributedRejectionIdentity, int) {
+	if cell.lastRejection == nil || cell.suppressedRejections%attributedRejectionSummaryInterval == 0 {
+		return nil, 0
+	}
+	previous := *cell.lastRejection
+	return &previous, cell.suppressedRejections
+}
+
 func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue, item attributedQueueItem, err error) {
 	identity := attributedRejectionIdentity{}
 	if err != nil {
@@ -355,12 +367,15 @@ func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue
 	cell.active.Items--
 	cell.active.Bytes -= item.payload.Bytes()
 	suppressed := 0
+	var flush *attributedRejectionIdentity
+	flushSuppressed := 0
 	if err != nil {
 		cell.accounting.Rejected.Items++
 		cell.accounting.Rejected.Bytes += item.payload.Bytes()
 		if cell.lastRejection != nil && *cell.lastRejection == identity {
 			cell.suppressedRejections++
 		} else {
+			flush, flushSuppressed = pendingRejectionSummary(cell)
 			cell.lastRejection = &identity
 			cell.suppressedRejections = 0
 		}
@@ -368,12 +383,24 @@ func (q *AttributedQueue) finish(cellReference string, cell *attributedCellQueue
 	} else {
 		cell.accounting.Forwarded.Items++
 		cell.accounting.Forwarded.Bytes += item.payload.Bytes()
+		flush, flushSuppressed = pendingRejectionSummary(cell)
 		cell.lastRejection = nil
 		cell.suppressedRejections = 0
 	}
 	item.reservation.release()
 	delete(cell.reservations, item.reservation)
 	q.mu.Unlock()
+	if flush != nil {
+		message := fmt.Sprintf(
+			"attributed recorder rejection final suppressed_total=%d cell=%q kind=%s path=%q error_type=%s",
+			flushSuppressed,
+			flush.cellReference,
+			flush.kind.String(),
+			flush.path,
+			flush.errorType,
+		)
+		q.logger.Warning(boundedAttributedDiagnostic(message, attributedDiagnosticBytes))
+	}
 	if err != nil && (suppressed == 0 || suppressed%attributedRejectionSummaryInterval == 0) {
 		summary := ""
 		if suppressed > 0 {

@@ -819,16 +819,77 @@ func TestAttributedQueueSuccessfulDeliveryRearmsRejectionWarning(t *testing.T) {
 	drainAttributedQueue(t, queue)
 
 	warnings := logs.WarningEntries()
-	require.Len(t, warnings, 2)
+	require.Len(t, warnings, 3)
 	assert.Contains(t, warnings[0], "error_type=*tasks.attributedTestRejectionError")
-	assert.Contains(t, warnings[1], "error_type=*tasks.attributedTestRejectionError")
-	assert.NotContains(t, warnings[1], "suppressed=")
+	assert.Contains(t, warnings[1], "final suppressed_total=1", "the success flushes the one suppressed repeat")
+	assert.Contains(t, warnings[2], "error_type=*tasks.attributedTestRejectionError")
+	assert.NotContains(t, warnings[2], "suppressed=")
 	assert.NotContains(t, logs.String(), "rejection-secret-marker")
 	assert.Equal(t, AttributedAccounting{
 		Accepted:  AttributedCount{Items: 4, Bytes: 5},
 		Forwarded: AttributedCount{Items: 1, Bytes: 2},
 		Rejected:  AttributedCount{Items: 3, Bytes: 3},
 	}, queue.Accounting("cell-a"))
+}
+
+func runAttributedRejectionOutcomes(t *testing.T, outcomes []error) ([]string, AttributedAccounting) {
+	t.Helper()
+	logs := &attributedTestLogger{LoggerInterface: logging.NewLogger(nil)}
+	var index atomic.Int32
+	queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
+		Limits: AttributedQueueLimits{Items: 512, Bytes: 65536},
+		Recorders: map[string]AttributedRecorder{
+			"cell-a": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+				return outcomes[int(index.Add(1))-1]
+			}),
+		},
+		Logger: logs,
+	})
+	require.NoError(t, err)
+	queue.Start()
+	for range outcomes {
+		require.NoError(t, queue.Stage(context.Background(), attributedTestPayload(t, "cell-a", AttributedEvents, []byte("body"), nil)))
+	}
+	drainAttributedQueue(t, queue)
+	return logs.WarningEntries(), queue.Accounting("cell-a")
+}
+
+func TestAttributedQueueRejectionSuppressionFinalSummary(t *testing.T) {
+	rejectionErr := &attributedTestRejectionError{message: "rejection-secret-marker"}
+	repeat := func(count int, err error) []error {
+		outcomes := make([]error, 0, count+1)
+		for i := 0; i < count; i++ {
+			outcomes = append(outcomes, err)
+		}
+		return outcomes
+	}
+
+	t.Run("success flushes the unreported tail", func(t *testing.T) {
+		warnings, accounting := runAttributedRejectionOutcomes(t, append(repeat(150, rejectionErr), nil))
+		require.Len(t, warnings, 3)
+		assert.NotContains(t, warnings[0], "suppressed")
+		assert.Contains(t, warnings[1], "suppressed=100")
+		assert.Contains(t, warnings[2], "final suppressed_total=149")
+		assert.Equal(t, int64(150), accounting.Rejected.Items)
+		assert.Equal(t, int64(1), accounting.Forwarded.Items)
+	})
+
+	t.Run("identity change flushes the previous identity", func(t *testing.T) {
+		outcomes := append(repeat(3, rejectionErr), errors.New("changed-type-secret-marker"))
+		warnings, _ := runAttributedRejectionOutcomes(t, outcomes)
+		require.Len(t, warnings, 3)
+		assert.Contains(t, warnings[0], "error_type=*tasks.attributedTestRejectionError")
+		assert.Contains(t, warnings[1], "final suppressed_total=2")
+		assert.Contains(t, warnings[2], "error_type=*errors.errorString")
+		assert.NotContains(t, warnings[2], "suppressed=")
+	})
+
+	t.Run("exact summary boundary does not duplicate", func(t *testing.T) {
+		warnings, _ := runAttributedRejectionOutcomes(t, append(repeat(101, rejectionErr), nil))
+		require.Len(t, warnings, 2)
+		assert.Contains(t, warnings[1], "suppressed=100")
+		assert.NotContains(t, warnings[1], "final")
+	})
 }
 
 func TestAttributedTestLoggerCapturesEveryLevel(t *testing.T) {
