@@ -3,6 +3,7 @@ package conf
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func validMultiEnvironmentMain() Main {
 			{Credential: "new-secret", CellReference: "cell-a", Scopes: []string{ScopeSDK}},
 			{Credential: "events-secret", CellReference: "cell-b", Scopes: []string{ScopeEvents, ScopeTelemetry}},
 		},
-		Resources: ResourceConfig{FetchPermits: 4, MaxJitterMs: 25, MaxProcessBytes: 4096, MaxCellBytes: 1024},
+		Resources: ResourceConfig{FetchPermits: 4, MaxJitterMs: 25, MaxCellBytes: 1024},
 	}}
 	config.Admin.Username = "admin"
 	config.Admin.Password = "secret"
@@ -92,6 +93,120 @@ func TestValidateMultiEnvironmentCellDependencies(t *testing.T) {
 	}
 }
 
+func TestJSONSecretStringFieldClassification(t *testing.T) {
+	tests := []struct {
+		typ          reflect.Type
+		stringFields map[string]bool // true classifies a secret; false classifies an ordinary string.
+	}{
+		{
+			typ: reflect.TypeOf(CellConfig{}),
+			stringFields: map[string]bool{
+				"Reference":       false,
+				"EnvironmentID":   false,
+				"UpstreamAPIKey":  true,
+				"BoltPath":        false,
+				"SnapshotPath":    false,
+				"FlagSpecVersion": false,
+			},
+		},
+		{
+			typ: reflect.TypeOf(CredentialBinding{}),
+			stringFields: map[string]bool{
+				"Credential":    true,
+				"CellReference": false,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.typ.Name(), func(t *testing.T) {
+			value := reflect.New(test.typ).Elem()
+			sentinels := make(map[string]string)
+			classifications := make(map[string]bool)
+			for i := 0; i < test.typ.NumField(); i++ {
+				fieldType := test.typ.Field(i)
+				field := value.Field(i)
+				sentinel := test.typ.Name() + "-" + fieldType.Name
+				switch {
+				case fieldType.Type.Kind() == reflect.String:
+					field.SetString(sentinel)
+					sentinels[fieldType.Name] = sentinel
+					secret, classified := test.stringFields[fieldType.Name]
+					if !classified {
+						t.Errorf("%s.%s string field is unclassified", test.typ.Name(), fieldType.Name)
+						continue
+					}
+					classifications[fieldType.Name] = secret
+				case fieldType.Type == reflect.TypeOf(json.RawMessage{}):
+					field.SetBytes([]byte(`"` + sentinel + `"`))
+				case fieldType.Type.Kind() == reflect.Slice && fieldType.Type.Elem().Kind() == reflect.String:
+					field.Set(reflect.ValueOf([]string{sentinel}))
+				default:
+					t.Fatalf("add a distinct sentinel for %s.%s", test.typ.Name(), fieldType.Name)
+				}
+			}
+			for name := range test.stringFields {
+				if _, ok := sentinels[name]; !ok {
+					t.Errorf("%s classification for %s does not match a string field", test.typ.Name(), name)
+				}
+			}
+
+			marshal := func() map[string]json.RawMessage {
+				t.Helper()
+				data, err := json.Marshal(value.Interface())
+				if err != nil {
+					t.Fatalf("marshal %s: %v", test.typ.Name(), err)
+				}
+				var output map[string]json.RawMessage
+				if err := json.Unmarshal(data, &output); err != nil {
+					t.Fatalf("unmarshal %s output: %v", test.typ.Name(), err)
+				}
+				return output
+			}
+			assertStringFields := func(output map[string]json.RawMessage, emptySecrets bool) {
+				t.Helper()
+				for name, sentinel := range sentinels {
+					secret, classified := classifications[name]
+					if !classified {
+						continue
+					}
+					field, _ := test.typ.FieldByName(name)
+					jsonName := strings.Split(field.Tag.Get("json"), ",")[0]
+					raw, ok := output[jsonName]
+					if !ok {
+						t.Errorf("%s.%s output field %q is missing", test.typ.Name(), name, jsonName)
+						continue
+					}
+					var got string
+					if err := json.Unmarshal(raw, &got); err != nil {
+						t.Errorf("unmarshal %s.%s output: %v", test.typ.Name(), name, err)
+						continue
+					}
+					want := sentinel
+					if secret {
+						want = "********"
+						if emptySecrets {
+							want = ""
+						}
+					}
+					if got != want {
+						t.Errorf("%s.%s output = %q, want %q", test.typ.Name(), name, got, want)
+					}
+				}
+			}
+
+			assertStringFields(marshal(), false)
+			for i := 0; i < test.typ.NumField(); i++ {
+				if classifications[test.typ.Field(i).Name] {
+					value.Field(i).SetString("")
+				}
+			}
+			assertStringFields(marshal(), true)
+		})
+	}
+}
+
 func TestValidateMultiEnvironment(t *testing.T) {
 	var zero Main
 	if zero.MultiEnvironment.Enabled {
@@ -135,9 +250,7 @@ func TestValidateMultiEnvironment(t *testing.T) {
 		{name: "negative http timeout", mutate: func(m *Main) { m.Sync.Advanced.HTTPTimeoutMs = -1 }, wantErr: "sync.advanced.httpTimeoutMs must be at least 1000"},
 		{name: "zero initialization timeout", mutate: func(m *Main) { m.Initialization.TimeoutMs = 0 }, wantErr: "initialization.timeoutMS must be positive"},
 		{name: "negative initialization timeout", mutate: func(m *Main) { m.Initialization.TimeoutMs = -1 }, wantErr: "initialization.timeoutMS must be positive"},
-		{name: "zero process bytes", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 0 }, wantErr: "multi-environment resources.maxProcessBytes must be positive"},
 		{name: "negative cell bytes", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxCellBytes = -1 }, wantErr: "multi-environment resources.maxCellBytes must be positive"},
-		{name: "cell exceeds process", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxCellBytes = 4097 }, wantErr: "multi-environment resources.maxCellBytes must not exceed maxProcessBytes"},
 		{name: "offline conflict", mutate: func(m *Main) { m.Offline = true }, wantErr: "multi-environment offline cell"},
 		{name: "legacy redis state conflict", mutate: func(m *Main) { m.Storage.Redis.Enabled = true }, wantErr: "multi-environment mode and legacy Redis state are mutually exclusive"},
 		{name: "reserved per cell redis", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`{}`) }, wantErr: `multi-environment cell "cell-a" contains reserved per-cell Redis configuration`},
@@ -298,7 +411,7 @@ func TestMultiEnvironmentConfigApprovedDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	resources := config.MultiEnvironment.Resources
-	if resources.FetchPermits != 2 || resources.MaxProcessBytes != 1<<30 || resources.MaxCellBytes != 512<<20 || resources.MaxJitterMs != 1000 {
+	if resources.FetchPermits != 1 || resources.MaxCellBytes != 512<<20 || resources.MaxJitterMs != 1000 {
 		t.Fatalf("resource defaults = %+v", resources)
 	}
 }
@@ -326,9 +439,7 @@ func TestMultiEnvironmentConfigCellIdentityAndSelectionValidation(t *testing.T) 
 			m.MultiEnvironment.Cells[0].FlagSpecVersion = ""
 		}, want: "ROOT flagSpecVersion is invalid"},
 		{name: "invalid cell flag set", mutate: func(m *Main) { m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"not a flag set"} }, want: "has invalid flagSetsFilter"},
-		{name: "process bytes above absolute bound", mutate: func(m *Main) { m.MultiEnvironment.Resources.MaxProcessBytes = 1<<40 + 1 }, want: "multi-environment resources.maxProcessBytes must not exceed 1 TiB"},
 		{name: "cell bytes above absolute bound", mutate: func(m *Main) {
-			m.MultiEnvironment.Resources.MaxProcessBytes = 1 << 40
 			m.MultiEnvironment.Resources.MaxCellBytes = 1<<40 + 1
 		}, want: "multi-environment resources.maxCellBytes must not exceed 1 TiB"},
 	}
@@ -635,19 +746,12 @@ func TestMultiEnvironmentValidationRejectsUnsafeAndAmbiguousSettings(t *testing.
 		}
 	})
 
-	t.Run("byte limit above platform int", func(t *testing.T) {
+	t.Run("cell byte limit above platform int", func(t *testing.T) {
 		if ^uint(0)>>32 != 0 {
 			t.Skip("maximum platform int exceeds the 1 TiB cap on 64-bit")
 		}
 		config := validMultiEnvironmentMain()
-		config.MultiEnvironment.Resources.MaxProcessBytes = maximumByteSetting
 		config.MultiEnvironment.Resources.MaxCellBytes = maximumByteSetting
-		if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "multi-environment resources.maxProcessBytes exceeds the platform int range") {
-			t.Fatalf("process byte limit above the platform int error = %v, want platform int bound", err)
-		}
-		platformMaxInt := int64(^uint(0) >> 1)
-		config.MultiEnvironment.Resources.MaxProcessBytes = platformMaxInt
-		config.MultiEnvironment.Resources.MaxCellBytes = platformMaxInt + 1
 		if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "multi-environment resources.maxCellBytes exceeds the platform int range") {
 			t.Fatalf("cell byte limit above the platform int error = %v, want platform int bound", err)
 		}

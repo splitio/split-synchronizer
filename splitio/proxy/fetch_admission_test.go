@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +27,21 @@ func newTestAdmission(t *testing.T, resources conf.ResourceConfig) *FetchAdmissi
 	return admission
 }
 
-func queuedSerialFlightWaiters() int {
+func captureTestGoroutineID() uint64 {
+	var buffer [64]byte
+	n := runtime.Stack(buffer[:], false)
+	fields := strings.Fields(string(buffer[:n]))
+	if len(fields) < 2 || fields[0] != "goroutine" {
+		return 0
+	}
+	id, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+func testGoroutineSelectBlocked(target uint64) bool {
 	buffer := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buffer, true)
@@ -34,30 +49,41 @@ func queuedSerialFlightWaiters() int {
 			buffer = make([]byte, 2*len(buffer))
 			continue
 		}
-		waiters := 0
+		headerPrefix := "goroutine " + strconv.FormatUint(target, 10) + " [select]"
 		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
 			header, _, _ := strings.Cut(stack, "\n")
-			if strings.Contains(header, "[select]") && strings.Contains(stack, "(*SerialFetchFlight).acquire") {
-				waiters++
+			if strings.HasPrefix(header, headerPrefix) {
+				return true
 			}
 		}
-		return waiters
+		return false
 	}
 }
 
-func requireAdditionalQueuedWaiter(t *testing.T, baseline int, observe func() int, wait string) {
+func requireSelectBlockedGoroutine(t *testing.T, started <-chan uint64, wait string) {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
+	var target uint64
+	select {
+	case target = <-started:
+		if target == 0 {
+			t.Fatalf("%s goroutine ID could not be captured", wait)
+		}
+	case <-deadline.C:
+		t.Fatalf("%s goroutine did not start", wait)
+	}
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
 	for {
-		if got := observe(); got > baseline {
+		if testGoroutineSelectBlocked(target) {
 			return
 		}
-		runtime.Gosched()
 		select {
+		case <-ticker.C:
 		case <-deadline.C:
-			t.Fatalf("%s was not queued before deadline; queued waiters = %d, baseline = %d", wait, observe(), baseline)
-		default:
+			t.Fatalf("%s goroutine %d did not reach select within 5 seconds", wait, target)
 		}
 	}
 }
@@ -146,12 +172,13 @@ func TestWeightedAdmission(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		result := make(chan error, 1)
-		queuedBefore := queuedFetchAdmissionWaiters()
+		started := make(chan uint64, 1)
 		go func() {
+			started <- captureTestGoroutineID()
 			_, err := admission.Acquire(ctx, 1)
 			result <- err
 		}()
-		requireAdditionalQueuedWaiter(t, queuedBefore, queuedFetchAdmissionWaiters, "weighted Acquire")
+		requireSelectBlockedGoroutine(t, started, "weighted Acquire")
 		cancel()
 		if err := waitForAdmissionError(t, result, "waiting acquire"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("waiting acquire error = %v, want context canceled", err)
@@ -375,11 +402,12 @@ func TestFetchAdmissionAndJitter(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		result := make(chan error, 1)
-		queuedBefore := queuedFetchAdmissionWaiters()
+		started := make(chan uint64, 1)
 		go func() {
+			started <- captureTestGoroutineID()
 			result <- admission.Go(ctx, 1, func(context.Context) { calls.Add(1) })
 		}()
-		requireAdditionalQueuedWaiter(t, queuedBefore, queuedFetchAdmissionWaiters, "weighted Go acquisition")
+		requireSelectBlockedGoroutine(t, started, "weighted Go acquisition")
 		cancel()
 		if err := waitForAdmissionError(t, result, "canceled acquisition"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled acquisition error = %v, want context canceled", err)
@@ -524,6 +552,19 @@ func TestFetchWholeFlightDeadlineAndSerialCancellation(t *testing.T) {
 		assertFullCapacity(t, admission, 1)
 	})
 
+	t.Run("delegate error survives concurrent cancellation", func(t *testing.T) {
+		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
+		var flight SerialFetchFlight
+		sentinel := errors.New("delegate failed after cancellation")
+		err := admission.RunSerial(context.Background(), &flight, 1, 20*time.Millisecond, func(flightCtx context.Context) error {
+			<-flightCtx.Done()
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("whole-flight delegate error = %v, want sentinel %v", err, sentinel)
+		}
+	})
+
 	t.Run("serial wait cancellation does not start later work", func(t *testing.T) {
 		admission := newTestAdmission(t, conf.ResourceConfig{FetchPermits: 1})
 		var flight SerialFetchFlight
@@ -557,14 +598,15 @@ func TestFetchWholeFlightDeadlineAndSerialCancellation(t *testing.T) {
 		}()
 		var laterCalls atomic.Int32
 		laterDone := make(chan error, 1)
-		queuedBefore := queuedSerialFlightWaiters()
+		laterStarted := make(chan uint64, 1)
 		go func() {
+			laterStarted <- captureTestGoroutineID()
 			laterDone <- admission.RunSerial(ctx, &flight, 1, time.Second, func(context.Context) error {
 				laterCalls.Add(1)
 				return nil
 			})
 		}()
-		requireAdditionalQueuedWaiter(t, queuedBefore, queuedSerialFlightWaiters, "serial flight acquisition")
+		requireSelectBlockedGoroutine(t, laterStarted, "serial flight acquisition")
 		cancel()
 		if err := waitForAdmissionError(t, laterDone, "cancelled serial wait"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled serial wait error = %v, want context canceled", err)
