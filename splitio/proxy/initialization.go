@@ -859,7 +859,14 @@ func startBGSyncWithAdmission(ctx context.Context, logger logging.LoggerInterfac
 			if attemptErr != nil || ready {
 				return
 			}
-			time.Sleep(boff.Next())
+			retryTimer := time.NewTimer(boff.Next())
+			select {
+			case <-retryTimer.C:
+			case <-ctx.Done():
+				retryTimer.Stop()
+				logger.Error("Background synchronization retry stopped: ", ctx.Err())
+				return
+			}
 		}
 	}()
 

@@ -4,33 +4,11 @@ import (
 	"context"
 	"errors"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 )
-
-func queuedFetchAdmissionWaiters() int {
-	buffer := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buffer, true)
-		if n == len(buffer) {
-			buffer = make([]byte, 2*len(buffer))
-			continue
-		}
-		waiters := 0
-		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
-			header, _, _ := strings.Cut(stack, "\n")
-			if strings.Contains(header, "[select]") &&
-				strings.Contains(stack, "semaphore.(*Weighted).Acquire") &&
-				strings.Contains(stack, "(*FetchAdmission).Acquire") {
-				waiters++
-			}
-		}
-		return waiters
-	}
-}
 
 // Covers explicit-byte reservations, permit lifetimes, and production-path fair turns.
 // This base has no obligation/dependency, governor, union/coarsening, or fallback
@@ -113,20 +91,13 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 		go runCell("A", 2)
 		releaseFirst()
 		proveQueued("A")
-		// A is already queued. Unlike another Acquire probe, an additional
-		// select-blocked production Acquire is specific to B and cannot be
-		// mistaken for A's head-of-line blocking.
-		queuedBeforeB := queuedFetchAdmissionWaiters()
-		if queuedBeforeB == 0 {
-			t.Fatal("cell A was not visible in a production semaphore wait")
-		}
-		go runCell("B", 1)
-		for attempt := 1; attempt <= maxQueueProbes && queuedFetchAdmissionWaiters() < queuedBeforeB+1; attempt++ {
-			runtime.Gosched()
-		}
-		if got := queuedFetchAdmissionWaiters(); got < queuedBeforeB+1 {
-			t.Fatalf("cell B did not enter a production semaphore wait; queued waiters = %d, want at least %d", got, queuedBeforeB+1)
-		}
+		// A is already queued. Observe B's own goroutine before releasing capacity.
+		cellBStarted := make(chan uint64, 1)
+		go func() {
+			cellBStarted <- captureTestGoroutineID()
+			runCell("B", 1)
+		}()
+		requireSelectBlockedGoroutine(t, cellBStarted, "cell B weighted acquisition")
 		releaseSecond()
 
 		deadline := time.NewTimer(turnBudget)
@@ -154,7 +125,6 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 	})
 
 	t.Run("fair head-of-line wait grants no later fetch permit", func(t *testing.T) {
-		const maxQueueProbes = 100
 		admission, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: 2})
 		if err != nil {
 			t.Fatal(err)
@@ -172,7 +142,9 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 		defer releaseSecond()
 
 		waiterResult := make(chan error, 1)
+		waiterStarted := make(chan uint64, 1)
 		go func() {
+			waiterStarted <- captureTestGoroutineID()
 			release, waitErr := admission.Acquire(ctx, 2)
 			if waitErr == nil {
 				release()
@@ -180,12 +152,7 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			waiterResult <- waitErr
 		}()
 		releaseFirst()
-		for attempt := 1; attempt <= maxQueueProbes && queuedFetchAdmissionWaiters() == 0; attempt++ {
-			runtime.Gosched()
-		}
-		if queuedFetchAdmissionWaiters() == 0 {
-			t.Fatal("weight-two waiter did not enter the production semaphore")
-		}
+		requireSelectBlockedGoroutine(t, waiterStarted, "weight-two acquisition")
 
 		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		releaseProbe, probeErr := admission.Acquire(probeCtx, 1)

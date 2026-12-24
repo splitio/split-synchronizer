@@ -217,10 +217,10 @@ func (a *FetchAdmission) RunSerial(ctx context.Context, flight *SerialFetchFligh
 	flightCtx, cancel := context.WithTimeout(ctx, maxDuration)
 	defer cancel()
 	err = fn(flightCtx)
-	if flightErr := flightCtx.Err(); flightErr != nil {
-		return flightErr
+	if err != nil {
+		return err
 	}
-	return err
+	return flightCtx.Err()
 }
 
 var (

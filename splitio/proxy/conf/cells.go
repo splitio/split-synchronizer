@@ -114,27 +114,7 @@ func cloneMultiEnvironmentForValidation(multi MultiEnvironment) MultiEnvironment
 	return cloned
 }
 
-func validateMultiEnvironment(config *Main) error {
-	if config == nil {
-		return errors.New("multi-environment configuration is required")
-	}
-	if !config.MultiEnvironment.Enabled {
-		return nil
-	}
-	if strings.TrimSpace(config.Admin.Username) == "" || strings.TrimSpace(config.Admin.Password) == "" {
-		return errors.New("multi-environment mode requires both admin username and password")
-	}
-	if config.Initialization.OverridesFile != "" {
-		return errors.New("multi-environment mode is incompatible with treatment overrides")
-	}
-	if config.Initialization.Snapshot != "" {
-		return errors.New("multi-environment mode does not accept initialization.snapshot; configure each cell's snapshotPath")
-	}
-	if config.Storage.Redis.Enabled {
-		return errors.New("multi-environment mode and legacy Redis state are mutually exclusive")
-	}
-
-	multi := &config.MultiEnvironment
+func normalizeMultiEnvironmentJSON(multi *MultiEnvironment) error {
 	if multi.CellsJSON != "" {
 		if len(multi.Cells) > 0 {
 			return errors.New("multi-environment cells: exactly one of structured cells or CLI JSON may be supplied")
@@ -156,6 +136,33 @@ func validateMultiEnvironment(config *Main) error {
 		}
 		multi.Credentials = credentials
 		multi.CredentialsJSON = ""
+	}
+	return nil
+}
+
+func validateMultiEnvironment(config *Main) error {
+	if config == nil {
+		return errors.New("multi-environment configuration is required")
+	}
+	if !config.MultiEnvironment.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(config.Admin.Username) == "" || strings.TrimSpace(config.Admin.Password) == "" {
+		return errors.New("multi-environment mode requires both admin username and password")
+	}
+	if config.Initialization.OverridesFile != "" {
+		return errors.New("multi-environment mode is incompatible with treatment overrides")
+	}
+	if config.Initialization.Snapshot != "" {
+		return errors.New("multi-environment mode does not accept initialization.snapshot; configure each cell's snapshotPath")
+	}
+	if config.Storage.Redis.Enabled {
+		return errors.New("multi-environment mode and legacy Redis state are mutually exclusive")
+	}
+
+	multi := &config.MultiEnvironment
+	if err := normalizeMultiEnvironmentJSON(multi); err != nil {
+		return err
 	}
 	if len(multi.Cells) > maximumCellCount {
 		return fmt.Errorf("multi-environment mode accepts at most %d cells", maximumCellCount)

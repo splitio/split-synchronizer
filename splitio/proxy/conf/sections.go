@@ -187,13 +187,20 @@ type CellConfig struct {
 	Redis           json.RawMessage `json:"redis,omitempty"`
 }
 
+const maskedSecret = "********"
+
+func maskSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return maskedSecret
+}
+
 // MarshalJSON masks upstream credentials and omits reserved per-cell Redis configuration.
 func (c CellConfig) MarshalJSON() ([]byte, error) {
 	type cellConfigJSON CellConfig
 	masked := cellConfigJSON(c)
-	if masked.UpstreamAPIKey != "" {
-		masked.UpstreamAPIKey = "********"
-	}
+	masked.UpstreamAPIKey = maskSecret(masked.UpstreamAPIKey)
 	masked.Redis = nil
 	return json.Marshal(masked)
 }
@@ -209,9 +216,7 @@ type CredentialBinding struct {
 func (c CredentialBinding) MarshalJSON() ([]byte, error) {
 	type credentialBindingJSON CredentialBinding
 	masked := credentialBindingJSON(c)
-	if masked.Credential != "" {
-		masked.Credential = "********"
-	}
+	masked.Credential = maskSecret(masked.Credential)
 	return json.Marshal(masked)
 }
 

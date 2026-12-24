@@ -56,14 +56,14 @@ func MakeProxyCache() *gincache.Middleware {
 }
 
 func cacheSizeOrDefault(size int) int {
-	if size == 0 {
+	if size <= 0 {
 		return cacheSize
 	}
 	return size
 }
 
 // MakeProxyCacheWithSize creates and configures a split-proxy-ready cache with the supplied entry limit.
-// Zero retains the legacy default for programmatic configurations that bypass default population.
+// Non-positive sizes retain the legacy default for programmatic configurations that bypass default population.
 func MakeProxyCacheWithSize(size int) *gincache.Middleware {
 	return gincache.New(&gincache.Options{
 		SuccessfulOnly: true, // we're not interested in caching non-200 responses

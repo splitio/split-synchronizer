@@ -28,6 +28,7 @@ import (
 	commonsapi "github.com/splitio/go-split-commons/v10/service/api"
 	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
+	"github.com/splitio/go-toolkit/v5/backoff"
 	"github.com/splitio/go-toolkit/v5/logging"
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -112,29 +113,65 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	}
 }
 
-type observedStartupAdmission struct {
-	entered       chan struct{}
-	grant         chan struct{}
-	delegateCalls atomic.Int32
-	cleanupCalls  atomic.Int32
-	once          sync.Once
+type retryCancellationManager struct {
+	statuses                 chan int
+	starts                   atomic.Int32
+	backgroundStatusConsumed chan struct{}
 }
 
-func (a *observedStartupAdmission) Go(ctx context.Context, weight int64, fn func(context.Context)) error {
-	// The signal is inside the blocking admission itself. Cancellation cannot
-	// run ahead of a delegate call to a separately wrapped admission.
-	a.once.Do(func() { close(a.entered) })
+func (m *retryCancellationManager) IsRunning() bool { return false }
+func (m *retryCancellationManager) Start() {
+	n := m.starts.Add(1)
+	if n > 2 {
+		return
+	}
+	m.statuses <- synchronizer.Error
+	if n == 2 {
+		close(m.backgroundStatusConsumed)
+	}
+}
+func (m *retryCancellationManager) Stop() {}
+func (m *retryCancellationManager) StartBGSync(chan int, bool, func()) error {
+	panic("unimplemented")
+}
+
+var _ synchronizer.Manager = (*retryCancellationManager)(nil)
+
+func TestStartBGSyncWithAdmissionStopsRetryBackoffOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := &retryCancellationManager{
+		statuses:                 make(chan int),
+		backgroundStatusConsumed: make(chan struct{}),
+	}
+	logger := &startTestLogger{}
+	err := startBGSyncWithAdmission(ctx, logger, manager, manager.statuses, true, nil, func() {})
+	if !errors.Is(err, errRetrying) {
+		t.Fatalf("local-state startup error = %v, want errRetrying", err)
+	}
+
 	select {
-	case <-ctx.Done():
-		a.cleanupCalls.Add(1)
-		return ctx.Err()
-	case <-a.grant:
-		a.delegateCalls.Add(1)
-		go func() {
-			defer a.cleanupCalls.Add(1)
-			fn(ctx)
-		}()
-		return nil
+	case <-manager.backgroundStatusConsumed:
+	case <-time.After(time.Second):
+		t.Fatal("background synchronization status was not consumed")
+	}
+	cancel()
+
+	firstBackoff := backoff.New(2, 10*time.Minute).Next()
+	logDeadline := time.NewTimer(firstBackoff / 2)
+	defer logDeadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	const cancellationLog = "Background synchronization retry stopped: context canceled"
+	for !logger.has(cancellationLog) {
+		select {
+		case <-ticker.C:
+		case <-logDeadline.C:
+			t.Fatalf("%q was not logged within %s of cancellation; first backoff = %s\nlogs:\n%s", cancellationLog, firstBackoff/2, firstBackoff, logger.dump())
+		}
+	}
+	if got := manager.starts.Load(); got != 2 {
+		t.Fatalf("manager starts after retry cancellation = %d, want foreground and first background attempts only", got)
 	}
 }
 
@@ -339,12 +376,11 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 
 		originalAdmission := newFetchAdmission
 		admissionFactoryCalls := 0
-		observed := &observedStartupAdmission{entered: make(chan struct{})}
 		var gotResources pconf.ResourceConfig
 		newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
 			admissionFactoryCalls++
 			gotResources = resources
-			return observed, nil
+			return nil, errors.New("offline startup must not construct admission")
 		}
 		t.Cleanup(func() { newFetchAdmission = originalAdmission })
 
@@ -396,12 +432,6 @@ func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
 		}
 		if admissionFactoryCalls != 0 || gotResources != (pconf.ResourceConfig{}) {
 			t.Fatalf("offline startup constructed admission %d times with resources %+v", admissionFactoryCalls, gotResources)
-		}
-		if got := observed.delegateCalls.Load(); got != 0 {
-			t.Fatalf("offline pre-admission delegate calls = %d, want zero", got)
-		}
-		if got := observed.cleanupCalls.Load(); got != 0 {
-			t.Fatalf("offline admission cleanup calls without an admission wait = %d, want zero", got)
 		}
 		if offlineDB == nil {
 			t.Fatal("offline snapshot DB was not opened through the existing Bolt seam")

@@ -3,6 +3,7 @@ package conf
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,120 @@ func TestValidateMultiEnvironmentCellDependencies(t *testing.T) {
 			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
 				t.Fatalf("diagnostic leaked credential material: %v", err)
 			}
+		})
+	}
+}
+
+func TestJSONSecretStringFieldClassification(t *testing.T) {
+	tests := []struct {
+		typ          reflect.Type
+		stringFields map[string]bool // true classifies a secret; false classifies an ordinary string.
+	}{
+		{
+			typ: reflect.TypeOf(CellConfig{}),
+			stringFields: map[string]bool{
+				"Reference":       false,
+				"EnvironmentID":   false,
+				"UpstreamAPIKey":  true,
+				"BoltPath":        false,
+				"SnapshotPath":    false,
+				"FlagSpecVersion": false,
+			},
+		},
+		{
+			typ: reflect.TypeOf(CredentialBinding{}),
+			stringFields: map[string]bool{
+				"Credential":    true,
+				"CellReference": false,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.typ.Name(), func(t *testing.T) {
+			value := reflect.New(test.typ).Elem()
+			sentinels := make(map[string]string)
+			classifications := make(map[string]bool)
+			for i := 0; i < test.typ.NumField(); i++ {
+				fieldType := test.typ.Field(i)
+				field := value.Field(i)
+				sentinel := test.typ.Name() + "-" + fieldType.Name
+				switch {
+				case fieldType.Type.Kind() == reflect.String:
+					field.SetString(sentinel)
+					sentinels[fieldType.Name] = sentinel
+					secret, classified := test.stringFields[fieldType.Name]
+					if !classified {
+						t.Errorf("%s.%s string field is unclassified", test.typ.Name(), fieldType.Name)
+						continue
+					}
+					classifications[fieldType.Name] = secret
+				case fieldType.Type == reflect.TypeOf(json.RawMessage{}):
+					field.SetBytes([]byte(`"` + sentinel + `"`))
+				case fieldType.Type.Kind() == reflect.Slice && fieldType.Type.Elem().Kind() == reflect.String:
+					field.Set(reflect.ValueOf([]string{sentinel}))
+				default:
+					t.Fatalf("add a distinct sentinel for %s.%s", test.typ.Name(), fieldType.Name)
+				}
+			}
+			for name := range test.stringFields {
+				if _, ok := sentinels[name]; !ok {
+					t.Errorf("%s classification for %s does not match a string field", test.typ.Name(), name)
+				}
+			}
+
+			marshal := func() map[string]json.RawMessage {
+				t.Helper()
+				data, err := json.Marshal(value.Interface())
+				if err != nil {
+					t.Fatalf("marshal %s: %v", test.typ.Name(), err)
+				}
+				var output map[string]json.RawMessage
+				if err := json.Unmarshal(data, &output); err != nil {
+					t.Fatalf("unmarshal %s output: %v", test.typ.Name(), err)
+				}
+				return output
+			}
+			assertStringFields := func(output map[string]json.RawMessage, emptySecrets bool) {
+				t.Helper()
+				for name, sentinel := range sentinels {
+					secret, classified := classifications[name]
+					if !classified {
+						continue
+					}
+					field, _ := test.typ.FieldByName(name)
+					jsonName := strings.Split(field.Tag.Get("json"), ",")[0]
+					raw, ok := output[jsonName]
+					if !ok {
+						t.Errorf("%s.%s output field %q is missing", test.typ.Name(), name, jsonName)
+						continue
+					}
+					var got string
+					if err := json.Unmarshal(raw, &got); err != nil {
+						t.Errorf("unmarshal %s.%s output: %v", test.typ.Name(), name, err)
+						continue
+					}
+					want := sentinel
+					if secret {
+						want = "********"
+						if emptySecrets {
+							want = ""
+						}
+					}
+					if got != want {
+						t.Errorf("%s.%s output = %q, want %q", test.typ.Name(), name, got, want)
+					}
+				}
+			}
+
+			assertStringFields(marshal(), false)
+			for i := 0; i < test.typ.NumField(); i++ {
+				if classifications[test.typ.Field(i).Name] {
+					value.Field(i).SetString("")
+				}
+			}
+			assertStringFields(marshal(), true)
 		})
 	}
 }
