@@ -21,16 +21,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 )
 
-var (
-	// ErrRecoveryGenerationMismatch reports a recovery result that is not equivalent to the request pin.
-	ErrRecoveryGenerationMismatch = errors.New("old-since recovery generation mismatch")
-	// ErrPinnedSinceUnavailable fails closed rather than fetching live-ahead data under an old pin.
-	ErrPinnedSinceUnavailable = errors.New("pinned generation cannot serve the requested old cursor")
-	// ErrStaleGenerationInsertion tells the controller to serve its pinned response without caching it.
-	// The runtime adapter maps only the generation runtime's retired-insertion sentinel to this error.
-	ErrStaleGenerationInsertion = errors.New("stale generation insertion skipped")
-	errResponseEncodingMismatch = errors.New("final response encoding differs from its generation key")
-)
+var errResponseEncodingMismatch = errors.New("final response encoding differs from its generation key")
 
 const (
 	generationPinContextKey      = "fme22954-" + "generation-pin"
@@ -63,8 +54,8 @@ type GenerationPin interface {
 	Identity() caching.GenerationIdentity
 	// UpperCursors returns the complete pinned upper cursor bounds.
 	UpperCursors() caching.CursorBounds
-	// Insert runs one cache insertion only while the pinned generation remains current.
-	Insert(func() error) error
+	// Responses returns the response map owned by this pinned generation.
+	Responses() *caching.ResponseMap
 	// Release releases the request pin exactly once.
 	Release() error
 }
@@ -144,13 +135,12 @@ func (c *SdkServerController) forRequest(ctx *gin.Context) (*SdkServerController
 	scoped.fsmatcher = deps.FlagSetMatcher
 	scoped.largeSegmentStorage = deps.LargeSegmentStorage
 	scoped.specVersion = deps.SpecVersion
-	scoped.generationPinned = true
 	return &scoped, true
 }
 
 // CacheGenerationResponses serves controller-owned generation cache hits and coalesces misses.
 // Admission and pin acquisition must run before this middleware.
-func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching.Coalescer, logger logging.LoggerInterface) gin.HandlerFunc {
+func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.LoggerInterface) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		permit, ok := middleware.CellPermitFromContext(ctx)
 		if !ok {
@@ -162,6 +152,7 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 			abortCellOverloaded(ctx)
 			return
 		}
+		responses := pin.Responses()
 		selection := prepareGenerationFlagSets(ctx, pin)
 		key, encoding, cacheable, err := generationKeyForRequest(ctx, pin, selection)
 		if err != nil {
@@ -194,8 +185,7 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 			response, err = captureResponse(ctx.Request.Context())
 		} else {
 			ctx.Set(generationKeyContextKey, key)
-			cache.Publish(pin.Identity())
-			cached, hit, cacheErr := cache.GetCharged(key, permit.Charge)
+			cached, hit, cacheErr := responses.GetCharged(key, permit.Charge)
 			if cacheErr != nil {
 				ctx.Abort()
 				serveGenerationError(ctx, cacheErr, logger)
@@ -210,7 +200,7 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 			leader = false
 			response, err = coalescer.DoCharged(ctx.Request.Context(), key, func(leaderCtx context.Context) (caching.GenerationResponse, error) {
 				leader = true
-				cached, hit, cacheErr := cache.GetCharged(key, permit.Charge)
+				cached, hit, cacheErr := responses.GetCharged(key, permit.Charge)
 				if cacheErr != nil {
 					return caching.GenerationResponse{}, cacheErr
 				}
@@ -222,8 +212,14 @@ func CacheGenerationResponses(cache *caching.GenerationCache, coalescer *caching
 					return caching.GenerationResponse{}, err
 				}
 				if candidate.Successful && !ctx.GetBool(generationSkipCacheKey) {
-					if _, err := insertGenerationResponseCharged(pin, cache, key, candidate, permit.Charge, permit.Rollback); err != nil {
+					retainedCharge := caching.RetainedGenerationResponseSize(candidate)
+					if err := permit.Charge(retainedCharge); err != nil {
 						return caching.GenerationResponse{}, err
+					}
+					if !responses.Put(candidate) {
+						if err := permit.Rollback(retainedCharge); err != nil {
+							return caching.GenerationResponse{}, err
+						}
 					}
 				}
 				return candidate, nil
@@ -439,8 +435,6 @@ func (w *captureResponseWriter) response(key caching.GenerationKey, cursors cach
 		Body:         w.body.Bytes(),
 		Successful:   w.status >= http.StatusOK && w.status < http.StatusMultipleChoices,
 		Negative:     w.status == http.StatusNotFound || w.status == http.StatusGone,
-		Equivalent:   true,
-		Published:    true,
 		Flushed:      w.flushed,
 	}
 }
@@ -538,125 +532,4 @@ func abortCellOverloaded(ctx *gin.Context) {
 	ctx.Writer.Header().Del("Content-Encoding")
 	ctx.Writer.Header().Del("Content-Type")
 	ctx.AbortWithStatus(http.StatusServiceUnavailable)
-}
-
-func insertGenerationResponse(pin GenerationPin, cache *caching.GenerationCache, key caching.GenerationKey, response caching.GenerationResponse) (bool, error) {
-	return insertGenerationResponseCharged(pin, cache, key, response, nil, nil)
-}
-
-func insertGenerationResponseCharged(pin GenerationPin, cache *caching.GenerationCache, key caching.GenerationKey, response caching.GenerationResponse, charge, rollback func(int64) error) (bool, error) {
-	retained := false
-	var charged int64
-	trackedCharge := func(size int64) error {
-		if charge == nil {
-			return nil
-		}
-		if err := charge(size); err != nil {
-			return err
-		}
-		charged += size
-		return nil
-	}
-	err := pin.Insert(func() error {
-		pending, err := cache.BeginInsert(key)
-		if errors.Is(err, caching.ErrTooManyInsertions) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		// A fence refusal or oversized result remains servable but is not retained.
-		retained = pending.CommitCharged(response, trackedCharge)
-		if !retained && charged > 0 {
-			if rollback == nil {
-				return errors.New("generation insertion charge rollback is not configured")
-			}
-			if err := rollback(charged); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if errors.Is(err, ErrStaleGenerationInsertion) {
-		return false, nil
-	}
-	return retained, err
-}
-
-// RecoveryMismatchAction selects the local fail-closed or reset terminal signal.
-type RecoveryMismatchAction int
-
-const (
-	// FailClosedOnMismatch returns ErrRecoveryGenerationMismatch and no cell payload.
-	FailClosedOnMismatch RecoveryMismatchAction = iota
-	// ResetOnMismatch returns an empty internal reset signal, never a cached success.
-	ResetOnMismatch
-)
-
-// String returns the stable action name.
-func (a RecoveryMismatchAction) String() string {
-	switch a {
-	case FailClosedOnMismatch:
-		return "fail-closed"
-	case ResetOnMismatch:
-		return "reset"
-	default:
-		return "unknown"
-	}
-}
-
-// RecoveryLoad constructs a candidate response for the expected old-pin key.
-type RecoveryLoad func(context.Context) (caching.GenerationResponse, error)
-
-// RecoverOldSince coalesces only generation-equivalent recovery and never retains a reset or mismatch.
-func RecoverOldSince(ctx context.Context, cache *caching.GenerationCache, coalescer *caching.Coalescer, pin GenerationPin, request caching.RequestIdentity, action RecoveryMismatchAction, load RecoveryLoad) (caching.GenerationResponse, error) {
-	if action != FailClosedOnMismatch && action != ResetOnMismatch {
-		return caching.GenerationResponse{}, fmt.Errorf("unknown recovery mismatch action %d", action)
-	}
-	key, err := caching.NewGenerationKey(pin.Identity(), request)
-	if err != nil {
-		return caching.GenerationResponse{}, err
-	}
-	cache.Publish(pin.Identity())
-	mismatch := func() (caching.GenerationResponse, error) {
-		if action == ResetOnMismatch {
-			return recoveryReset(key, pin.UpperCursors()), nil
-		}
-		return caching.GenerationResponse{}, ErrRecoveryGenerationMismatch
-	}
-	response, err := coalescer.Do(ctx, key, func(leaderCtx context.Context) (caching.GenerationResponse, error) {
-		candidate, err := load(leaderCtx)
-		if err != nil {
-			return caching.GenerationResponse{}, err
-		}
-		if candidate.Reset {
-			return recoveryReset(key, pin.UpperCursors()), nil
-		}
-		if !equivalentRecovery(candidate, key, pin.UpperCursors()) {
-			return candidate, nil
-		}
-		if _, err := insertGenerationResponse(pin, cache, key, candidate); err != nil {
-			return caching.GenerationResponse{}, err
-		}
-		return candidate, nil
-	})
-	if err != nil {
-		return caching.GenerationResponse{}, err
-	}
-	if response.Reset {
-		return recoveryReset(key, pin.UpperCursors()), nil
-	}
-	if !equivalentRecovery(response, key, pin.UpperCursors()) {
-		return mismatch()
-	}
-	return response, nil
-}
-
-func equivalentRecovery(response caching.GenerationResponse, key caching.GenerationKey, cursors caching.CursorBounds) bool {
-	return response.Key == key && response.UpperCursors.Equal(cursors) && response.Successful && response.Equivalent && response.Published &&
-		!response.Negative && !response.Reset && response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices
-}
-
-func recoveryReset(key caching.GenerationKey, cursors caching.CursorBounds) caching.GenerationResponse {
-	return caching.GenerationResponse{Key: key, UpperCursors: cursors, Reset: true, Equivalent: true}
 }

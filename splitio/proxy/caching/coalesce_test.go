@@ -42,6 +42,7 @@ func (c *cancellationOnCompletionContext) Err() error {
 
 type mountedCellRuntime struct {
 	identity      GenerationIdentity
+	responses     *ResponseMap
 	deps          controllers.SDKDependencies
 	reads         atomic.Int32
 	failedReads   atomic.Int32
@@ -52,17 +53,19 @@ type mountedCellRuntime struct {
 }
 
 type mountedGenerationPin struct {
-	runtime  *mountedCellRuntime
-	identity GenerationIdentity
-	once     sync.Once
+	runtime   *mountedCellRuntime
+	identity  GenerationIdentity
+	responses *ResponseMap
+	once      sync.Once
 }
 
 func (p *mountedGenerationPin) Identity() GenerationIdentity { return p.identity }
 func (p *mountedGenerationPin) UpperCursors() CursorBounds {
 	return CursorBounds{"flags": 1, "rules": 1}
 }
+
+func (p *mountedGenerationPin) Responses() *ResponseMap                      { return p.responses }
 func (p *mountedGenerationPin) SDKDependencies() controllers.SDKDependencies { return p.runtime.deps }
-func (p *mountedGenerationPin) Insert(fn func() error) error                 { return fn() }
 func (p *mountedGenerationPin) Release() error {
 	p.once.Do(func() { p.runtime.releases.Add(1) })
 	return nil
@@ -73,21 +76,19 @@ func (r *mountedCellRuntime) Pin(ctx context.Context) (controllers.GenerationPin
 		return nil, err
 	}
 	r.pins.Add(1)
-	return &mountedGenerationPin{runtime: r, identity: r.identity}, nil
+	return &mountedGenerationPin{runtime: r, identity: r.identity, responses: r.responses}, nil
 }
 
 type mountedCacheFixture struct {
 	router    *gin.Engine
 	runtime   *mountedCellRuntime
 	admission *middleware.CellAdmission
-	cache     *GenerationCache
 	coalescer *Coalescer
-	limits    GenerationCacheLimits
 }
 
-func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedCacheFixture {
+func newMountedCacheFixture(t *testing.T, maxBytes int64) mountedCacheFixture {
 	t.Helper()
-	runtime := &mountedCellRuntime{identity: GenerationIdentity{Cell: "cell-a", Incarnation: "inc-a", Generation: 1, Revision: 1, Spec: specs.FLAG_V1_3}}
+	runtime := &mountedCellRuntime{identity: GenerationIdentity{Cell: "cell-a", Generation: 1, Revision: 1, Spec: specs.FLAG_V1_3}, responses: NewResponseMap(8, maxBytes)}
 	splits := &psmocks.ProxySplitStorageMock{}
 	splits.On("ChangesSince", int64(-1), mock.Anything).
 		Return(&dtos.SplitChangesDTO{Since: -1, Till: 1, Splits: []dtos.SplitDTO{}}, nil).
@@ -126,10 +127,6 @@ func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedC
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache, err := NewGenerationCache(limits)
-	if err != nil {
-		t.Fatal(err)
-	}
 	coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 32, MaxWaiters: 32})
 	if err != nil {
 		t.Fatal(err)
@@ -142,9 +139,9 @@ func newMountedCacheFixture(t *testing.T, limits GenerationCacheLimits) mountedC
 	api.Use(resolver.BindResolvedCell())
 	api.Use(admission.Middleware())
 	api.Use(controllers.PinResolvedGeneration(logging.NewLogger(nil)))
-	api.Use(controllers.CacheGenerationResponses(cache, coalescer, logging.NewLogger(nil)))
+	api.Use(controllers.CacheGenerationResponses(coalescer, logging.NewLogger(nil)))
 	controller.Register(api)
-	return mountedCacheFixture{router: router, runtime: runtime, admission: admission, cache: cache, coalescer: coalescer, limits: limits}
+	return mountedCacheFixture{router: router, runtime: runtime, admission: admission, coalescer: coalescer}
 }
 
 func mountedRequest(target string) *http.Request {
@@ -153,9 +150,9 @@ func mountedRequest(target string) *http.Request {
 	return request
 }
 
-func assertMountedCacheRoutes(t *testing.T, limits GenerationCacheLimits) {
+func assertMountedCacheRoutes(t *testing.T, maxBytes int64) {
 	t.Helper()
-	fixture := newMountedCacheFixture(t, limits)
+	fixture := newMountedCacheFixture(t, maxBytes)
 	if fixture.runtime.deps.SplitStorage == nil || fixture.runtime.deps.SegmentStorage == nil ||
 		fixture.runtime.deps.RuleBasedSegmentStorage == nil || fixture.runtime.deps.LargeSegmentStorage == nil ||
 		fixture.admission.ProcessPermitCapacity() != 0 {
@@ -220,10 +217,6 @@ func assertMountedCacheRoutes(t *testing.T, limits GenerationCacheLimits) {
 	if fixture.runtime.reads.Load() != 19 {
 		t.Fatalf("hot keys shared distinct request payloads: reads %d", fixture.runtime.reads.Load())
 	}
-	stats := fixture.cache.Stats()
-	if stats.Entries == 0 || stats.Entries > fixture.limits.MaxEntries || stats.Bytes > fixture.limits.MaxBytes || stats.CellBytes["cell-a"] > fixture.limits.MaxCellBytes || stats.Pending != 0 {
-		t.Fatalf("mounted controller cache exceeded its bounds: %#v", stats)
-	}
 	if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
 		t.Fatalf("mounted controller flights leaked: %#v", stats)
 	}
@@ -240,10 +233,6 @@ func assertMountedCacheRoutes(t *testing.T, limits GenerationCacheLimits) {
 	}
 	if fixture.runtime.failedReads.Load() != 2 || fixture.runtime.negativeReads.Load() != 2 {
 		t.Fatalf("failed or negative result shared successful state: failed reads %d, negative reads %d", fixture.runtime.failedReads.Load(), fixture.runtime.negativeReads.Load())
-	}
-	finalStats := fixture.cache.Stats()
-	if finalStats.Entries != stats.Entries || finalStats.Pending != 0 {
-		t.Fatalf("failed or negative result changed retained cache state: before %d, after %#v", stats.Entries, finalStats)
 	}
 	if flightStats := fixture.coalescer.Stats(); flightStats.Flights != 0 || flightStats.Waiters != 0 {
 		t.Fatalf("failed or negative result left successful flight state: %#v", flightStats)
@@ -693,7 +682,7 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 	})
 
 	t.Run("strict supported-set cache aliases", func(t *testing.T) {
-		fixture := newMountedCacheFixture(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		fixture := newMountedCacheFixture(t, 32768)
 		fixture.runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a", "c"})
 		targets := []string{
 			"/api/splitChanges?since=-1&sets=c,unsupported1,a",
@@ -711,11 +700,10 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 			require.Equal(t, responses[0].Body.String(), response.Body.String())
 		}
 		require.Equal(t, int32(1), fixture.runtime.reads.Load())
-		require.Equal(t, 1, fixture.cache.Stats().Entries)
 	})
 
 	t.Run("strict all-unsupported cache aliases", func(t *testing.T) {
-		fixture := newMountedCacheFixture(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		fixture := newMountedCacheFixture(t, 32768)
 		fixture.runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a", "c"})
 		targets := []string{
 			"/api/splitChanges?since=-1&sets=unsupported1",
@@ -733,11 +721,10 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 			require.Equal(t, responses[0].Body.String(), response.Body.String())
 		}
 		require.Equal(t, int32(1), fixture.runtime.reads.Load())
-		require.Equal(t, 1, fixture.cache.Stats().Entries)
 	})
 
 	t.Run("strict aliases share flight", func(t *testing.T) {
-		fixture := newMountedCacheFixture(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		fixture := newMountedCacheFixture(t, 32768)
 		fixture.runtime.deps.FlagSetMatcher = flagsets.NewMatcher(true, []string{"a", "c"})
 		readStarted := make(chan struct{}, 2)
 		releaseRead := make(chan struct{})
@@ -769,11 +756,10 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 		require.Equal(t, http.StatusOK, second.response.Code)
 		require.Equal(t, first.response.Body.String(), second.response.Body.String())
 		require.Equal(t, int32(1), fixture.runtime.reads.Load())
-		require.Equal(t, 1, fixture.cache.Stats().Entries)
 		require.Equal(t, CoalescerStats{}, fixture.coalescer.Stats())
 	})
 
 	t.Run("mounted ME routes preserve aliases encodings and bounds", func(t *testing.T) {
-		assertMountedCacheRoutes(t, GenerationCacheLimits{MaxBytes: 32768, MaxCellBytes: 16384, ReservedCellBytes: 2048, MaxEntries: 8})
+		assertMountedCacheRoutes(t, 32768)
 	})
 }

@@ -37,8 +37,6 @@ type SdkServerController struct {
 	// localWhenSinceTooOld answers a since outside the cached window from storage.
 	// The cloud fetcher is not called.
 	localWhenSinceTooOld bool
-	// generationPinned prevents live-ahead cloud recovery under a request's old generation pin.
-	generationPinned bool
 	// overlay and overlayStamp, when set, make the flags part of every response follow the startup stamp.
 	overlay      flagOverlay
 	overlayStamp int64

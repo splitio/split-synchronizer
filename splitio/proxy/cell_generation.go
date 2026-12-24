@@ -5,6 +5,13 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
+)
+
+const (
+	generationResponseCacheEntries = 64
+	generationResponseCacheBytes   = int64(1 << 20)
 )
 
 var (
@@ -147,12 +154,12 @@ type generation struct {
 	historyFloor    int64
 	flagSpecVersion string
 	flagSets        []string
+	responses       *caching.ResponseMap
 
-	mu         sync.Mutex
-	pins       int
-	insertions int
-	retired    bool
-	closed     bool
+	mu      sync.Mutex
+	pins    int
+	retired bool
+	closed  bool
 }
 
 func nilGenerationStoreValue(value any) bool {
@@ -219,6 +226,7 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 		historyFloor:    spec.HistoryFloor,
 		flagSpecVersion: spec.FlagSpecVersion,
 		flagSets:        append([]string(nil), spec.FlagSets...),
+		responses:       caching.NewResponseMap(generationResponseCacheEntries, generationResponseCacheBytes),
 	}
 	for name, store := range spec.Stores {
 		if name == "" || store == nil || nilGenerationStoreValue(store.value) {
@@ -260,29 +268,6 @@ func (g *generation) snapshotLocked() GenerationSnapshot {
 	}
 }
 
-func (g *generation) beginInsertion() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.retired || g.closed {
-		return ErrGenerationRetired
-	}
-	g.insertions++
-	return nil
-}
-
-func (g *generation) endInsertion() error {
-	g.mu.Lock()
-	if g.insertions > 0 {
-		g.insertions--
-	}
-	closeNow := g.markClosedIfDrainedLocked()
-	g.mu.Unlock()
-	if closeNow {
-		return g.closeStores()
-	}
-	return nil
-}
-
 func (g *generation) releasePin() error {
 	g.mu.Lock()
 	if g.pins > 0 {
@@ -311,7 +296,7 @@ func (g *generation) retire() error {
 }
 
 func (g *generation) markClosedIfDrainedLocked() bool {
-	if !g.retired || g.closed || g.pins != 0 || g.insertions != 0 {
+	if !g.retired || g.closed || g.pins != 0 {
 		return false
 	}
 	g.closed = true
@@ -557,24 +542,9 @@ func (p *GenerationPin) Retain() (*GenerationPin, error) {
 
 // Insert runs one generation-equivalent insertion while holding a pending
 // insertion reference. It never invokes fn after retirement or pin release.
-func (p *GenerationPin) Insert(fn func() error) (err error) {
-	if fn == nil {
-		return errors.New("generation: insertion function must not be nil")
-	}
-	p.mu.Lock()
-	if p.released {
-		p.mu.Unlock()
-		return ErrGenerationPinReleased
-	}
-	if err := p.generation.beginInsertion(); err != nil {
-		p.mu.Unlock()
-		return err
-	}
-	p.mu.Unlock()
-	defer func() {
-		err = errors.Join(err, p.generation.endInsertion())
-	}()
-	return fn()
+// Responses returns the response map owned by this pinned generation.
+func (p *GenerationPin) Responses() *caching.ResponseMap {
+	return p.generation.responses
 }
 
 // Release releases this pin exactly once and closes a retired generation after

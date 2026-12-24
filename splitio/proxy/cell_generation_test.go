@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
 )
 
 func newTestGenerationStore(value string) (*GenerationStore, *atomic.Int64) {
@@ -82,6 +84,32 @@ func publishTestGeneration(t *testing.T, generations *GenerationSet, spec Genera
 	}
 	if err := candidate.Publish(spec); err != nil {
 		t.Fatalf("Publish: %v", err)
+	}
+}
+
+func TestGenerationPinResponsesAreGenerationOwned(t *testing.T) {
+	generations := NewGenerationSet()
+	publishTestGeneration(t, generations, testGenerationSpec(1, nil))
+	first, err := generations.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := caching.GenerationKey{GenerationIdentity: caching.GenerationIdentity{Cell: "cell-a", Generation: 1}}
+	response := caching.GenerationResponse{Key: key, StatusCode: 200, Body: []byte("old"), Successful: true}
+	if !first.Responses().Put(response) {
+		t.Fatal("first generation response was not inserted")
+	}
+	if err := first.Release(); err != nil {
+		t.Fatal(err)
+	}
+	publishTestGeneration(t, generations, testGenerationSpec(2, nil))
+	second, err := generations.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release()
+	if _, hit := second.Responses().Get(key); hit {
+		t.Fatal("new generation sees the old generation response")
 	}
 }
 
@@ -311,10 +339,6 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		if _, err := oldPin.Retain(); !errors.Is(err, ErrGenerationRetired) {
 			t.Fatalf("new pin of retired generation error = %v, want ErrGenerationRetired", err)
 		}
-		inserted := false
-		if err := oldPin.Insert(func() error { inserted = true; return nil }); !errors.Is(err, ErrGenerationRetired) || inserted {
-			t.Fatalf("retired insertion = %v, inserted=%v", err, inserted)
-		}
 		if sharedCloses.Load() != 0 || segments1Closes.Load() != 0 {
 			t.Fatal("retired stores closed before the old pin drained")
 		}
@@ -353,49 +377,6 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		}
 		if _, err := current.Snapshot(); !errors.Is(err, ErrGenerationPinReleased) {
 			t.Fatalf("Snapshot after release error = %v, want ErrGenerationPinReleased", err)
-		}
-	})
-
-	t.Run("old pins and pending insertions both drain before close", func(t *testing.T) {
-		generations := NewGenerationSet()
-		store, closes := newTestGenerationStore("shared-flags")
-		publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{"flags": store, "segments": store}))
-		pin, err := generations.Pin()
-		if err != nil {
-			t.Fatalf("Pin: %v", err)
-		}
-		started := make(chan struct{})
-		finish := make(chan struct{})
-		insertDone := make(chan error, 1)
-		go func() {
-			insertDone <- pin.Insert(func() error {
-				close(started)
-				<-finish
-				return nil
-			})
-		}()
-		<-started
-		publishTestGeneration(t, generations, testGenerationSpec(2, map[string]*GenerationStore{}))
-		if err := pin.Release(); err != nil {
-			t.Fatalf("Release: %v", err)
-		}
-		if closes.Load() != 0 {
-			t.Fatal("store closed while a pending insertion was still running")
-		}
-		close(finish)
-		select {
-		case err := <-insertDone:
-			if err != nil {
-				t.Fatalf("Insert: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("pending insertion did not drain")
-		}
-		if closes.Load() != 1 {
-			t.Fatalf("store closes = %d, want exactly 1 after both holders drain", closes.Load())
-		}
-		if err := generations.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
 		}
 	})
 
@@ -439,52 +420,6 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 		if got := generations.liveRetiredGenerations(); got > 2 {
 			t.Fatalf("live retired generations = %d, structural cap is 2", got)
 		}
-		if err := pin2.Release(); err != nil {
-			t.Fatalf("release second pin: %v", err)
-		}
-		if err := generations.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	})
-
-	t.Run("insertion panic drains before last-holder close and renewed candidate eligibility", func(t *testing.T) {
-		store, closes := newTestGenerationStore("shared-flags")
-		generations := NewGenerationSet()
-		spec := testGenerationSpec(1, map[string]*GenerationStore{"flags": store})
-		publishTestGeneration(t, generations, spec)
-		pin1, err := generations.Pin()
-		if err != nil {
-			t.Fatalf("Pin generation 1: %v", err)
-		}
-		var insertErr error
-		recovered := false
-		func() {
-			defer func() { recovered = recover() != nil }()
-			insertErr = pin1.Insert(func() error { panic("insertion panic") })
-		}()
-		if !recovered || insertErr != nil {
-			t.Fatalf("Insert panic recovery = %v, error = %v", recovered, insertErr)
-		}
-		publishTestGeneration(t, generations, testGenerationSpec(2, map[string]*GenerationStore{}))
-		pin2, err := generations.Pin()
-		if err != nil {
-			t.Fatalf("Pin generation 2: %v", err)
-		}
-		publishTestGeneration(t, generations, testGenerationSpec(3, map[string]*GenerationStore{}))
-		if _, err := generations.TryStartCandidate(); !errors.Is(err, ErrGenerationDeferred) {
-			t.Fatalf("two retired generations error = %v, want ErrGenerationDeferred", err)
-		}
-		if err := pin1.Release(); err != nil {
-			t.Fatalf("release panicked insertion pin: %v", err)
-		}
-		if got := closes.Load(); got != 1 {
-			t.Fatalf("panic drain closes = %d, want 1", got)
-		}
-		candidate, err := generations.TryStartCandidate()
-		if err != nil {
-			t.Fatalf("candidate after panic drain: %v", err)
-		}
-		candidate.Abort()
 		if err := pin2.Release(); err != nil {
 			t.Fatalf("release second pin: %v", err)
 		}
