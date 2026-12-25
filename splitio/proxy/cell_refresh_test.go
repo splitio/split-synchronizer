@@ -1,13 +1,17 @@
 package proxy
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +23,8 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/conf"
+	cmnStorage "github.com/splitio/go-split-commons/v10/storage"
+	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
@@ -712,4 +718,160 @@ func TestChangedRefreshConstructsAffectedClassesAndReusesDelta(t *testing.T) {
 	require.Equal(t, int64(1), old.Identity.Number, "a reader pinned before the refresh keeps its complete generation")
 	require.Equal(t, int64(3), old.Cursors[cellFlagsStore])
 	require.NotContains(t, old.Cursors, cellSegmentCursorPrefix+"newSeg")
+}
+
+type cellLargeSegmentsServingStore struct {
+	cmnStorage.LargeSegmentsStorage
+	cells *CellLargeSegments
+}
+
+func newCellLargeSegmentsServingStore(cells *CellLargeSegments) *cellLargeSegmentsServingStore {
+	return &cellLargeSegmentsServingStore{LargeSegmentsStorage: inmemory.NewLargeSegmentsStorage(), cells: cells}
+}
+
+func (s *cellLargeSegmentsServingStore) LargeSegmentsForUser(user string) []string {
+	names := make([]string, 0, len(s.cells.entities))
+	for name, entity := range s.cells.entities {
+		if slices.Contains(entity.Keys(), user) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+type countingLargeSegmentStore struct {
+	cmnStorage.LargeSegmentsStorage
+	reads      atomic.Int32
+	beforeRead func()
+}
+
+func (s *countingLargeSegmentStore) LargeSegmentsForUser(user string) []string {
+	s.reads.Add(1)
+	if s.beforeRead != nil {
+		s.beforeRead()
+	}
+	return s.LargeSegmentsStorage.LargeSegmentsForUser(user)
+}
+
+func publishMembershipGeneration(t *testing.T, generations *GenerationSet, base GenerationSnapshot, number int64, large cmnStorage.LargeSegmentsStorage) {
+	t.Helper()
+	candidate, err := generations.TryStartCandidate()
+	require.NoError(t, err)
+	err = candidate.Publish(GenerationSpec{
+		Identity: GenerationIdentity{CellReference: base.Identity.CellReference, EnvironmentID: base.Identity.EnvironmentID, Number: number},
+		Stores: map[string]*GenerationStore{
+			cellFlagsStore:         NewGenerationStore(base.Stores[cellFlagsStore], nil),
+			cellRuleBasedStore:     NewGenerationStore(base.Stores[cellRuleBasedStore], nil),
+			cellSegmentsStore:      NewGenerationStore(base.Stores[cellSegmentsStore], nil),
+			cellLargeSegmentsStore: NewGenerationStore(large, nil),
+		},
+		Cursors: maps.Clone(base.Cursors), HistoryFloor: base.HistoryFloor, FlagSpecVersion: base.FlagSpecVersion, FlagSets: base.FlagSets,
+	})
+	require.NoError(t, err)
+}
+
+func TestLargeSegmentMembershipDeterministicWithinGeneration(t *testing.T) {
+	runtime, _ := newRefreshRuntime(t)
+	require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+	base := servingGeneration(t, runtime, "cell-a")
+	large, err := NewCellLargeSegments([]persistent.LargeSegmentEntity{cellLargeSegmentEntityForTest(t, "shared-large", 1, true, "alice", "bob")})
+	require.NoError(t, err)
+	counted := &countingLargeSegmentStore{LargeSegmentsStorage: newCellLargeSegmentsServingStore(large)}
+	generations := NewGenerationSet()
+	publishMembershipGeneration(t, generations, base, 1, counted)
+	source := &cellGenerationSource{generations: generations, fetcher: runtime.cells["cell-a"].upstream.SplitFetcher}
+	cellRuntime := &MultiEnvironmentRuntime{
+		credentials: runtime.credentials,
+		cells:       map[string]*cellRuntime{"cell-a": {generations: generations, source: source}},
+		order:       []string{"cell-a"},
+	}
+	t.Cleanup(func() { require.NoError(t, cellRuntime.Close()) })
+	options := makeOpts()
+	options.ImpressionListener = nil
+	mount := mountCellProxy(t, options, cellRuntime)
+
+	request := func() *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/api/memberships/alice", nil)
+		r.Header.Set("Authorization", "Bearer refresh-secret-sdk-credential")
+		return r
+	}
+	direct := httptest.NewRecorder()
+	mount.handler.ServeHTTP(direct, request())
+	require.Equal(t, http.StatusOK, direct.Code, direct.Body.String())
+	require.Contains(t, direct.Body.String(), "shared-large")
+	want := direct.Body.String()
+	require.Equal(t, int32(1), counted.reads.Load())
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	counted.beforeRead = func() {
+		once.Do(func() { close(started) })
+		<-release
+	}
+	const readers = 8
+	responses := make(chan *httptest.ResponseRecorder, readers)
+	var requests sync.WaitGroup
+	requests.Add(1)
+	go func() {
+		defer requests.Done()
+		response := httptest.NewRecorder()
+		r := request()
+		r.Header.Set("Accept-Encoding", "gzip")
+		mount.handler.ServeHTTP(response, r)
+		responses <- response
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("coalesced membership read did not start")
+	}
+	for i := 1; i < readers; i++ {
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			response := httptest.NewRecorder()
+			r := request()
+			r.Header.Set("Accept-Encoding", "gzip")
+			mount.handler.ServeHTTP(response, r)
+			responses <- response
+		}()
+	}
+	require.Eventually(t, func() bool { return mount.coalescer.Stats().Waiters > 0 }, time.Second, time.Millisecond)
+	close(release)
+	requests.Wait()
+	close(responses)
+	for response := range responses {
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		reader, err := gzip.NewReader(response.Body)
+		require.NoError(t, err)
+		decoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.Equal(t, want, string(decoded))
+	}
+	require.Equal(t, int32(2), counted.reads.Load(), "equivalent concurrent misses must coalesce to one store read")
+	counted.beforeRead = nil
+
+	cached := httptest.NewRecorder()
+	mount.handler.ServeHTTP(cached, request())
+	require.Equal(t, want, cached.Body.String())
+	require.Equal(t, int32(2), counted.reads.Load(), "retained cache hits must not read the store")
+
+	nextLarge, err := NewCellLargeSegments([]persistent.LargeSegmentEntity{cellLargeSegmentEntityForTest(t, "next-large", 2, true, "alice")})
+	require.NoError(t, err)
+	nextCounted := &countingLargeSegmentStore{LargeSegmentsStorage: newCellLargeSegmentsServingStore(nextLarge)}
+	publishMembershipGeneration(t, generations, base, 2, nextCounted)
+	next := httptest.NewRecorder()
+	mount.handler.ServeHTTP(next, request())
+	require.Equal(t, http.StatusOK, next.Code, next.Body.String())
+	require.Contains(t, next.Body.String(), "next-large")
+	require.NotContains(t, next.Body.String(), "shared-large")
+	require.Equal(t, want, direct.Body.String(), "publishing G2 must not mutate retained G1 bytes")
+	require.Equal(t, int32(1), nextCounted.reads.Load())
+	nextCached := httptest.NewRecorder()
+	mount.handler.ServeHTTP(nextCached, request())
+	require.Equal(t, next.Body.String(), nextCached.Body.String())
+	require.Equal(t, int32(1), nextCounted.reads.Load())
 }

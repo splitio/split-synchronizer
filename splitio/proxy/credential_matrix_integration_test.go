@@ -30,8 +30,9 @@ func (s *countingGenerationSource) Pin(ctx context.Context) (controllers.Generat
 }
 
 type cellProxyMount struct {
-	handler http.Handler
-	pins    map[string]*atomic.Int32
+	handler   http.Handler
+	pins      map[string]*atomic.Int32
+	coalescer *caching.Coalescer
 }
 
 type countingRecordingTask struct {
@@ -79,7 +80,7 @@ func mountCellProxy(t *testing.T, options *Options, runtime *MultiEnvironmentRun
 	options.CellResolver = resolver
 	options.CellAdmission = admission
 	options.CellCoalescer = coalescer
-	return cellProxyMount{handler: New(options).server.Handler, pins: pins}
+	return cellProxyMount{handler: New(options).server.Handler, pins: pins, coalescer: coalescer}
 }
 
 func TestCredentialFailureMatrixAcrossAllRoutes(t *testing.T) {

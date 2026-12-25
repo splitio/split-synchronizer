@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/require"
@@ -122,4 +123,65 @@ func TestRestoreImportPublishesNextGenerationAndCleansTempFiles(t *testing.T) {
 	payloads, err := filepath.Glob(filepath.Join(tmp, "split.proxy.*.data"))
 	require.NoError(t, err)
 	require.Empty(t, payloads, "the decoded payload temp file is removed")
+}
+
+func TestLegacyAndCellCompatibilityReplay(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		cfg, cellsDir := startMultiEnvironmentRejectionConfig(t, "compat-reject")
+		cfg.Offline = offline
+		if offline {
+			for i := range cfg.MultiEnvironment.Cells {
+				cfg.MultiEnvironment.Cells[i].SnapshotPath = filepath.Join(cellsDir, cfg.MultiEnvironment.Cells[i].Reference+".snapshot")
+			}
+		}
+		runStartupRejection(t, cfg, cellsDir, "multi-environment startup is not wired in this version")
+	}
+
+	t.Run("legacy nil-cell snapshot remains readable", func(t *testing.T) {
+		payload := []byte("legacy-bolt-bytes")
+		cfg := &pconf.Main{FlagSpecVersion: "1.3"}
+		cfg.Initialization.Snapshot = writeTestSnapshot(t, snapshot.Metadata{
+			Version: 1, Storage: snapshot.StorageBoltDB, Checksum: snapshot.PayloadChecksum(payload), FlagSpecVersion: "1.3",
+		}, payload)
+		snap, decoded, err := loadOfflineSnapshot(cfg)
+		require.NoError(t, err)
+		require.Nil(t, snap.Meta().Cell)
+		require.Equal(t, payload, decoded)
+	})
+
+	t.Run("cell replay refuses peers and stays air-gapped", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		ctx := context.Background()
+		for _, reference := range runtime.order {
+			require.NoError(t, runtime.refreshCell(ctx, reference))
+			upstreams[reference].take()
+		}
+		beforeA := servingGeneration(t, runtime, "cell-a")
+		beforeB := servingGeneration(t, runtime, "cell-b")
+		require.Error(t, runtime.Trigger(ctx, "missing-cell"))
+		require.Empty(t, upstreams["cell-a"].take())
+		require.Empty(t, upstreams["cell-b"].take())
+
+		cellA := runtime.cells["cell-a"]
+		wrongCell := cellSnapshotFile(t, runtime, "cell-b", nil)
+		require.ErrorIs(t, cellA.restoreSnapshot(ctx, wrongCell), snapshot.ErrCellSnapshotMetadata)
+		require.Equal(t, beforeA.Identity, servingGeneration(t, runtime, "cell-a").Identity)
+		require.Equal(t, beforeB.Identity, servingGeneration(t, runtime, "cell-b").Identity)
+
+		validSnapshot := cellSnapshotFile(t, runtime, "cell-a", nil)
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		upstreams["cell-a"].take()
+		upstreams["cell-b"].take()
+		require.NoError(t, cellA.restoreSnapshot(ctx, validSnapshot))
+		restoredA := servingGeneration(t, runtime, "cell-a")
+		require.Equal(t, beforeA.Identity.Number+2, restoredA.Identity.Number)
+		require.Equal(t, beforeA.Cursors, restoredA.Cursors)
+		require.Equal(t, beforeB.Identity, servingGeneration(t, runtime, "cell-b").Identity)
+		require.Empty(t, upstreams["cell-a"].take(), "snapshot restore must not fetch upstream")
+		require.Empty(t, upstreams["cell-b"].take(), "cell-a restore must not touch cell-b upstream")
+		flags, ok := restoredA.Stores[cellFlagsStore].(*storage.ProxySplitStorageImpl)
+		require.True(t, ok)
+		require.NotNil(t, flags.Split("startFlag"))
+	})
 }

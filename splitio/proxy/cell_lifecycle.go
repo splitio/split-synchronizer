@@ -23,7 +23,6 @@ import (
 	"github.com/splitio/go-split-commons/v10/service"
 	commonsinmemory "github.com/splitio/go-split-commons/v10/storage/inmemory"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
-	"github.com/splitio/go-toolkit/v5/common"
 )
 
 type cellRefreshCoordinator struct {
@@ -191,13 +190,17 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 		segmentSince:   make(map[string]int64, len(cursors.Segments)),
 		changed:        !state.present,
 	}
+	flagOptions := service.MakeFlagRequestParams().
+		WithChangeNumber(cursors.Splits).
+		WithChangeNumberRB(cursors.RuleBasedSegments).
+		WithSpecVersion(new(c.specVersion))
 	flags, err := callWithContext(ctx, func() (dtos.FFResponse, error) {
-		return c.source.fetcher.Fetch(service.MakeFlagRequestParams().
-			WithChangeNumber(cursors.Splits).
-			WithChangeNumberRB(cursors.RuleBasedSegments).
-			WithSpecVersion(common.StringRef(c.specVersion)))
+		return c.source.fetcher.Fetch(flagOptions)
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := validateFlagObservation(flags, flagOptions); err != nil {
 		return nil, err
 	}
 	observation.flags = flags
@@ -209,10 +212,14 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		segmentOptions := service.MakeSegmentRequestParams().WithChangeNumber(since)
 		changes, err := callWithContext(ctx, func() (*dtos.SegmentChangesDTO, error) {
-			return c.upstream.SegmentFetcher.Fetch(name, service.MakeSegmentRequestParams().WithChangeNumber(since))
+			return c.upstream.SegmentFetcher.Fetch(name, segmentOptions)
 		})
 		if err != nil {
+			return nil, err
+		}
+		if err := validateSegmentObservation(name, since, changes); err != nil {
 			return nil, err
 		}
 		observation.segments[name], observation.segmentSince[name] = changes, since

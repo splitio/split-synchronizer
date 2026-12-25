@@ -12,6 +12,7 @@ import (
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/service"
+	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -80,6 +81,43 @@ type cellObservation struct {
 	changed        bool
 }
 
+func validateFlagObservation(response dtos.FFResponse, options *service.FlagRequestParams) error {
+	if response == nil || options == nil {
+		return errors.New("flag response and request cursors are required")
+	}
+	if response.FFSince() != options.ChangeNumber() || response.FFTill() < options.ChangeNumber() {
+		return errors.New("flag response cursor does not advance the requested cursor")
+	}
+	if options.SpecVersion() == specs.FLAG_V1_3 &&
+		(response.RBSince() != options.ChangeNumberRB() || response.RBTill() < options.ChangeNumberRB()) {
+		return errors.New("rule-based segment response cursor does not advance the requested cursor")
+	}
+	for _, flag := range response.FeatureFlags() {
+		if flag.Name == "" {
+			return errors.New("flag response contains an empty name")
+		}
+	}
+	for _, rule := range response.RuleBasedSegments() {
+		if rule.Name == "" {
+			return errors.New("rule-based segment response contains an empty name")
+		}
+	}
+	return nil
+}
+
+func validateSegmentObservation(name string, since int64, response *dtos.SegmentChangesDTO) error {
+	if response == nil {
+		return errors.New("segment response is required")
+	}
+	if response.Name != name {
+		return errors.New("segment response name does not match the requested segment")
+	}
+	if response.Since != since || response.Till < since {
+		return errors.New("segment response cursor does not advance the requested cursor")
+	}
+	return nil
+}
+
 // replayFlagFetcher returns the observed flag response for the exact observed cursors once, then the live fetcher.
 type replayFlagFetcher struct {
 	ctx context.Context
@@ -98,9 +136,16 @@ func (f *replayFlagFetcher) Fetch(options *service.FlagRequestParams) (dtos.FFRe
 	}
 	f.mutex.Unlock()
 	if replay {
-		return f.observation.flags, nil
+		return f.observation.flags, validateFlagObservation(f.observation.flags, options)
 	}
-	return callWithContext(f.ctx, func() (dtos.FFResponse, error) { return f.SplitFetcher.Fetch(options) })
+	response, err := callWithContext(f.ctx, func() (dtos.FFResponse, error) { return f.SplitFetcher.Fetch(options) })
+	if err != nil {
+		return nil, err
+	}
+	if err := validateFlagObservation(response, options); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 // replaySegmentFetcher returns each observed segment response once for its exact observed cursor.
@@ -124,9 +169,16 @@ func (f *replaySegmentFetcher) Fetch(name string, options *service.SegmentReques
 	}
 	f.mutex.Unlock()
 	if replay {
-		return observed, nil
+		return observed, validateSegmentObservation(name, options.ChangeNumber(), observed)
 	}
-	return callWithContext(f.ctx, func() (*dtos.SegmentChangesDTO, error) { return f.SegmentFetcher.Fetch(name, options) })
+	response, err := callWithContext(f.ctx, func() (*dtos.SegmentChangesDTO, error) { return f.SegmentFetcher.Fetch(name, options) })
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSegmentObservation(name, options.ChangeNumber(), response); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 // discardCacheFlusher is the cache flusher of a private candidate, which has no response cache to evict.
