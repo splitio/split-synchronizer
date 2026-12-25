@@ -37,6 +37,7 @@ import (
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	commonconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
@@ -3674,4 +3675,48 @@ func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
 	if listener.accepts != 2 {
 		t.Fatalf("Accept calls = %d, want the close failure followed by one retry", listener.accepts)
 	}
+}
+
+type recordingImpressionListener struct{ calls atomic.Int32 }
+
+func (l *recordingImpressionListener) Submit([]impressionlistener.ImpressionsForListener, *dtos.Metadata) error {
+	l.calls.Add(1)
+	return nil
+}
+func (l *recordingImpressionListener) Start() error { l.calls.Add(1); return nil }
+func (l *recordingImpressionListener) Stop(bool) error {
+	l.calls.Add(1)
+	return nil
+}
+
+func TestMultiEnvironmentImpressionListenerRefusedAtStartup(t *testing.T) {
+	cfg, _ := startMultiEnvironmentRejectionConfig(t, "listener-secret")
+	advancedByCell := advancedConfigByCell(cfg)
+
+	t.Run("a configured listener is refused before callbacks or workers", func(t *testing.T) {
+		listener := &recordingImpressionListener{}
+		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, listener)
+		require.Nil(t, runtime, "no runtime and no cell worker may exist after the refusal")
+		var initErr *common.InitializationError
+		require.ErrorAs(t, err, &initErr)
+		require.Equal(t, common.ExitInvalidConfiguration, initErr.ExitCode())
+		require.Contains(t, err.Error(), impressionlistener.ErrMultiEnvironmentAttributionUnsupported.Error())
+		require.Zero(t, listener.calls.Load(), "Start, Submit and Stop callbacks never run")
+		require.NotContains(t, err.Error(), "listener-secret")
+	})
+
+	t.Run("no listener starts the runtime", func(t *testing.T) {
+		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
+		require.NoError(t, err)
+		require.NotNil(t, runtime)
+		require.NoError(t, runtime.Close())
+	})
+
+	t.Run("public enabled startup is still rejected", func(t *testing.T) {
+		err := startWithContext(context.Background(), logging.NewLogger(nil), cfg)
+		var initErr *common.InitializationError
+		require.ErrorAs(t, err, &initErr)
+		require.Equal(t, common.ExitInvalidConfiguration, initErr.ExitCode())
+		require.Contains(t, err.Error(), "multi-environment startup is not wired in this version")
+	})
 }

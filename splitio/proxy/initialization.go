@@ -104,6 +104,31 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	return startWithContext(context.Background(), logger, cfg)
 }
 
+// startMultiEnvironmentRuntime is the internal multi-environment startup. The impression listener refusal runs first,
+// so no listener callback, runtime or cell worker exists when it is rejected.
+func startMultiEnvironmentRuntime(
+	ctx context.Context,
+	cfg *pconf.Main,
+	advancedByCell map[string]conf.AdvancedConfig,
+	listener impressionlistener.ImpressionBulkListener,
+) (*MultiEnvironmentRuntime, error) {
+	if err := impressionlistener.StartMultiEnvironmentListener(listener); err != nil {
+		return nil, common.NewInitError(err, common.ExitInvalidConfiguration)
+	}
+	runtime, statuses := NewMultiEnvironmentRuntime(ctx, cfg, advancedByCell)
+	if runtime == nil {
+		message := "multi-environment runtime initialization failed"
+		for _, status := range statuses {
+			if status.Error != "" {
+				message = status.Error
+				break
+			}
+		}
+		return nil, common.NewInitError(errors.New(message), common.ExitTaskInitialization)
+	}
+	return runtime, nil
+}
+
 func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err := pconf.ValidateMultiEnvironment(cfg); err != nil {
 		return common.NewInitError(err, common.ExitInvalidConfiguration)
