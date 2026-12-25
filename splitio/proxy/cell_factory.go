@@ -42,6 +42,7 @@ type CellInitializationStatus struct {
 type cellGenerationSource struct {
 	generations *GenerationSet
 	fetcher     service.SplitFetcher
+	strict      bool
 }
 
 type cellRuntime struct {
@@ -163,9 +164,13 @@ func newMultiEnvironmentRuntime(
 	if err != nil {
 		return nil, "", err
 	}
-	fetchAdmission, err := NewFetchAdmission(cfg.MultiEnvironment.Resources)
+	admissionStarter, err := newFetchAdmission(cfg.MultiEnvironment.Resources)
 	if err != nil {
 		return nil, "", err
+	}
+	fetchAdmission, ok := admissionStarter.(*FetchAdmission)
+	if !ok {
+		return nil, "", errors.New("multi-environment runtime requires fetch admission with serial flights")
 	}
 	runtime := &MultiEnvironmentRuntime{
 		registry:       registry,
@@ -227,7 +232,7 @@ func newMultiEnvironmentRuntime(
 		runtime.cells[cellConfig.Reference] = cell
 		runtime.order = append(runtime.order, cellConfig.Reference)
 		cell.upstream = newSplitAPI(cellConfig.UpstreamAPIKey, advanced, logger, metadata)
-		cell.source = &cellGenerationSource{generations: cell.generations, fetcher: cell.upstream.SplitFetcher}
+		cell.source = &cellGenerationSource{generations: cell.generations, fetcher: cell.upstream.SplitFetcher, strict: cfg.FlagSetStrictMatching}
 	}
 	return runtime, "", nil
 }

@@ -90,6 +90,7 @@ type refreshUpstream struct {
 	repeatKeys bool
 	block      chan struct{}
 	failAll    bool
+	legacySpec bool
 }
 
 func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +129,10 @@ func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		if rbSince == "-1" {
 			rbD, rbT = parityRbsJSON, "4"
+		}
+		if u.legacySpec {
+			_, _ = fmt.Fprintf(w, `{"splits":[%s],"since":%s,"till":%s}`, ffD, since, ffT)
+			return
 		}
 		_, _ = fmt.Fprintf(w, `{"ff":{"s":%s,"t":%s,"d":[%s]},"rbs":{"s":%s,"t":%s,"d":[%s]}}`, since, ffT, ffD, rbSince, rbT, rbD)
 	case strings.Contains(r.URL.Path, "/segmentChanges/startSeg"):
