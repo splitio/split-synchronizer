@@ -642,7 +642,7 @@ func TestPushTriggerSharesTheRunAgainFlag(t *testing.T) {
 	require.Len(t, upstreams["cell-a"].take(), 4, "three signals during one flight produce exactly two flights")
 }
 
-func TestRetiredGenerationCapDefersRefreshWithoutFetchBuildOrCommit(t *testing.T) {
+func TestRetiredGenerationCapAndDrain(t *testing.T) {
 	runtime, upstreams := newRefreshRuntime(t)
 	ctx := context.Background()
 	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
