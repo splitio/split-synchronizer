@@ -1,0 +1,134 @@
+package proxy
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+
+	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/service"
+	bolt "go.etcd.io/bbolt"
+)
+
+func nextCellGeneration(db persistent.DBWrapper) (int64, error) {
+	if db == nil {
+		return 0, errors.New("cell generation requires durable storage")
+	}
+	manifest, err := storage.ReadGenerationManifest(db)
+	if errors.Is(err, storage.ErrGenerationManifestMissing) {
+		return 1, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("reading durable generation: %w", err)
+	}
+	if manifest.Generation >= uint64(math.MaxInt64) {
+		return 0, fmt.Errorf("durable generation %d cannot advance within int64", manifest.Generation)
+	}
+	return int64(manifest.Generation) + 1, nil
+}
+
+// cloneCellDatabase copies every bucket of source into a new private in-memory database, so a candidate starts as a
+// complete copy of the serving state. The reserved manifest bucket is never copied.
+func cloneCellDatabase(source persistent.DBWrapper) (*persistent.BoltDBWrapper, error) {
+	clone, err := newBoltWrapper(persistent.BoltInMemoryMode, nil)
+	if err != nil {
+		return nil, err
+	}
+	copyErr := source.View(func(sourceTx *bolt.Tx) error {
+		return clone.Update(func(cloneTx *bolt.Tx) error {
+			return sourceTx.ForEach(func(name []byte, bucket *bolt.Bucket) error {
+				if string(name) == generationManifestBucketName {
+					return nil
+				}
+				created, err := cloneTx.CreateBucketIfNotExists(name)
+				if err != nil {
+					return err
+				}
+				if err := created.SetSequence(bucket.Sequence()); err != nil {
+					return err
+				}
+				return bucket.ForEach(func(key, value []byte) error {
+					if value == nil {
+						return fmt.Errorf("nested bucket %q is not supported in a cell generation", name)
+					}
+					return created.Put(append([]byte(nil), key...), append([]byte(nil), value...))
+				})
+			})
+		})
+	})
+	if copyErr != nil {
+		return nil, errors.Join(copyErr, clone.Discard())
+	}
+	return clone, nil
+}
+
+const generationManifestBucketName = "generation_manifest"
+
+// cellObservation is the upstream state observed from the committed cursors before any candidate exists. Its
+// responses are replayed once to the candidate updaters so an accepted delta is never fetched twice.
+type cellObservation struct {
+	flags          dtos.FFResponse
+	flagSince      int64
+	ruleBasedSince int64
+	segments       map[string]*dtos.SegmentChangesDTO
+	segmentSince   map[string]int64
+	changed        bool
+}
+
+// replayFlagFetcher returns the observed flag response for the exact observed cursors once, then the live fetcher.
+type replayFlagFetcher struct {
+	service.SplitFetcher
+	mutex       sync.Mutex
+	observation *cellObservation
+	used        bool
+}
+
+func (f *replayFlagFetcher) Fetch(options *service.FlagRequestParams) (dtos.FFResponse, error) {
+	f.mutex.Lock()
+	replay := !f.used && f.observation != nil && f.observation.flags != nil &&
+		options.ChangeNumber() == f.observation.flagSince && options.ChangeNumberRB() == f.observation.ruleBasedSince
+	if replay {
+		f.used = true
+	}
+	f.mutex.Unlock()
+	if replay {
+		return f.observation.flags, nil
+	}
+	return f.SplitFetcher.Fetch(options)
+}
+
+// replaySegmentFetcher returns each observed segment response once for its exact observed cursor.
+type replaySegmentFetcher struct {
+	service.SegmentFetcher
+	mutex       sync.Mutex
+	observation *cellObservation
+	used        map[string]bool
+}
+
+func (f *replaySegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+	f.mutex.Lock()
+	observed, ok := f.observation.segments[name]
+	replay := ok && !f.used[name] && options.ChangeNumber() == f.observation.segmentSince[name]
+	if replay {
+		if f.used == nil {
+			f.used = map[string]bool{}
+		}
+		f.used[name] = true
+	}
+	f.mutex.Unlock()
+	if replay {
+		return observed, nil
+	}
+	return f.SegmentFetcher.Fetch(name, options)
+}
+
+// discardCacheFlusher is the cache flusher of a private candidate, which has no response cache to evict.
+type discardCacheFlusher struct{}
+
+func (discardCacheFlusher) EvictAll()               {}
+func (discardCacheFlusher) Evict(string)            {}
+func (discardCacheFlusher) EvictBySurrogate(string) {}
