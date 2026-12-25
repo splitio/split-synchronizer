@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -310,5 +312,98 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	rtm.RegisterShutdownHandler()
 	rtm.Block()
+	return nil
+}
+
+// restoreSnapshot imports an offline snapshot as the next generation of this cell. The cell identity is validated
+// right after the decode and before the payload is read, written, opened or served, so a snapshot of another cell,
+// environment, spec or flag-set filter leaves the serving and durable state untouched. Diagnostics carry no paths.
+func (c *cellRuntime) restoreSnapshot(ctx context.Context, snapshotPath string) error {
+	snap, err := snapshot.DecodeFromFile(snapshotPath)
+	if err != nil {
+		return c.refreshFailure("snapshot decode", errors.New("snapshot cannot be decoded"))
+	}
+	meta := snap.Meta()
+	if err := meta.ValidateCellIdentity(c.entry.Reference(), c.entry.EnvironmentID(), storage.EnvironmentHash(c.entry.EnvironmentID()), c.specVersion, c.flagSets); err != nil {
+		return c.refreshFailure("snapshot identity", err)
+	}
+	payload, err := snap.Data()
+	if err != nil {
+		return c.refreshFailure("snapshot payload", errors.New("snapshot payload cannot be read"))
+	}
+	if meta.Checksum != "" && meta.Checksum != snapshot.PayloadChecksum(payload) {
+		return c.refreshFailure("snapshot payload", errors.New("snapshot checksum does not match"))
+	}
+	db, err := c.cloneSnapshotPayload(payload)
+	if err != nil {
+		return err
+	}
+	return c.publishImport(ctx, db, meta.Cell)
+}
+
+// cloneSnapshotPayload copies the decoded payload into a private in-memory database and removes the temp file.
+func (c *cellRuntime) cloneSnapshotPayload(payload []byte) (*persistent.BoltDBWrapper, error) {
+	tmpPath, err := snapshot.WritePayloadToTmpFile(payload)
+	if err != nil {
+		return nil, c.refreshFailure("snapshot payload", errors.New("payload temp file cannot be written"))
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+	source, err := newBoltWrapper(tmpPath, nil)
+	if err != nil {
+		return nil, c.refreshFailure("snapshot payload", errors.New("payload database cannot be opened"))
+	}
+	db, cloneErr := cloneCellDatabase(source)
+	if err := source.Discard(); err != nil && cloneErr == nil {
+		_ = db.Discard()
+		return nil, c.refreshFailure("snapshot payload", errors.New("payload database cannot be closed"))
+	}
+	if cloneErr != nil {
+		return nil, c.refreshFailure("snapshot payload", errors.New("payload database cannot be copied"))
+	}
+	return db, nil
+}
+
+// publishImport commits the imported candidate as manifest plus one and publishes it.
+func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWrapper, cell *snapshot.CellSnapshotMetadata) error {
+	state, err := c.readDurable()
+	if err != nil {
+		return errors.Join(c.refreshFailure("durable state", err), db.Discard())
+	}
+	if state.next < 1 {
+		return errors.Join(c.refreshFailure("generation number", errors.New("generation must be positive")), db.Discard())
+	}
+	candidate, err := c.generations.TryStartCandidate()
+	if err != nil {
+		return errors.Join(c.refreshFailure("candidate", err), db.Discard())
+	}
+	persistence, err := storage.NewCandidatePersistence(db)
+	if err != nil {
+		candidate.Abort()
+		return errors.Join(c.refreshFailure("candidate ownership", err), db.Discard())
+	}
+	cursors := storage.GenerationCursors{Splits: cell.Cursors.Splits, RuleBasedSegments: cell.Cursors.RuleBasedSegments, Segments: cell.Cursors.Segments}
+	manifest := storage.GenerationManifest{
+		Schema:          cellManifestSchema,
+		CellID:          c.entry.Reference(),
+		EnvironmentID:   c.entry.EnvironmentID(),
+		EnvironmentHash: storage.EnvironmentHash(c.entry.EnvironmentID()),
+		SpecVersion:     c.specVersion,
+		FlagSets:        append([]string(nil), c.flagSets...),
+		Generation:      uint64(state.next), //nolint:gosec // checked positive above
+		HistoryFloor:    cell.HistoryFloor,
+		Cursors:         cursors,
+		Complete:        true,
+	}
+	spec := c.generationSpec(state.next, manifest, c.newCandidateStores(db), db, cursors)
+	if err := c.commit(ctx, persistence, c.entry.BoltPath(), manifest); err != nil {
+		candidate.Abort()
+		if errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
+			return persistence.Discard()
+		}
+		return errors.Join(c.refreshFailure("durable commit", err), persistence.Discard())
+	}
+	if err := candidate.Publish(spec); err != nil {
+		return c.refreshFailure("publish", err)
+	}
 	return nil
 }
