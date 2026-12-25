@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"time"
@@ -137,7 +139,9 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 		return c.refreshFailure("durable state", err)
 	}
 	if state.present && !c.hasServingGeneration() {
-		return c.refreshFailure("restore", errors.New("durable generation has not been restored"))
+		if err := c.restoreDurable(state.manifest); err != nil {
+			return err
+		}
 	}
 	observation, err := c.observe(ctx, state)
 	if err != nil {
@@ -519,4 +523,168 @@ func sameCommittedState(left, right storage.GenerationManifest) bool {
 	return left.Generation == right.Generation && left.CellID == right.CellID &&
 		left.Cursors.Splits == right.Cursors.Splits && left.Cursors.RuleBasedSegments == right.Cursors.RuleBasedSegments &&
 		maps.Equal(left.Cursors.Segments, right.Cursors.Segments)
+}
+
+// restoreDurable publishes the committed durable generation as the serving generation without any upstream call.
+// The manifest identity must match the configured cell exactly, otherwise nothing is published.
+func (c *cellRuntime) restoreDurable(manifest storage.GenerationManifest) error {
+	environment := c.entry.EnvironmentID()
+	if err := storage.ValidateGenerationManifestIdentity(manifest, c.entry.Reference(), environment, environment, c.specVersion, c.flagSets); err != nil {
+		return c.refreshFailure("restore identity", err)
+	}
+	durable, err := newBoltWrapper(c.entry.BoltPath(), nil)
+	if err != nil {
+		return c.refreshFailure("restore open", err)
+	}
+	db, cloneErr := cloneCellDatabase(durable)
+	if err := errors.Join(cloneErr, durable.Discard()); err != nil {
+		if db != nil {
+			err = errors.Join(err, db.Discard())
+		}
+		return c.refreshFailure("restore read", err)
+	}
+	candidate, err := c.generations.TryStartCandidate()
+	if err != nil {
+		return errors.Join(c.refreshFailure("restore candidate", err), db.Discard())
+	}
+	if manifest.Generation > math.MaxInt64 {
+		candidate.Abort()
+		return errors.Join(c.refreshFailure("restore generation", errors.New("generation exceeds int64")), db.Discard())
+	}
+	stores := c.newCandidateStores(db)
+	spec := c.generationSpec(int64(manifest.Generation), manifest, stores, db, manifest.Cursors) //nolint:gosec // bounded above
+	if err := candidate.Publish(spec); err != nil {
+		return c.refreshFailure("restore publish", err)
+	}
+	return nil
+}
+
+// CellSchedule drives the per-cell refresh workers. Timers and jitter are injectable so tests never sleep.
+type CellSchedule struct {
+	Interval   time.Duration
+	MaxBackoff time.Duration
+	NewTimer   func(time.Duration) roleTimer
+	Jitter     func(max time.Duration) time.Duration
+}
+
+type stdRoleTimer struct{ timer *time.Timer }
+
+func (t stdRoleTimer) C() <-chan time.Time { return t.timer.C }
+func (t stdRoleTimer) Stop() bool          { return t.timer.Stop() }
+
+func (s CellSchedule) withDefaults() CellSchedule {
+	if s.NewTimer == nil {
+		s.NewTimer = func(d time.Duration) roleTimer { return stdRoleTimer{timer: time.NewTimer(d)} }
+	}
+	if s.Jitter == nil {
+		s.Jitter = func(max time.Duration) time.Duration {
+			if max <= 0 {
+				return 0
+			}
+			return rand.N(max + 1) //nolint:gosec // scheduling jitter, not security sensitive
+		}
+	}
+	return s
+}
+
+func (s CellSchedule) validate() error {
+	if s.Interval <= 0 {
+		return errors.New("cell schedule: interval must be positive")
+	}
+	if s.MaxBackoff < s.Interval {
+		return errors.New("cell schedule: maxBackoff must not be below the interval")
+	}
+	return nil
+}
+
+// delay is the wait before the next flight: the interval doubled per consecutive failure, plus jitter of at most half
+// of it, and never more than MaxBackoff.
+func (s CellSchedule) delay(failures int) time.Duration {
+	base := s.Interval
+	for i := 0; i < failures && base < s.MaxBackoff; i++ {
+		base *= 2
+	}
+	base = min(base, s.MaxBackoff)
+	jitter := min(max(s.Jitter(base/2), 0), base/2)
+	return min(base+jitter, s.MaxBackoff)
+}
+
+// Start runs the initial flight of every cell in configuration order, then launches one worker per cell. A failed
+// initial flight is cell-local: it is recorded in the cell health and never stops the siblings or fails Start.
+func (r *MultiEnvironmentRuntime) Start(ctx context.Context, schedule CellSchedule) error {
+	if r == nil {
+		return errors.New("multi-environment runtime is not configured")
+	}
+	if ctx == nil {
+		return errors.New("cell start requires a context")
+	}
+	schedule = schedule.withDefaults()
+	if err := schedule.validate(); err != nil {
+		return err
+	}
+	r.lifecycleMu.Lock()
+	if r.closed || r.started {
+		r.lifecycleMu.Unlock()
+		return errors.New("multi-environment runtime cannot be started")
+	}
+	r.started = true
+	workerCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.lifecycleMu.Unlock()
+
+	failures := make(map[string]int, len(r.order))
+	for _, reference := range r.order {
+		if workerCtx.Err() != nil {
+			return workerCtx.Err()
+		}
+		if err := r.cells[reference].coordinator.do(workerCtx, r.cells[reference].runFlight); err != nil && workerCtx.Err() == nil {
+			failures[reference] = 1
+		}
+	}
+
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	if r.closed {
+		return nil
+	}
+	for _, reference := range r.order {
+		r.workerCount++
+		r.workers.Add(1)
+		go r.cellWorker(workerCtx, r.cells[reference], schedule, failures[reference])
+	}
+	return nil
+}
+
+func (r *MultiEnvironmentRuntime) cellWorker(ctx context.Context, cell *cellRuntime, schedule CellSchedule, failures int) {
+	defer r.workers.Done()
+	for {
+		timer := schedule.NewTimer(schedule.delay(failures))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C():
+		}
+		if err := cell.coordinator.do(ctx, cell.runFlight); err != nil && ctx.Err() == nil {
+			failures++
+		} else {
+			failures = 0
+		}
+	}
+}
+
+// Trigger requests one refresh of the cell, for example after a push notification. Concurrent requests during a
+// flight set the single run-again flag instead of starting a second flight.
+func (r *MultiEnvironmentRuntime) Trigger(ctx context.Context, reference string) error {
+	cell, err := r.resolve(reference)
+	if err != nil {
+		return err
+	}
+	r.lifecycleMu.Lock()
+	closed := r.closed
+	r.lifecycleMu.Unlock()
+	if closed {
+		return fmt.Errorf("cell %q: runtime is closed", reference)
+	}
+	return cell.coordinator.do(ctx, cell.runFlight)
 }

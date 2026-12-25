@@ -45,6 +45,7 @@ type cellGenerationSource struct {
 }
 
 type cellRuntime struct {
+	coordinator    cellRefreshCoordinator
 	entry          *CellEntry
 	advanced       conf.AdvancedConfig
 	upstream       *api.SplitAPI
@@ -76,6 +77,10 @@ type MultiEnvironmentRuntime struct {
 
 	lifecycleMu sync.Mutex
 	closed      bool
+	started     bool
+	cancel      context.CancelFunc
+	workers     sync.WaitGroup
+	workerCount int
 }
 
 // NewMultiEnvironmentRuntime constructs all cell dependencies atomically. Any
@@ -274,7 +279,12 @@ func (r *MultiEnvironmentRuntime) Close() error {
 		return nil
 	}
 	r.closed = true
+	cancel := r.cancel
 	r.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.workers.Wait()
 
 	var errs []error
 	for i := len(r.order) - 1; i >= 0; i-- {

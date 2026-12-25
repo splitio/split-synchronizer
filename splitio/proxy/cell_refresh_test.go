@@ -7,15 +7,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
+	"github.com/splitio/go-split-commons/v10/conf"
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
@@ -86,6 +89,7 @@ type refreshUpstream struct {
 	failNewSeg bool
 	repeatKeys bool
 	block      chan struct{}
+	failAll    bool
 }
 
 func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +105,10 @@ func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.failAll {
+		http.Error(w, "outage", http.StatusInternalServerError)
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer "+u.key {
 		u.foreignKey = true
 		http.Error(w, "wrong credential", http.StatusUnauthorized)
@@ -164,6 +172,12 @@ func (u *refreshUpstream) update(f func()) {
 
 func newRefreshRuntime(t *testing.T) (*MultiEnvironmentRuntime, map[string]*refreshUpstream) {
 	t.Helper()
+	cfg, advancedByCell, upstreams := newRefreshConfig(t)
+	return newRefreshRuntimeFrom(t, cfg, advancedByCell), upstreams
+}
+
+func newRefreshConfig(t *testing.T) (*pconf.Main, map[string]conf.AdvancedConfig, map[string]*refreshUpstream) {
+	t.Helper()
 	cfg, _ := startMultiEnvironmentRejectionConfig(t, "refresh-secret")
 	advancedByCell := advancedConfigByCell(cfg)
 	upstreams := map[string]*refreshUpstream{}
@@ -179,10 +193,15 @@ func newRefreshRuntime(t *testing.T) (*MultiEnvironmentRuntime, map[string]*refr
 		advancedByCell[cell.Reference] = advanced
 		upstreams[cell.Reference] = upstream
 	}
+	return cfg, advancedByCell, upstreams
+}
+
+func newRefreshRuntimeFrom(t *testing.T, cfg *pconf.Main, advancedByCell map[string]conf.AdvancedConfig) *MultiEnvironmentRuntime {
+	t.Helper()
 	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell)
 	require.NotNil(t, runtime, "%+v", statuses)
 	t.Cleanup(func() { require.NoError(t, runtime.Close()) })
-	return runtime, upstreams
+	return runtime
 }
 
 func servingGeneration(t *testing.T, runtime *MultiEnvironmentRuntime, reference string) GenerationSnapshot {
@@ -451,4 +470,174 @@ func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
 		require.Error(t, cell.runFlight(ctx), "a restart-required cell refuses later writes")
 		require.Empty(t, upstreams["cell-a"].take(), "a restart-required cell fetches nothing")
 	})
+}
+
+func TestRestartRecoversOneCompleteGenerationAndRemovesTempCandidates(t *testing.T) {
+	ctx := context.Background()
+	cfg, advancedByCell, upstreams := newRefreshConfig(t)
+	first, statuses := NewMultiEnvironmentRuntime(ctx, cfg, advancedByCell)
+	require.NotNil(t, first, "%+v", statuses)
+	require.NoError(t, first.refreshCell(ctx, "cell-a"))
+	require.NoError(t, first.Close())
+	upstreams["cell-a"].take()
+
+	restarted := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+	require.False(t, cellHealth(t, restarted, "cell-a").Ready, "nothing serves before restore")
+	require.NoError(t, restarted.refreshCell(ctx, "cell-a"))
+	require.Equal(t, []string{"/splitChanges?3|4", "/segmentChanges/startSeg?10|"}, upstreams["cell-a"].take(),
+		"the restored generation resumes from its committed cursors and never refetches from the empty cursor")
+	snapshot := servingGeneration(t, restarted, "cell-a")
+	require.Equal(t, int64(1), snapshot.Identity.Number)
+	require.Equal(t, int64(3), snapshot.Cursors[cellFlagsStore])
+	flags, ok := snapshot.Stores[cellFlagsStore].(*storage.ProxySplitStorageImpl)
+	require.True(t, ok)
+	require.NotNil(t, flags.Split("startFlag"), "the restored generation serves the committed flag")
+	require.True(t, cellHealth(t, restarted, "cell-a").Ready)
+
+	t.Run("a manifest of another environment is refused", func(t *testing.T) {
+		other, otherAdvanced, _ := newRefreshConfig(t)
+		cell, err := restarted.resolve("cell-a")
+		require.NoError(t, err)
+		other.MultiEnvironment.Cells[0].BoltPath = cell.entry.BoltPath()
+		other.MultiEnvironment.Cells[0].EnvironmentID = "another-environment"
+		foreign := newRefreshRuntimeFromAfterClose(t, restarted, other, otherAdvanced)
+		err = foreign.refreshCell(ctx, "cell-a")
+		require.Error(t, err)
+		_, pinErr := foreign.cells["cell-a"].generations.Pin()
+		require.ErrorIs(t, pinErr, ErrGenerationUnavailable, "a foreign durable generation never serves")
+	})
+}
+
+func newRefreshRuntimeFromAfterClose(t *testing.T, previous *MultiEnvironmentRuntime, cfg *pconf.Main, advancedByCell map[string]conf.AdvancedConfig) *MultiEnvironmentRuntime {
+	t.Helper()
+	require.NoError(t, previous.Close())
+	return newRefreshRuntimeFrom(t, cfg, advancedByCell)
+}
+
+func TestPrivateCandidateFilesAreRemovedAfterSuccessFailureAndClose(t *testing.T) {
+	scratch := t.TempDir()
+	t.Setenv("TMPDIR", scratch)
+	ctx := context.Background()
+	cfg, advancedByCell, upstreams := newRefreshConfig(t)
+	runtime, statuses := NewMultiEnvironmentRuntime(ctx, cfg, advancedByCell)
+	require.NotNil(t, runtime, "%+v", statuses)
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag, upstreams["cell-a"].failNewSeg = true, true })
+	require.Error(t, runtime.refreshCell(ctx, "cell-a"))
+
+	files, err := filepath.Glob(filepath.Join(scratch, "*.db"))
+	require.NoError(t, err)
+	require.Len(t, files, 1, "only the serving generation keeps a private file; the failed candidate is removed")
+	require.NoError(t, runtime.Close())
+	files, err = filepath.Glob(filepath.Join(scratch, "*.db"))
+	require.NoError(t, err)
+	require.Empty(t, files, "closing the runtime removes every private generation file")
+}
+
+type testTimer struct{ timer *time.Timer }
+
+func (t testTimer) C() <-chan time.Time { return t.timer.C }
+func (t testTimer) Stop() bool          { return t.timer.Stop() }
+
+func fastSchedule(delays chan<- time.Duration) CellSchedule {
+	return CellSchedule{
+		Interval:   4 * time.Millisecond,
+		MaxBackoff: 16 * time.Millisecond,
+		NewTimer: func(d time.Duration) roleTimer {
+			select {
+			case delays <- d:
+			default:
+			}
+			return testTimer{timer: time.NewTimer(d)}
+		},
+		Jitter: func(max time.Duration) time.Duration { return max },
+	}
+}
+
+func TestCellInitializationAndOutageIsolation(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	upstreams["cell-b"].update(func() { upstreams["cell-b"].failAll = true })
+	delays := make(chan time.Duration, 64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, runtime.Start(ctx, fastSchedule(delays)), "a cell-local initial failure does not stop siblings")
+
+	require.True(t, cellHealth(t, runtime, "cell-a").Ready)
+	failed := cellHealth(t, runtime, "cell-b")
+	require.False(t, failed.Ready, "incomplete data never serves")
+	require.NotEmpty(t, failed.LastError)
+	_, err := runtime.cells["cell-b"].generations.Pin()
+	require.ErrorIs(t, err, ErrGenerationUnavailable)
+
+	var maxDelay time.Duration
+	deadline := time.After(5 * time.Second)
+	for maxDelay < 16*time.Millisecond {
+		select {
+		case d := <-delays:
+			maxDelay = max(maxDelay, d)
+			require.LessOrEqual(t, d, 16*time.Millisecond, "backoff is capped")
+		case <-deadline:
+			t.Fatalf("backoff never reached its cap, max %s", maxDelay)
+		}
+	}
+
+	upstreams["cell-b"].update(func() { upstreams["cell-b"].failAll = false })
+	require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-b").Ready }, 5*time.Second, 5*time.Millisecond, "recovery restores serving")
+	require.Empty(t, cellHealth(t, runtime, "cell-b").LastError)
+	require.True(t, cellHealth(t, runtime, "cell-a").Ready, "the sibling stayed ready throughout")
+}
+
+func TestCellStartAdmissionPrecedesGoroutines(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	block := make(chan struct{})
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].block = block })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- runtime.Start(ctx, fastSchedule(make(chan time.Duration, 8))) }()
+
+	select {
+	case err := <-started:
+		t.Fatalf("Start returned before the admitted initial flight finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	runtime.lifecycleMu.Lock()
+	workersBefore := runtime.workerCount
+	runtime.lifecycleMu.Unlock()
+	require.Zero(t, workersBefore, "no cell worker goroutine starts before every initial flight is admitted and finished")
+	close(block)
+	require.NoError(t, <-started)
+	require.NoError(t, runtime.Close(), "Close cancels and joins every worker")
+}
+
+func TestPushTriggerSharesTheRunAgainFlag(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	ctx := context.Background()
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	upstreams["cell-a"].take()
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	block := make(chan struct{})
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].block = block })
+
+	done := make(chan error, 3)
+	go func() { done <- runtime.Trigger(ctx, "cell-a") }()
+	require.Eventually(t, func() bool {
+		cell.coordinator.mutex.Lock()
+		defer cell.coordinator.mutex.Unlock()
+		return cell.coordinator.running
+	}, 2*time.Second, time.Millisecond)
+	go func() { done <- runtime.Trigger(ctx, "cell-a") }()
+	go func() { done <- runtime.Trigger(ctx, "cell-a") }()
+	require.Eventually(t, func() bool {
+		cell.coordinator.mutex.Lock()
+		defer cell.coordinator.mutex.Unlock()
+		return cell.coordinator.runAgain
+	}, 2*time.Second, time.Millisecond)
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].block = nil })
+	close(block)
+	for range 3 {
+		require.NoError(t, <-done)
+	}
+	require.Len(t, upstreams["cell-a"].take(), 4, "three signals during one flight produce exactly two flights")
 }
