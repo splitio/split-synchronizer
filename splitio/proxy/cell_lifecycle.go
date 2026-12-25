@@ -143,16 +143,18 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 			return err
 		}
 	}
-	observation, err := c.observe(ctx, state)
-	if err != nil {
-		return c.refreshFailure("fetch", err)
-	}
-	if !observation.changed {
-		return nil
-	}
 	candidate, err := c.generations.TryStartCandidate()
 	if err != nil {
 		return c.refreshFailure("candidate", err)
+	}
+	observation, err := c.observe(ctx, state)
+	if err != nil {
+		candidate.Abort()
+		return c.refreshFailure("fetch", err)
+	}
+	if !observation.changed {
+		candidate.Abort()
+		return nil
 	}
 	spec, err := c.buildAndCommit(ctx, state, observation)
 	if err != nil {

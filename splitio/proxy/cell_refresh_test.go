@@ -133,7 +133,7 @@ func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(r.URL.Path, "/segmentChanges/startSeg"):
 		since := q.Get("since")
 		if since == "-1" {
-			_, _ = fmt.Fprint(w, `{"name":"startSeg","added":["alice","erin"],"removed":[],"since":-1,"till":10}`)
+			_, _ = fmt.Fprint(w, `{"name":"startSeg","added":["alice"],"removed":[],"since":-1,"till":10}`)
 			return
 		}
 		if u.repeatKeys {
@@ -640,4 +640,71 @@ func TestPushTriggerSharesTheRunAgainFlag(t *testing.T) {
 		require.NoError(t, <-done)
 	}
 	require.Len(t, upstreams["cell-a"].take(), 4, "three signals during one flight produce exactly two flights")
+}
+
+func TestRetiredGenerationCapDefersRefreshWithoutFetchBuildOrCommit(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	ctx := context.Background()
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	pin1, err := cell.generations.Pin()
+	require.NoError(t, err)
+	publishTestGeneration(t, cell.generations, testGenerationSpec(100, map[string]*GenerationStore{}))
+	pin2, err := cell.generations.Pin()
+	require.NoError(t, err)
+	publishTestGeneration(t, cell.generations, testGenerationSpec(101, map[string]*GenerationStore{}))
+	upstreams["cell-a"].take()
+	manifestBefore, err := cell.readDurable()
+	require.NoError(t, err)
+
+	err = runtime.refreshCell(ctx, "cell-a")
+	require.ErrorIs(t, err, ErrGenerationDeferred)
+	require.Empty(t, upstreams["cell-a"].take(), "a deferred refresh fetches nothing")
+	manifestAfter, err := cell.readDurable()
+	require.NoError(t, err)
+	require.Equal(t, manifestBefore, manifestAfter, "a deferred refresh commits nothing")
+	require.Nil(t, cell.pending)
+
+	require.NoError(t, pin1.Release(), "draining the oldest reader frees a slot")
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	require.NotEmpty(t, upstreams["cell-a"].take(), "the next refresh runs normally")
+	require.NoError(t, pin2.Release())
+}
+
+func TestChangedRefreshConstructsAffectedClassesAndReusesDelta(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	ctx := context.Background()
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	oldPin, err := cell.generations.Pin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, oldPin.Release()) }()
+	upstreams["cell-a"].take()
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	requests := upstreams["cell-a"].take()
+	require.Contains(t, requests, "/splitChanges?3|4", "the flag delta resumes from the committed cursor")
+	require.Contains(t, requests, "/segmentChanges/newSeg?-1|", "a newly referenced segment is fetched in full")
+	require.Contains(t, requests, "/segmentChanges/startSeg?10|", "an existing segment resumes from its committed cursor")
+	require.NotContains(t, requests, "/segmentChanges/startSeg?-1|", "unchanged segment state is reused, never refetched from scratch")
+
+	current := servingGeneration(t, runtime, "cell-a")
+	require.Equal(t, int64(2), current.Identity.Number)
+	require.Equal(t, int64(6), current.Cursors[cellFlagsStore])
+	require.Equal(t, int64(10), current.Cursors[cellSegmentCursorPrefix+"startSeg"])
+	require.Contains(t, current.Cursors, cellSegmentCursorPrefix+"newSeg")
+	manifest, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), manifest.Generation)
+	require.Equal(t, manifest.Cursors.Splits, current.Cursors[cellFlagsStore], "the published generation equals the durable manifest")
+	require.Len(t, manifest.Cursors.Segments, 2)
+
+	old, err := oldPin.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), old.Identity.Number, "a reader pinned before the refresh keeps its complete generation")
+	require.Equal(t, int64(3), old.Cursors[cellFlagsStore])
+	require.NotContains(t, old.Cursors, cellSegmentCursorPrefix+"newSeg")
 }
