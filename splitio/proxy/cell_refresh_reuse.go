@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -81,6 +82,7 @@ type cellObservation struct {
 
 // replayFlagFetcher returns the observed flag response for the exact observed cursors once, then the live fetcher.
 type replayFlagFetcher struct {
+	ctx context.Context
 	service.SplitFetcher
 	mutex       sync.Mutex
 	observation *cellObservation
@@ -98,11 +100,12 @@ func (f *replayFlagFetcher) Fetch(options *service.FlagRequestParams) (dtos.FFRe
 	if replay {
 		return f.observation.flags, nil
 	}
-	return f.SplitFetcher.Fetch(options)
+	return callWithContext(f.ctx, func() (dtos.FFResponse, error) { return f.SplitFetcher.Fetch(options) })
 }
 
 // replaySegmentFetcher returns each observed segment response once for its exact observed cursor.
 type replaySegmentFetcher struct {
+	ctx context.Context
 	service.SegmentFetcher
 	mutex       sync.Mutex
 	observation *cellObservation
@@ -123,7 +126,7 @@ func (f *replaySegmentFetcher) Fetch(name string, options *service.SegmentReques
 	if replay {
 		return observed, nil
 	}
-	return f.SegmentFetcher.Fetch(name, options)
+	return callWithContext(f.ctx, func() (*dtos.SegmentChangesDTO, error) { return f.SegmentFetcher.Fetch(name, options) })
 }
 
 // discardCacheFlusher is the cache flusher of a private candidate, which has no response cache to evict.
@@ -132,3 +135,24 @@ type discardCacheFlusher struct{}
 func (discardCacheFlusher) EvictAll()               {}
 func (discardCacheFlusher) Evict(string)            {}
 func (discardCacheFlusher) EvictBySurrogate(string) {}
+
+// callWithContext abandons a fetch when ctx ends. The fetcher API takes no context, so the abandoned call finishes
+// within the HTTP client timeout and its result is dropped; nothing it returns is ever applied.
+func callWithContext[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	type outcome struct {
+		value T
+		err   error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		value, err := call()
+		done <- outcome{value: value, err: err}
+	}()
+	select {
+	case result := <-done:
+		return result.value, result.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}

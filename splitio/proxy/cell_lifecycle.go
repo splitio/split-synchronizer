@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
@@ -113,8 +115,22 @@ func (c *cellRuntime) readDurable() (state cellDurableState, err error) {
 // refresh observes the committed cursors, and only for a changed observation builds, commits and publishes one
 // complete generation. An unchanged observation creates no candidate and writes nothing.
 func (c *cellRuntime) refresh(ctx context.Context) error {
+	err := c.refreshFlight(ctx)
+	c.health.record(err, c.now())
+	return err
+}
+
+func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if c.health.restartRequired() {
+		return c.refreshFailure("restart required", errCellRestartRequired)
+	}
+	if c.pending != nil {
+		if done, err := c.reconcilePending(); done {
+			return err
+		}
 	}
 	state, err := c.readDurable()
 	if err != nil {
@@ -169,10 +185,12 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 		segmentSince:   make(map[string]int64, len(cursors.Segments)),
 		changed:        !state.present,
 	}
-	flags, err := c.source.fetcher.Fetch(service.MakeFlagRequestParams().
-		WithChangeNumber(cursors.Splits).
-		WithChangeNumberRB(cursors.RuleBasedSegments).
-		WithSpecVersion(common.StringRef(c.specVersion)))
+	flags, err := callWithContext(ctx, func() (dtos.FFResponse, error) {
+		return c.source.fetcher.Fetch(service.MakeFlagRequestParams().
+			WithChangeNumber(cursors.Splits).
+			WithChangeNumberRB(cursors.RuleBasedSegments).
+			WithSpecVersion(common.StringRef(c.specVersion)))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +203,9 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		changes, err := c.upstream.SegmentFetcher.Fetch(name, service.MakeSegmentRequestParams().WithChangeNumber(since))
+		changes, err := callWithContext(ctx, func() (*dtos.SegmentChangesDTO, error) {
+			return c.upstream.SegmentFetcher.Fetch(name, service.MakeSegmentRequestParams().WithChangeNumber(since))
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -258,30 +278,19 @@ func (c *cellRuntime) buildAndCommit(ctx context.Context, state cellDurableState
 		Cursors:         cursors,
 		Complete:        true,
 	}
-	if err := persistence.CommitIncremental(ctx, c.entry.BoltPath(), manifest); err != nil {
+	spec := c.generationSpec(state.next, manifest, stores, db, cursors)
+	if err := c.commit(ctx, persistence, c.entry.BoltPath(), manifest); err != nil {
+		if errors.Is(err, storage.ErrCandidatePersistenceStale) {
+			// The durable outcome is unknown. Keep the complete candidate so the next flight can verify and publish it.
+			c.pending = &cellPendingCommit{spec: spec, manifest: manifest, persistence: persistence}
+			return GenerationSpec{}, c.refreshFailure("durable commit", err)
+		}
 		if errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
 			return GenerationSpec{}, errors.Join(errCellRefreshUnchanged, persistence.Discard())
 		}
 		return GenerationSpec{}, errors.Join(c.refreshFailure("durable commit", err), persistence.Discard())
 	}
-	serving := map[string]int64{cellFlagsStore: cursors.Splits, cellRuleBasedStore: cursors.RuleBasedSegments}
-	for name, cursor := range cursors.Segments {
-		serving[cellSegmentCursorPrefix+name] = cursor
-	}
-	return GenerationSpec{
-		Identity: GenerationIdentity{CellReference: c.entry.Reference(), EnvironmentID: c.entry.EnvironmentID(), Number: state.next},
-		Stores: map[string]*GenerationStore{
-			cellFlagsStore:         NewGenerationStore(stores.flags, nil),
-			cellRuleBasedStore:     NewGenerationStore(stores.ruleBased, nil),
-			cellSegmentsStore:      NewGenerationStore(stores.segments, nil),
-			cellLargeSegmentsStore: NewGenerationStore(stores.largeSegments, nil),
-			cellDatabaseStore:      NewGenerationStore(db, db.Discard),
-		},
-		Cursors:         serving,
-		HistoryFloor:    manifest.HistoryFloor,
-		FlagSpecVersion: c.specVersion,
-		FlagSets:        append([]string(nil), c.flagSets...),
-	}, nil
+	return spec, nil
 }
 
 const cellSegmentCursorPrefix = "segment:"
@@ -302,13 +311,13 @@ func (c *cellRuntime) populateCandidate(ctx context.Context, stores cellCandidat
 		adminCommon.ProxyFeatureFlagsRules, adminCommon.ProducerRuleBasedSegmentRules, c.logger, nil)
 	monitor := &staticAppMonitor{}
 	splitSync := caching.NewCacheAwareSplitSync(stores.flags, stores.ruleBased,
-		&replayFlagFetcher{SplitFetcher: c.source.fetcher, observation: observation}, c.logger, telemetry,
+		&replayFlagFetcher{ctx: ctx, SplitFetcher: c.source.fetcher, observation: observation}, c.logger, telemetry,
 		discardCacheFlusher{}, monitor, flagsets.NewFlagSetFilter(c.flagSets), c.specVersion, ruleBuilder)
 	if _, err := splitSync.SynchronizeSplits(nil); err != nil {
 		return storage.GenerationCursors{}, c.refreshFailure("flags", err)
 	}
 	segmentSync := caching.NewCacheAwareSegmentSync(stores.flags, stores.segments, stores.ruleBased,
-		&replaySegmentFetcher{SegmentFetcher: c.upstream.SegmentFetcher, observation: observation}, c.logger, telemetry,
+		&replaySegmentFetcher{ctx: ctx, SegmentFetcher: c.upstream.SegmentFetcher, observation: observation}, c.logger, telemetry,
 		discardCacheFlusher{}, monitor)
 	names := referencedSegmentNames(stores)
 	cursors := storage.GenerationCursors{Segments: make(map[string]int64, len(names)), LargeSegments: map[string]int64{}}
@@ -347,4 +356,167 @@ func referencedSegmentNames(stores cellCandidateStores) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+const (
+	cellClassFlags     = "flags"
+	cellClassRuleBased = "ruleBasedSegments"
+	cellClassSegments  = "segments"
+)
+
+// CellHealth is the detached health of one cell. LastError is a bounded stage message, never an upstream payload.
+type CellHealth struct {
+	CellReference   string
+	Ready           bool
+	Degraded        bool
+	RestartRequired bool
+	LastError       string
+	LastSuccess     map[string]time.Time
+}
+
+type cellHealthState struct {
+	mutex               sync.Mutex
+	lastError           string
+	lastSuccess         map[string]time.Time
+	degraded            bool
+	restartRequiredFlag bool
+}
+
+// record stores the outcome of one refresh. Only a fully successful refresh advances the per-class success times.
+func (h *cellHealthState) record(err error, now time.Time) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	if err != nil {
+		h.lastError = err.Error()
+		return
+	}
+	h.lastError = ""
+	h.lastSuccess = map[string]time.Time{cellClassFlags: now, cellClassRuleBased: now, cellClassSegments: now}
+}
+
+func (h *cellHealthState) restartRequired() bool {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.restartRequiredFlag
+}
+
+func (h *cellHealthState) markRestartRequired() {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	h.degraded, h.restartRequiredFlag = true, true
+}
+
+// Health returns the detached health of every cell in configuration order. A cell is ready exactly when it holds a
+// complete generation, so a stale generation stays ready after a later failure.
+func (r *MultiEnvironmentRuntime) Health() []CellHealth {
+	if r == nil {
+		return nil
+	}
+	healths := make([]CellHealth, 0, len(r.order))
+	for _, reference := range r.order {
+		cell := r.cells[reference]
+		cell.health.mutex.Lock()
+		health := CellHealth{
+			CellReference:   reference,
+			Degraded:        cell.health.degraded,
+			RestartRequired: cell.health.restartRequiredFlag,
+			LastError:       cell.health.lastError,
+			LastSuccess:     make(map[string]time.Time, len(cell.health.lastSuccess)),
+		}
+		for class, at := range cell.health.lastSuccess {
+			health.LastSuccess[class] = at
+		}
+		cell.health.mutex.Unlock()
+		health.Ready = cell.hasServingGeneration() && !health.RestartRequired
+		healths = append(healths, health)
+	}
+	return healths
+}
+
+func (c *cellRuntime) generationSpec(number int64, manifest storage.GenerationManifest, stores cellCandidateStores, db *persistent.BoltDBWrapper, cursors storage.GenerationCursors) GenerationSpec {
+	serving := map[string]int64{cellFlagsStore: cursors.Splits, cellRuleBasedStore: cursors.RuleBasedSegments}
+	for name, cursor := range cursors.Segments {
+		serving[cellSegmentCursorPrefix+name] = cursor
+	}
+	return GenerationSpec{
+		Identity: GenerationIdentity{CellReference: c.entry.Reference(), EnvironmentID: c.entry.EnvironmentID(), Number: number},
+		Stores: map[string]*GenerationStore{
+			cellFlagsStore:         NewGenerationStore(stores.flags, nil),
+			cellRuleBasedStore:     NewGenerationStore(stores.ruleBased, nil),
+			cellSegmentsStore:      NewGenerationStore(stores.segments, nil),
+			cellLargeSegmentsStore: NewGenerationStore(stores.largeSegments, nil),
+			cellDatabaseStore:      NewGenerationStore(db, db.Discard),
+		},
+		Cursors:         serving,
+		HistoryFloor:    manifest.HistoryFloor,
+		FlagSpecVersion: c.specVersion,
+		FlagSets:        append([]string(nil), c.flagSets...),
+	}
+}
+
+// defaultCellFlightDeadline bounds one whole refresh flight: observation, fetch, build, commit and publish.
+const defaultCellFlightDeadline = 5 * time.Minute
+
+var errCellRestartRequired = errors.New("cell requires a restart")
+
+type cellCommitFunc func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error
+
+func commitCellCandidate(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+	return persistence.CommitIncremental(ctx, path, manifest)
+}
+
+// cellPendingCommit is a complete candidate whose durable commit ended with an unknown outcome.
+type cellPendingCommit struct {
+	spec        GenerationSpec
+	manifest    storage.GenerationManifest
+	persistence *storage.CandidatePersistence
+}
+
+// runFlight runs one refresh under the process admission and the single whole-flight deadline of the cell.
+func (c *cellRuntime) runFlight(ctx context.Context) error {
+	return c.fetchAdmission.RunSerial(ctx, &c.flight, 1, c.maxFlight, c.refresh)
+}
+
+func (c *cellRuntime) dropPending() {
+	if c.pending != nil {
+		_ = c.pending.persistence.Discard()
+		c.pending = nil
+	}
+}
+
+// reconcilePending re-reads the durable manifest after an unknown commit outcome and runs before any later write.
+// It reports whether the flight is complete; false means the old outcome was verified as not applied.
+func (c *cellRuntime) reconcilePending() (bool, error) {
+	pending := c.pending
+	state, err := c.readDurable()
+	if err != nil {
+		c.dropPending()
+		c.health.markRestartRequired()
+		return true, c.refreshFailure("reconcile", err)
+	}
+	switch {
+	case state.present && sameCommittedState(state.manifest, pending.manifest):
+		candidate, err := c.generations.TryStartCandidate()
+		if err != nil {
+			return true, c.refreshFailure("candidate", err)
+		}
+		c.pending = nil
+		if err := candidate.Publish(pending.spec); err != nil {
+			return true, c.refreshFailure("publish", err)
+		}
+		return true, nil
+	case !state.present || state.manifest.Generation < pending.manifest.Generation:
+		c.dropPending()
+		return false, nil
+	default:
+		c.dropPending()
+		c.health.markRestartRequired()
+		return true, c.refreshFailure("reconcile", errors.New("durable generation diverges from the candidate"))
+	}
+}
+
+func sameCommittedState(left, right storage.GenerationManifest) bool {
+	return left.Generation == right.Generation && left.CellID == right.CellID &&
+		left.Cursors.Splits == right.Cursors.Splits && left.Cursors.RuleBasedSegments == right.Cursors.RuleBasedSegments &&
+		maps.Equal(left.Cursors.Segments, right.Cursors.Segments)
 }

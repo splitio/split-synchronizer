@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"time"
 
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
@@ -54,6 +55,12 @@ type cellRuntime struct {
 	logger         logging.LoggerInterface
 	flagSets       []string
 	specVersion    string
+	now            func() time.Time
+	health         cellHealthState
+	flight         SerialFetchFlight
+	maxFlight      time.Duration
+	commit         cellCommitFunc
+	pending        *cellPendingCommit
 
 	status CellInitializationStatus
 }
@@ -207,6 +214,9 @@ func newMultiEnvironmentRuntime(
 			logger:         logger,
 			flagSets:       append([]string(nil), cellConfig.FlagSetsFilter...),
 			specVersion:    cellConfig.FlagSpecVersion,
+			now:            time.Now,
+			maxFlight:      defaultCellFlightDeadline,
+			commit:         commitCellCandidate,
 			status:         CellInitializationStatus{CellReference: cellConfig.Reference},
 		}
 		runtime.cells[cellConfig.Reference] = cell

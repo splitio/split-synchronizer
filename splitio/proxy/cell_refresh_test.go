@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -84,9 +85,20 @@ type refreshUpstream struct {
 	addNewFlag bool
 	failNewSeg bool
 	repeatKeys bool
+	block      chan struct{}
 }
 
 func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
+	u.mu.Lock()
+	block := u.block
+	u.mu.Unlock()
+	if block != nil {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if r.Header.Get("Authorization") != "Bearer "+u.key {
@@ -296,4 +308,147 @@ func (r *MultiEnvironmentRuntime) refreshCell(ctx context.Context, reference str
 		return err
 	}
 	return cell.refresh(ctx)
+}
+
+func cellHealth(t *testing.T, runtime *MultiEnvironmentRuntime, reference string) CellHealth {
+	t.Helper()
+	for _, health := range runtime.Health() {
+		if health.CellReference == reference {
+			return health
+		}
+	}
+	t.Fatalf("no health for %q", reference)
+	return CellHealth{}
+}
+
+func TestCellHealthReadinessLastErrorAndLastSuccessPerClass(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	clock := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	for _, cell := range runtime.cells {
+		cell.now = func() time.Time { return clock }
+	}
+	ctx := context.Background()
+
+	initial := cellHealth(t, runtime, "cell-a")
+	require.False(t, initial.Ready, "a cell with no complete generation is not ready")
+	require.Empty(t, initial.LastSuccess)
+
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	booted := cellHealth(t, runtime, "cell-a")
+	require.True(t, booted.Ready)
+	require.Empty(t, booted.LastError)
+	for _, class := range []string{cellClassFlags, cellClassRuleBased, cellClassSegments} {
+		require.Equal(t, clock, booted.LastSuccess[class], class)
+	}
+
+	clock = clock.Add(time.Minute)
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag, upstreams["cell-a"].failNewSeg = true, true })
+	require.Error(t, runtime.refreshCell(ctx, "cell-a"))
+	failed := cellHealth(t, runtime, "cell-a")
+	require.NotEmpty(t, failed.LastError)
+	require.NotContains(t, failed.LastError, "refresh-secret")
+	require.Equal(t, booted.LastSuccess, failed.LastSuccess, "a failed refresh updates the error but not success")
+
+	clock = clock.Add(time.Minute)
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].failNewSeg = false })
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	recovered := cellHealth(t, runtime, "cell-a")
+	require.Empty(t, recovered.LastError)
+	require.Equal(t, clock, recovered.LastSuccess[cellClassFlags])
+}
+
+func TestCellHealthStaleReadyAndGlobalTelemetryTransitions(t *testing.T) {
+	runtime, upstreams := newRefreshRuntime(t)
+	ctx := context.Background()
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	require.NoError(t, runtime.refreshCell(ctx, "cell-b"))
+	siblingBefore := cellHealth(t, runtime, "cell-b")
+
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag, upstreams["cell-a"].failNewSeg = true, true })
+	require.Error(t, runtime.refreshCell(ctx, "cell-a"))
+	stale := cellHealth(t, runtime, "cell-a")
+	require.True(t, stale.Ready, "a complete stale generation stays ready after a later failure")
+	require.NotEmpty(t, stale.LastError)
+	require.Equal(t, siblingBefore, cellHealth(t, runtime, "cell-b"), "sibling cells stay isolated")
+	require.Equal(t, []string{"cell-a", "cell-b"}, []string{runtime.Health()[0].CellReference, runtime.Health()[1].CellReference}, "health follows configuration order")
+}
+
+func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
+	ctx := context.Background()
+	staleAfterCommit := func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+		if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %w", storage.ErrCandidatePersistenceStale, context.DeadlineExceeded)
+	}
+
+	t.Run("slow active phase expires once and releases admission", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		cell.maxFlight = 50 * time.Millisecond
+		block := make(chan struct{})
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].block = block })
+		t.Cleanup(func() { close(block) })
+
+		started := time.Now()
+		err = cell.runFlight(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), 5*time.Second)
+		_, pinErr := cell.generations.Pin()
+		require.ErrorIs(t, pinErr, ErrGenerationUnavailable, "nothing publishes after the deadline")
+
+		acquireCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		release, err := runtime.fetchAdmission.Acquire(acquireCtx, 1)
+		require.NoError(t, err, "the admission permit is released when the flight expires")
+		release()
+	})
+
+	t.Run("successful durable mutation is reconciled before a later write", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		cell.commit = staleAfterCommit
+		require.Error(t, cell.runFlight(ctx))
+		_, pinErr := cell.generations.Pin()
+		require.ErrorIs(t, pinErr, ErrGenerationUnavailable)
+		requestsBefore := len(upstreams["cell-a"].take())
+
+		cell.commit = func(context.Context, *storage.CandidatePersistence, string, storage.GenerationManifest) error {
+			t.Fatal("no later write may run before the unknown outcome is reconciled")
+			return nil
+		}
+		require.NoError(t, cell.runFlight(ctx))
+		require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number, "the verified candidate publishes")
+		require.Empty(t, upstreams["cell-a"].take(), "reconciliation builds and fetches nothing")
+		require.Positive(t, requestsBefore)
+		require.True(t, cellHealth(t, runtime, "cell-a").Ready)
+	})
+
+	t.Run("unverified outcome marks the cell degraded and restart-required", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		cell.commit = staleAfterCommit
+		require.Error(t, cell.runFlight(ctx))
+		upstreams["cell-a"].take()
+
+		previous := newBoltWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			if path == cell.entry.BoltPath() {
+				return nil, errors.New("injected unreadable durable state")
+			}
+			return previous(path, options)
+		}
+		require.Error(t, cell.runFlight(ctx))
+		newBoltWrapper = previous
+
+		health := cellHealth(t, runtime, "cell-a")
+		require.True(t, health.Degraded)
+		require.True(t, health.RestartRequired)
+		require.False(t, health.Ready)
+		require.Error(t, cell.runFlight(ctx), "a restart-required cell refuses later writes")
+		require.Empty(t, upstreams["cell-a"].take(), "a restart-required cell fetches nothing")
+	})
 }
