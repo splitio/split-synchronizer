@@ -34,6 +34,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-split-commons/v10/service/api"
+	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-split-commons/v10/tasks"
@@ -59,6 +60,10 @@ func redisClusterRequested(cfg *pconf.Main) bool {
 	return conn.ClusterMode && !conn.SentinelReplication
 }
 
+func flagSpecSupported(version string) bool {
+	return version == "" || specs.Match(version) != nil
+}
+
 func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if cfg.Storage.Redis.Enabled && redisClusterRequested(cfg) {
 		return common.NewInitError(errors.New("redis state does not support Redis Cluster in this version; use a standalone or Sentinel Redis (clear the redis cluster nodes setting)"), common.ExitInvalidConfiguration)
@@ -74,6 +79,10 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	if cfg.Offline {
 		return startOffline(logger, cfg)
+	}
+
+	if !flagSpecSupported(cfg.FlagSpecVersion) {
+		return common.NewInitError(fmt.Errorf("unsupported flagSpecVersion %q", cfg.FlagSpecVersion), common.ExitInvalidConfiguration)
 	}
 
 	clientKey, err := util.GetClientKey(cfg.Apikey)
