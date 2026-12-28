@@ -3516,8 +3516,11 @@ func (c *outerPreAuthCloseErrorConn) Close() error {
 
 type outerPreAuthOneConnListener struct {
 	net.Listener
-	conn    net.Conn
-	accepts int
+	conn         net.Conn
+	accepts      int
+	closeStarted chan struct{}
+	closeErr     error
+	closes       atomic.Int64
 }
 
 func (l *outerPreAuthOneConnListener) Accept() (net.Conn, error) {
@@ -3526,6 +3529,20 @@ func (l *outerPreAuthOneConnListener) Accept() (net.Conn, error) {
 		return l.conn, nil
 	}
 	return nil, net.ErrClosed
+}
+
+func (l *outerPreAuthOneConnListener) Close() error {
+	l.closes.Add(1)
+	if l.closeStarted != nil {
+		close(l.closeStarted)
+	}
+	if l.closeErr != nil {
+		return l.closeErr
+	}
+	if l.Listener != nil {
+		return l.Listener.Close()
+	}
+	return nil
 }
 
 type outerPreAuthConcurrentListener struct {
@@ -3539,6 +3556,10 @@ func (l *outerPreAuthConcurrentListener) Accept() (net.Conn, error) {
 	}
 	runtime.Gosched()
 	return &outerPreAuthCloseErrorConn{}, nil
+}
+
+func (l *outerPreAuthConcurrentListener) Close() error {
+	return nil
 }
 
 type outerPreAuthTrackingConn struct {
@@ -3555,11 +3576,25 @@ type outerPreAuthBlockingLogger struct {
 	logging.LoggerInterface
 	warningStarted chan struct{}
 	releaseWarning chan struct{}
+	mu             sync.Mutex
+	warnings       []string
 }
 
 func (l *outerPreAuthBlockingLogger) Warning(msg ...interface{}) {
-	close(l.warningStarted)
-	<-l.releaseWarning
+	l.mu.Lock()
+	l.warnings = append(l.warnings, fmt.Sprint(msg...))
+	first := len(l.warnings) == 1
+	l.mu.Unlock()
+	if first {
+		close(l.warningStarted)
+		<-l.releaseWarning
+	}
+}
+
+func (l *outerPreAuthBlockingLogger) warningMessages() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.warnings...)
 }
 
 func TestOuterPreAuthConfiguredValuesReachServer(t *testing.T) {
@@ -3677,12 +3712,15 @@ func TestOuterPreAuthRejectionCloseDoesNotWaitForLogging(t *testing.T) {
 		warningStarted: make(chan struct{}),
 		releaseWarning: make(chan struct{}),
 	}
-	bounded := &connectionBoundListener{
-		Listener: &outerPreAuthOneConnListener{conn: conn},
-		slots:    make(chan struct{}, 1),
-		logger:   logger,
-	}
+	listener := &outerPreAuthOneConnListener{conn: conn, closeStarted: make(chan struct{})}
+	bounded := newConnectionBoundListener(listener, 1, logger)
 	bounded.slots <- struct{}{}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(logger.releaseWarning) }) }
+	defer func() {
+		release()
+		_ = bounded.Close() // Best-effort worker cleanup on assertion failure.
+	}()
 	acceptErr := make(chan error, 1)
 	go func() {
 		_, err := bounded.Accept()
@@ -3692,7 +3730,7 @@ func TestOuterPreAuthRejectionCloseDoesNotWaitForLogging(t *testing.T) {
 	select {
 	case <-logger.warningStarted:
 	case <-time.After(outerPreAuthTestWait):
-		close(logger.releaseWarning)
+		release()
 		select {
 		case <-acceptErr:
 		case <-time.After(outerPreAuthTestWait):
@@ -3700,21 +3738,46 @@ func TestOuterPreAuthRejectionCloseDoesNotWaitForLogging(t *testing.T) {
 		t.Fatal("Accept did not reach the rejection warning")
 	}
 
-	closedBeforeLoggingReturned := false
 	select {
 	case <-conn.closed:
-		closedBeforeLoggingReturned = true
 	default:
+		t.Fatal("rejected connection was still open while the warning was blocked")
 	}
-	close(logger.releaseWarning)
+
 	select {
 	case err := <-acceptErr:
 		require.ErrorIs(t, err, net.ErrClosed)
 	case <-time.After(outerPreAuthTestWait):
-		t.Fatal("Accept did not exit after the warning was released")
+		release()
+		select {
+		case <-acceptErr:
+		case <-time.After(outerPreAuthTestWait):
+		}
+		require.NoError(t, bounded.Close())
+		t.Fatal("Accept waited for the rejection warning to return")
 	}
-	if !closedBeforeLoggingReturned {
-		t.Fatal("rejected connection was still open while the warning was blocked")
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- bounded.Close() }()
+	select {
+	case <-listener.closeStarted:
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("listener Close did not reach the underlying listener")
+	}
+	require.Never(t, func() bool {
+		select {
+		case <-closeDone:
+			return true
+		default:
+			return false
+		}
+	}, 20*time.Millisecond, time.Millisecond, "Close returned while the rejection warning was blocked")
+	release()
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("listener Close did not join the rejection logger")
 	}
 }
 
@@ -3722,14 +3785,11 @@ func TestOuterPreAuthConcurrentRejectionsAreRaceSafe(t *testing.T) {
 	logs := &syncBuffer{}
 	listener := &outerPreAuthConcurrentListener{}
 	listener.remaining.Store(201)
-	bounded := &connectionBoundListener{
-		Listener: listener,
-		slots:    make(chan struct{}, 1),
-		logger: logging.NewLogger(&logging.LoggerOptions{
-			LogLevel:      logging.LevelInfo,
-			WarningWriter: logs,
-		}),
-	}
+	bounded := newConnectionBoundListener(listener, 1, logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelInfo,
+		WarningWriter: logs,
+	}))
+	defer func() { _ = bounded.Close() }() // Best-effort worker cleanup on assertion failure.
 	bounded.slots <- struct{}{}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -3746,6 +3806,7 @@ func TestOuterPreAuthConcurrentRejectionsAreRaceSafe(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	require.NoError(t, bounded.Close())
 
 	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
 	require.Equal(t, 3, len(warnings))
@@ -3755,25 +3816,216 @@ func TestOuterPreAuthConcurrentRejectionsAreRaceSafe(t *testing.T) {
 
 func TestOuterPreAuthRepeatedRejectionWarningsAreSummarized(t *testing.T) {
 	logs := &syncBuffer{}
-	bounded := &connectionBoundListener{
-		slots: make(chan struct{}, 1),
-		logger: logging.NewLogger(&logging.LoggerOptions{
-			LogLevel:      logging.LevelInfo,
-			WarningWriter: logs,
-		}),
-	}
+	bounded := newConnectionBoundListener(nil, 1, logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelInfo,
+		WarningWriter: logs,
+	}))
+	defer func() { _ = bounded.Close() }() // Best-effort worker cleanup on assertion failure.
 	bounded.slots <- struct{}{}
 	for i := 0; i < 201; i++ {
 		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
 		_, err := bounded.Accept()
 		require.ErrorIs(t, err, net.ErrClosed)
 	}
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 3
+	}, outerPreAuthTestWait, 10*time.Millisecond)
+	require.NoError(t, bounded.Close())
 
 	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
 	require.Equal(t, 3, len(warnings))
 	require.NotContains(t, warnings[0], "suppressed=")
 	require.Contains(t, warnings[1], "suppressed=100")
 	require.Contains(t, warnings[2], "suppressed=200")
+}
+
+func TestOuterPreAuthRecoveryFlushesAndResetsRejectionSummary(t *testing.T) {
+	logs := &syncBuffer{}
+	bounded := newConnectionBoundListener(nil, 1, logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelInfo,
+		WarningWriter: logs,
+	}))
+	defer func() { _ = bounded.Close() }() // Best-effort cleanup if an assertion fails.
+	bounded.slots <- struct{}{}
+	for i := 0; i < 2; i++ {
+		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+		_, err := bounded.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+	}
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 1
+	}, outerPreAuthTestWait, 10*time.Millisecond)
+
+	<-bounded.slots
+	acceptedPeer := &outerPreAuthTrackingConn{closed: make(chan struct{})}
+	bounded.Listener = &outerPreAuthOneConnListener{conn: acceptedPeer}
+	accepted, err := bounded.Accept()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 2
+	}, outerPreAuthTestWait, 10*time.Millisecond)
+
+	bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+	_, err = bounded.Accept()
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 3
+	}, outerPreAuthTestWait, 10*time.Millisecond)
+	require.NoError(t, bounded.Close())
+	require.NoError(t, accepted.Close())
+
+	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Equal(t, 3, len(warnings))
+	require.NotContains(t, warnings[0], "suppressed=")
+	require.Contains(t, warnings[1], "suppressed=1")
+	require.NotContains(t, warnings[2], "suppressed=")
+}
+
+func TestOuterPreAuthRecoveryAtSummaryBoundaryStartsFreshBurst(t *testing.T) {
+	logs := &syncBuffer{}
+	bounded := newConnectionBoundListener(nil, 1, logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelInfo,
+		WarningWriter: logs,
+	}))
+	defer func() { _ = bounded.Close() }() // Best-effort worker cleanup on assertion failure.
+	bounded.slots <- struct{}{}
+	for i := 0; i < 101; i++ {
+		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+		_, err := bounded.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+	}
+
+	<-bounded.slots
+	acceptedPeer := &outerPreAuthTrackingConn{closed: make(chan struct{})}
+	bounded.Listener = &outerPreAuthOneConnListener{conn: acceptedPeer}
+	accepted, err := bounded.Accept()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 2
+	}, outerPreAuthTestWait, 10*time.Millisecond)
+	require.Never(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") != 2
+	}, 20*time.Millisecond, time.Millisecond)
+
+	for i := 0; i < 101; i++ {
+		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+		_, err = bounded.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+	}
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 4
+	}, outerPreAuthTestWait, 10*time.Millisecond)
+	require.NoError(t, bounded.Close())
+	require.NoError(t, accepted.Close())
+
+	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Len(t, warnings, 4)
+	require.NotContains(t, warnings[0], "suppressed=")
+	require.Contains(t, warnings[1], "suppressed=100")
+	require.NotContains(t, warnings[2], "suppressed=")
+	require.Contains(t, warnings[3], "suppressed=100")
+}
+
+func TestOuterPreAuthBlockedLoggerCoalescesRecoveredBursts(t *testing.T) {
+	logger := &outerPreAuthBlockingLogger{
+		warningStarted: make(chan struct{}),
+		releaseWarning: make(chan struct{}),
+	}
+	bounded := newConnectionBoundListener(&outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}, 1, logger)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(logger.releaseWarning) }) }
+	defer func() {
+		release()
+		_ = bounded.Close() // Best-effort worker cleanup on assertion failure.
+	}()
+	bounded.slots <- struct{}{}
+	_, err := bounded.Accept()
+	require.ErrorIs(t, err, net.ErrClosed)
+	select {
+	case <-logger.warningStarted:
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("first rejection warning did not block")
+	}
+
+	bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+	_, err = bounded.Accept()
+	require.ErrorIs(t, err, net.ErrClosed)
+	<-bounded.slots
+	firstAcceptedPeer := &outerPreAuthTrackingConn{closed: make(chan struct{})}
+	bounded.Listener = &outerPreAuthOneConnListener{conn: firstAcceptedPeer}
+	firstAccepted, err := bounded.Accept()
+	require.NoError(t, err)
+
+	for i := 0; i < 2; i++ {
+		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+		_, err = bounded.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+	}
+	require.NoError(t, firstAccepted.Close())
+	secondAcceptedPeer := &outerPreAuthTrackingConn{closed: make(chan struct{})}
+	bounded.Listener = &outerPreAuthOneConnListener{conn: secondAcceptedPeer}
+	secondAccepted, err := bounded.Accept()
+	require.NoError(t, err)
+
+	bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+	_, err = bounded.Accept()
+	require.ErrorIs(t, err, net.ErrClosed)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- bounded.Close() }()
+	release()
+	select {
+	case err = <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("listener Close did not drain coalesced recovery logging")
+	}
+	require.NoError(t, secondAccepted.Close())
+
+	warnings := logger.warningMessages()
+	require.Len(t, warnings, 3)
+	require.NotContains(t, warnings[0], "suppressed=")
+	require.Contains(t, warnings[1], "coalesced recoveries=2")
+	require.Contains(t, warnings[1], "rejected=4")
+	require.Contains(t, warnings[1], "recovery suppressed=2")
+	require.NotContains(t, warnings[2], "suppressed=")
+}
+
+func TestOuterPreAuthCloseDoesNotRecoverActivePartialBurst(t *testing.T) {
+	logs := &syncBuffer{}
+	bounded := newConnectionBoundListener(nil, 1, logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelInfo,
+		WarningWriter: logs,
+	}))
+	bounded.slots <- struct{}{}
+	for i := 0; i < 2; i++ {
+		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+		_, err := bounded.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+	}
+	require.NoError(t, bounded.Close())
+
+	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Len(t, warnings, 1)
+	require.NotContains(t, warnings[0], "suppressed=")
+}
+
+func TestOuterPreAuthNilLoggerCloseIsIdempotent(t *testing.T) {
+	closeErr := errors.New("injected listener close failure")
+	acceptedPeer := &outerPreAuthTrackingConn{closed: make(chan struct{})}
+	listener := &outerPreAuthOneConnListener{conn: acceptedPeer, closeErr: closeErr}
+	bounded := newConnectionBoundListener(listener, 1, nil)
+	accepted, err := bounded.Accept()
+	require.NoError(t, err)
+	require.NoError(t, accepted.Close())
+
+	listener.accepts = 0
+	listener.conn = &outerPreAuthCloseErrorConn{}
+	bounded.slots <- struct{}{}
+	_, err = bounded.Accept()
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.ErrorIs(t, bounded.Close(), closeErr)
+	require.ErrorIs(t, bounded.Close(), closeErr)
+	require.Equal(t, int64(1), listener.closes.Load())
 }
 
 func TestOuterPreAuthLogsRejectedExcessConnection(t *testing.T) {
@@ -3799,6 +4051,9 @@ func TestOuterPreAuthLogsRejectedExcessConnection(t *testing.T) {
 	require.NoError(t, first.Close())
 	s.waitClosed(t)
 	s.requireRecovery(t)
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "outer pre-auth connection limit reached") == 1
+	}, outerPreAuthTestWait, 10*time.Millisecond)
 
 	require.Equal(t, 1, strings.Count(logs.String(), "outer pre-auth connection limit reached"))
 	require.NotContains(t, logs.String(), excessIdentity)
@@ -3815,14 +4070,10 @@ func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
 		Listener: base,
 		conn:     &outerPreAuthCloseErrorConn{err: errors.New("injected excess close failure")},
 	}
-	bounded := &connectionBoundListener{
-		Listener: listener,
-		slots:    make(chan struct{}, 1),
-		logger: logging.NewLogger(&logging.LoggerOptions{
-			LogLevel:      logging.LevelInfo,
-			WarningWriter: logs,
-		}),
-	}
+	bounded := newConnectionBoundListener(listener, 1, logging.NewLogger(&logging.LoggerOptions{
+		LogLevel:      logging.LevelInfo,
+		WarningWriter: logs,
+	}))
 	bounded.slots <- struct{}{}
 
 	server := &http.Server{Handler: http.NewServeMux()}

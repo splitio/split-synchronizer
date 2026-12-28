@@ -3,10 +3,11 @@ package proxy
 import (
 	"crypto/tls"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
@@ -146,7 +147,10 @@ func (s *API) Start() error {
 }
 
 func (s *API) serve(listener net.Listener) error {
-	bounded := &connectionBoundListener{Listener: listener, slots: make(chan struct{}, s.maxConnections), logger: s.logger}
+	bounded := newConnectionBoundListener(listener, s.maxConnections, s.logger)
+	defer func() {
+		_ = bounded.Close() // Preserve the Serve result; Close also joins the rejection logger.
+	}()
 	if s.server.TLSConfig != nil {
 		return s.server.ServeTLS(bounded, "", "") // cert & key set in TLSConfig option
 	}
@@ -173,11 +177,41 @@ func (e *outerPreAuthAcceptError) Temporary() bool {
 	return true
 }
 
+// connectionBoundListener bounds admitted connections and owns one rejection-logging goroutine.
+// Close prevents new log records, closes the underlying listener, and joins that goroutine.
 type connectionBoundListener struct {
 	net.Listener
-	slots      chan struct{}
-	logger     logging.LoggerInterface
-	rejections atomic.Uint64
+	slots  chan struct{}
+	logger logging.LoggerInterface
+
+	// rejectionMu guards the monotonic rejection markers and closed together.
+	rejectionMu         sync.Mutex
+	rejections          uint64
+	recoveredRejections uint64
+	recoveries          uint64
+	recoverySuppressed  uint64
+	closed              bool
+
+	rejectionLogWake chan struct{}
+	rejectionLogStop chan struct{}
+	rejectionLogDone chan struct{}
+	closeOnce        sync.Once
+	closeErr         error
+}
+
+func newConnectionBoundListener(listener net.Listener, maxConnections int, logger logging.LoggerInterface) *connectionBoundListener {
+	bounded := &connectionBoundListener{
+		Listener: listener,
+		slots:    make(chan struct{}, maxConnections),
+		logger:   logger,
+	}
+	if logger != nil {
+		bounded.rejectionLogWake = make(chan struct{}, 1)
+		bounded.rejectionLogStop = make(chan struct{})
+		bounded.rejectionLogDone = make(chan struct{})
+		go bounded.logRejections()
+	}
+	return bounded
 }
 
 func (l *connectionBoundListener) Accept() (net.Conn, error) {
@@ -188,22 +222,167 @@ func (l *connectionBoundListener) Accept() (net.Conn, error) {
 		}
 		select {
 		case l.slots <- struct{}{}:
+			l.recordRejectionRecovery()
 			return &connectionBoundConn{Conn: conn, slots: l.slots}, nil
 		default:
 			closeErr := conn.Close()
-			suppressed := l.rejections.Add(1) - 1
-			if l.logger != nil && suppressed%outerPreAuthRejectionSummaryInterval == 0 {
-				message := "outer pre-auth connection limit reached; rejecting excess connection"
-				if suppressed > 0 {
-					message = fmt.Sprintf("%s; suppressed=%d", message, suppressed)
-				}
-				l.logger.Warning(message)
-			}
+			l.recordRejection()
 			if closeErr != nil {
 				return nil, &outerPreAuthAcceptError{err: fmt.Errorf("closing excess connection: %w", closeErr)}
 			}
 		}
 	}
+}
+
+func (l *connectionBoundListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.rejectionMu.Lock()
+		l.closed = true
+		l.rejectionMu.Unlock()
+		l.closeErr = l.Listener.Close()
+		if l.logger != nil {
+			close(l.rejectionLogStop)
+			<-l.rejectionLogDone
+		}
+	})
+	return l.closeErr
+}
+
+func (l *connectionBoundListener) recordRejection() {
+	if l.logger == nil {
+		return
+	}
+	l.rejectionMu.Lock()
+	if !l.closed {
+		l.rejections++
+	}
+	l.rejectionMu.Unlock()
+	l.signalRejectionLogger()
+}
+
+func (l *connectionBoundListener) recordRejectionRecovery() {
+	if l.logger == nil {
+		return
+	}
+	l.rejectionMu.Lock()
+	if !l.closed {
+		burstRejections := l.rejections - l.recoveredRejections
+		if burstRejections > 0 {
+			l.recoveredRejections = l.rejections
+			l.recoveries++
+			suppressed := burstRejections - 1
+			if suppressed > 0 && suppressed%outerPreAuthRejectionSummaryInterval != 0 {
+				l.recoverySuppressed += suppressed
+			}
+		}
+	}
+	l.rejectionMu.Unlock()
+	l.signalRejectionLogger()
+}
+
+func (l *connectionBoundListener) signalRejectionLogger() {
+	if l.logger == nil {
+		return
+	}
+	select {
+	case l.rejectionLogWake <- struct{}{}:
+	default:
+	}
+}
+
+type outerPreAuthRejectionLogState struct {
+	burstStart         uint64
+	loggedInBurst      uint64
+	recoveries         uint64
+	recoverySuppressed uint64
+}
+
+func (l *connectionBoundListener) logRejections() {
+	defer close(l.rejectionLogDone)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			stdlog.Printf("outer pre-auth rejection logger stopped after panic: %v\n%s", recovered, debug.Stack())
+		}
+	}()
+	state := outerPreAuthRejectionLogState{}
+	for {
+		select {
+		case <-l.rejectionLogWake:
+			l.flushRejectionWarnings(&state)
+		case <-l.rejectionLogStop:
+			l.flushRejectionWarnings(&state)
+			return
+		}
+	}
+}
+
+func (l *connectionBoundListener) flushRejectionWarnings(state *outerPreAuthRejectionLogState) {
+	for {
+		l.rejectionMu.Lock()
+		rejections := l.rejections
+		recoveredRejections := l.recoveredRejections
+		recoveries := l.recoveries
+		recoverySuppressed := l.recoverySuppressed
+		l.rejectionMu.Unlock()
+
+		pendingRecoveries := recoveries - state.recoveries
+		if pendingRecoveries > 1 {
+			coalescedRejections := recoveredRejections - state.burstStart
+			coalescedSuppressed := recoverySuppressed - state.recoverySuppressed
+			message := fmt.Sprintf("outer pre-auth connection limit reached; coalesced recoveries=%d; rejected=%d", pendingRecoveries, coalescedRejections)
+			if coalescedSuppressed > 0 {
+				message = fmt.Sprintf("%s; recovery suppressed=%d", message, coalescedSuppressed)
+			}
+			l.logger.Warning(message)
+			state.burstStart = recoveredRejections
+			state.loggedInBurst = 0
+			state.recoveries = recoveries
+			state.recoverySuppressed = recoverySuppressed
+			continue
+		}
+
+		if pendingRecoveries == 1 {
+			burstRejections := recoveredRejections - state.burstStart
+			next := nextOuterPreAuthRejectionWarning(state.loggedInBurst)
+			if next <= burstRejections {
+				l.logger.Warning(outerPreAuthRejectionWarning(next - 1))
+				state.loggedInBurst = next
+				continue
+			}
+			suppressed := recoverySuppressed - state.recoverySuppressed
+			if suppressed > 0 {
+				l.logger.Warning(outerPreAuthRejectionWarning(suppressed))
+			}
+			state.burstStart = recoveredRejections
+			state.loggedInBurst = 0
+			state.recoveries = recoveries
+			state.recoverySuppressed = recoverySuppressed
+			continue
+		}
+
+		burstRejections := rejections - state.burstStart
+		next := nextOuterPreAuthRejectionWarning(state.loggedInBurst)
+		if next > burstRejections {
+			return
+		}
+		l.logger.Warning(outerPreAuthRejectionWarning(next - 1))
+		state.loggedInBurst = next
+	}
+}
+
+func nextOuterPreAuthRejectionWarning(logged uint64) uint64 {
+	if logged == 0 {
+		return 1
+	}
+	return logged + outerPreAuthRejectionSummaryInterval
+}
+
+func outerPreAuthRejectionWarning(suppressed uint64) string {
+	message := "outer pre-auth connection limit reached; rejecting excess connection"
+	if suppressed > 0 {
+		message = fmt.Sprintf("%s; suppressed=%d", message, suppressed)
+	}
+	return message
 }
 
 type connectionBoundConn struct {
