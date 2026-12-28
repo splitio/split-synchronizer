@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -186,8 +188,15 @@ func TestObservabilityRedisStateLeaseFromRealSupervisor(t *testing.T) {
 	assert.Contains(t, state, "healthy", "existing keys stay at the top level")
 	lease, ok := state["lease"].(map[string]interface{})
 	require.True(t, ok, "redisState.lease should be an object")
+	assert.Equal(t, "writer", state["role"])
+	assert.Nil(t, state["errorCode"])
+	assert.Equal(t, "unknown", state["maxmemoryPolicyState"])
 	assert.Equal(t, true, lease["holder"])
 	assert.Equal(t, float64(1), lease["fence"])
+	assert.Equal(t, float64(1), lease["term"])
+	assert.Nil(t, lease["lastRenewUnixMs"])
+	assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(h.sup.owner))), lease["ownerHash"])
+	assert.NotNil(t, lease["ownerObservedAtUnixMs"])
 	assert.NotContains(t, lease, "owner", "the owner id carries the host name and process id")
 	assert.NotContains(t, rec.Body.String(), h.sup.owner, "the owner id appears nowhere in the response")
 }

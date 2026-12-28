@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1065,6 +1067,11 @@ func TestRedisStateStatusWhileWaiting(t *testing.T) {
 	t.Cleanup(sup.Stop)
 	waitForCondition(t, "the role loop to report its state", func() bool { return sup.Status().LastError != "" })
 	assert.Equal(t, redisstate.Status{LastError: "not writer: waiting for first cloud sync"}, sup.Status())
+	snapshot := sup.Snapshot()
+	assert.Equal(t, redisRoleFault, snapshot.Role, "the startup availability fault survives the gate wait")
+	assert.Equal(t, redisErrUnavailable, snapshot.ErrorCode)
+	assert.Equal(t, "not-probed", snapshot.Status.MaxmemoryPolicyState)
+	assert.False(t, snapshot.Lease.Holder)
 	assert.Nil(t, sup.Writer())
 }
 
@@ -1250,3 +1257,12 @@ func TestStopRedisStateTimeoutWarnsAboutLease(t *testing.T) {
 type stopFunc func()
 
 func (f stopFunc) Stop() { f() }
+
+// Typed errors are matched structurally, without relying on the message text; plain-string errors still match by text.
+func TestIsRedisUnavailableMatchesTypedErrors(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ETIMEDOUT} {
+		wrapped := fmt.Errorf("redis: %w", &os.SyscallError{Syscall: "connect", Err: errno})
+		assert.True(t, isRedisUnavailable(wrapped), errno.Error())
+	}
+	assert.True(t, isRedisUnavailable(errors.New("dial: connection refused")), "a plain-string error is still matched by text")
+}

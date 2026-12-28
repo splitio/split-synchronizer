@@ -105,38 +105,53 @@ func productionWriterFactory(logger logging.LoggerInterface, config redisstate.C
 	}
 }
 
-// setNonWriter records why this proxy is not the writer. The line is logged once per state change (H-3).
-func (s *redisStateSupervisor) setNonWriter(reason string, mismatch bool) {
-	s.setNonWriterState(reason, mismatch, false, true, false)
+// setFault records why this proxy is not the writer. The line is logged once per state change (H-3).
+func (s *redisStateSupervisor) setFault(reason string, mismatch bool, code string) {
+	s.setNonWriterState(reason, mismatch, false, true, false, redisRoleFault, code)
 }
 
 // setStandby records an expected non-writer state: another proxy holds the lease.
 func (s *redisStateSupervisor) setStandby(reason string) {
-	s.setNonWriterState(reason, false, true, true, false)
+	s.setNonWriterState(reason, false, true, true, false, redisRoleStandby, "")
 }
 
 // setWaiting records the state before the first cloud sync. It keeps a startup Redis failure, since nothing has been
 // tried against Redis yet.
 func (s *redisStateSupervisor) setWaiting(reason string) {
-	s.setNonWriterState(reason, false, true, false, false)
+	s.setNonWriterState(reason, false, true, false, false, redisRoleWaiting, "")
 }
 
 // setNonWriterState publishes the state in one critical section. A real result (clearFault) also ends a startup
 // Redis failure, so a poll never sees the old fault gone and the new state not yet set.
-func (s *redisStateSupervisor) setNonWriterState(reason string, mismatch, standby, clearFault, stopped bool) {
+func (s *redisStateSupervisor) setNonWriterState(reason string, mismatch, standby, clearFault, stopped bool, role, code string) {
 	s.mtx.Lock()
 	changed := s.lastErr != reason || s.mismatch != mismatch
 	s.lastErr = reason
 	s.mismatch = mismatch
 	s.standby = standby
 	s.stopped = stopped
+	s.clearHeldLeaseLocked()
 	if clearFault {
 		s.startupFault = false
+	}
+	if clearFault || !s.startupFault {
+		s.role = role
+		s.errorCode = code
 	}
 	s.mtx.Unlock()
 	if changed {
 		s.logger.Info(fmt.Sprintf("redis state: %s", reason))
 	}
+}
+
+func (s *redisStateSupervisor) markStopped(code string) {
+	s.mtx.Lock()
+	s.clearHeldLeaseLocked()
+	s.role = redisRoleStopped
+	s.errorCode = code
+	s.stopped = true
+	s.standby = false
+	s.mtx.Unlock()
 }
 
 func (s *redisStateSupervisor) stopping() bool {
@@ -181,9 +196,10 @@ func (s *redisStateSupervisor) run() {
 			}
 			// No term is in progress and the loop is dead: no acquire will run, so this is a stopped writer, not a
 			// lease problem.
-			s.setNonWriterState(fmt.Sprintf("not writer: %s", reason), false, false, true, true)
+			s.setNonWriterState(fmt.Sprintf("not writer: %s", reason), false, false, true, true, redisRoleStopped, redisErrRoleLoopStopped)
 		}
 	}()
+	defer s.markStopped("")
 
 	s.setWaiting("not writer: waiting for first cloud sync")
 	select {
@@ -233,13 +249,25 @@ func (s *redisStateSupervisor) reportAcquireError(err error) {
 	case errors.Is(err, redisstate.ErrLeaseHeld):
 		s.setStandby("not writer")
 	case errors.Is(err, redisstate.ErrEnvironmentMismatch):
-		s.setNonWriter("not writer: refused: foreign fingerprint", true)
+		s.setFault("not writer: refused: foreign fingerprint", true, redisErrMismatch)
 	case errors.Is(err, redisstate.ErrLeaseReadOnly):
-		s.setNonWriter(fmt.Sprintf("not writer: configuration error: the Redis endpoint is a read only replica (READONLY), use the primary endpoint; trying again every %s", readOnlyAcquireInterval), false)
+		s.setFault(fmt.Sprintf("not writer: configuration error: the Redis endpoint is a read only replica (READONLY), use the primary endpoint; trying again every %s", readOnlyAcquireInterval), false, redisErrReadOnly)
+	case errors.Is(err, errWriterFactory):
+		s.setFault(fmt.Sprintf("not writer: %v", err), false, redisErrWriterStart)
+	case isRedisUnavailable(err):
+		s.setFault(fmt.Sprintf("not writer: %v", err), false, redisErrUnavailable)
 	default:
-		s.setNonWriter(fmt.Sprintf("not writer: %v", err), false)
+		s.setFault(fmt.Sprintf("not writer: %v", err), false, redisErrAcquire)
 	}
 }
+
+// detailedLeaseClient is the optional lease capability that also reports the owner seen in the same EVAL. A lease
+// client without it still works, but the observability payload then has no owner observation for a refused acquire.
+type detailedLeaseClient interface {
+	AcquireDetailed(context.Context, redisstate.Keys, string, string, time.Duration, bool, bool) (redisstate.AcquireResult, error)
+}
+
+var errWriterFactory = errors.New("redis writer factory failed")
 
 // term is one lease term: one lease token and one Writer.
 type term struct {
@@ -274,6 +302,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 	fingerprint := util.ConfigFingerprint(s.cfg.Apikey, s.cfg.FlagSpecVersion, s.cfg.FlagSetsFilter)
 
 	sent := s.deps.clock.Elapsed()
+	// The lease runs from when the request left, so take the wall clock before the call, not after the reply.
 	sentWall := s.deps.clock.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -284,7 +313,17 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 		case <-ctx.Done():
 		}
 	}()
-	token, err := s.deps.lease.Acquire(ctx, keys, s.owner, fingerprint, s.leaseTTL, s.newTerm, s.resetPending)
+	var token int64
+	if detailed, ok := s.deps.lease.(detailedLeaseClient); ok {
+		var result redisstate.AcquireResult
+		result, err = detailed.AcquireDetailed(ctx, keys, s.owner, fingerprint, s.leaseTTL, s.newTerm, s.resetPending)
+		token = result.Token
+		if result.Owner != "" {
+			s.observeOwner(result.Owner, s.deps.clock.Now())
+		}
+	} else {
+		token, err = s.deps.lease.Acquire(ctx, keys, s.owner, fingerprint, s.leaseTTL, s.newTerm, s.resetPending)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +336,7 @@ func (s *redisStateSupervisor) acquire() (*term, error) {
 	if err != nil {
 		s.releaseBestEffort(keys, token)
 		s.newTerm = true
-		return nil, fmt.Errorf("creating the redis state writer: %w", err)
+		return nil, fmt.Errorf("%w: creating the redis state writer: %w", errWriterFactory, err)
 	}
 	t := &term{token: token, sent: sent, keys: keys, w: w, moved: make(chan struct{}, 1), fenced: make(chan struct{}), done: make(chan struct{}), watchDone: make(chan struct{})}
 	t.deadline.Store(int64(sent + s.leaseTTL - s.leaseTTL/3))
@@ -361,7 +400,7 @@ func (s *redisStateSupervisor) watch(t *term) {
 			// publication may still enter Redis, but it cannot extend a lease deleted by this Release. Only the
 			// join with the worker (Abort) runs on its own goroutine, and the watcher waits for it after the
 			// Release; the role loop may reach stepDown much later.
-			s.publishWriterStopped(t, "lease deadline passed, writer aborted")
+			s.publishWriterStopped(t, "lease deadline passed, writer aborted", redisErrSelfFenced)
 			s.detach()
 			t.w.BeginAbort()
 			aborted := make(chan struct{})
@@ -381,7 +420,7 @@ func (s *redisStateSupervisor) watch(t *term) {
 // non-writer state and the lease info is dropped. It does not wait on anything, so it is safe before any cleanup.
 // The first call of a term sets the reason, the flags and the log line. A later call (the step down after the
 // self-fence, for example) only repeats the clearing, so the cause that stopped the writer first is kept.
-func (s *redisStateSupervisor) publishWriterStopped(t *term, reason string) {
+func (s *redisStateSupervisor) publishWriterStopped(t *term, reason, code string) {
 	mismatch := t.w.Status().EnvironmentMismatch
 	msg := fmt.Sprintf("not writer: %s", reason)
 	// One critical section: a start goroutine finishing its Reset (setActive) or a late renew (setLeaseUnlessFenced)
@@ -390,9 +429,17 @@ func (s *redisStateSupervisor) publishWriterStopped(t *term, reason string) {
 	first := !t.fencedNow.Load()
 	t.fencedNow.Store(true)
 	s.writer.Store(nil)
-	s.lease = redisstate.LeaseInfo{}
+	s.generation++
+	s.clearHeldLeaseLocked()
 	if first {
 		s.lastErr, s.mismatch, s.standby, s.stopped, s.startupFault = msg, mismatch, false, true, false
+		s.role = redisRoleFault
+		if code == redisErrSelfFenced {
+			s.role = redisRoleSelfFenced
+		} else if code == redisErrRoleLoopStopped {
+			s.role = redisRoleStopped
+		}
+		s.errorCode = code
 	}
 	s.mtx.Unlock()
 	if first {
@@ -482,7 +529,7 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 			s.shutdown(t, startRes, timer)
 			return false
 		case <-t.fenced:
-			s.stepDown(t, startRes, "self-fence: no successful renew before the deadline", false)
+			s.stepDown(t, startRes, "self-fence: no successful renew before the deadline", redisErrSelfFenced, false)
 			return false
 		case err := <-startRes:
 			startRes = nil
@@ -495,15 +542,16 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 				continue
 			}
 			if err != nil {
-				s.stepDown(t, nil, fmt.Sprintf("starting the writer: %v", err), true)
+				s.stepDown(t, nil, fmt.Sprintf("starting the writer: %v", err), redisErrWriterStart, true)
 				var initErr *common.InitializationError
 				return errors.As(err, &initErr)
 			}
 			t.started.Store(true)
+			s.markWriter(t)
 		case <-timerC:
-			skipped, reason := s.renewTickResult(t)
+			skipped, reason, code := s.renewTickResult(t)
 			if reason != "" {
-				s.stepDown(t, startRes, reason, true)
+				s.stepDown(t, startRes, reason, code, true)
 				return false
 			}
 			if skipped {
@@ -522,35 +570,35 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 
 // renewTick checks the Writer, then renews with one immediate retry and returns the step-down reason.
 func (s *redisStateSupervisor) renewTick(t *term) string {
-	_, reason := s.renewTickResult(t)
+	_, reason, _ := s.renewTickResult(t)
 	return reason
 }
 
-// renewTickResult also reports a skipped renewal so hold can disable only its local timer channel.
-func (s *redisStateSupervisor) renewTickResult(t *term) (skipped bool, reason string) {
+// renewTickResult also reports a skipped renewal and the observability error code.
+func (s *redisStateSupervisor) renewTickResult(t *term) (skipped bool, reason, code string) {
 	if t.started.Load() && t.w.Dead() {
-		return false, "the writer stopped (worker died, environment mismatch or fenced)"
+		return false, "the writer stopped (worker died, environment mismatch or fenced)", redisErrWriterStopped
 	}
 	lost, err := s.renewOnce(t)
 	if errors.Is(err, errRenewSkipped) {
-		return true, ""
+		return true, "", ""
 	}
 	if err == nil {
-		return false, ""
+		return false, "", ""
 	}
 	if lost {
-		return false, fmt.Sprintf("lease lost: %v", err)
+		return false, fmt.Sprintf("lease lost: %v", err), redisErrLeaseLost
 	}
 	s.logger.Warning(fmt.Sprintf("redis state: lease renew failed, retrying once: %v", err))
 	if lost, err = s.renewOnce(t); errors.Is(err, errRenewSkipped) {
-		return true, ""
+		return true, "", ""
 	} else if err != nil {
 		if lost {
-			return false, fmt.Sprintf("lease lost: %v", err)
+			return false, fmt.Sprintf("lease lost: %v", err), redisErrLeaseLost
 		}
-		return false, fmt.Sprintf("lease renew failed twice: %v", err)
+		return false, fmt.Sprintf("lease renew failed twice: %v", err), redisErrRenew
 	}
-	return false, ""
+	return false, "", ""
 }
 
 // startWriter runs the fenced Reset (once per process, D9), wires the facades and starts the Writer.
@@ -587,6 +635,8 @@ func (s *redisStateSupervisor) setActive(t *term) bool {
 	s.splits.WithRedisWriter(t.w)
 	s.rbs.WithRedisWriter(t.w)
 	s.segments.WithRedisWriter(t.w)
+	s.generation++
+	s.role = redisRoleStarting
 	s.lastErr = ""
 	s.mismatch = false
 	s.standby = false
@@ -597,13 +647,24 @@ func (s *redisStateSupervisor) setActive(t *term) bool {
 	return true
 }
 
+// markWriter promotes only a live, current term after Start has returned successfully.
+func (s *redisStateSupervisor) markWriter(t *term) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	if t.fencedNow.Load() {
+		return
+	}
+	s.role = redisRoleWriter
+	s.errorCode = ""
+}
+
 // stepDown ends the term: facades detached, Writer aborted without a drain, best-effort release, next acquire is a new term (F-1).
-func (s *redisStateSupervisor) stepDown(t *term, startRes <-chan error, reason string, abort bool) {
+func (s *redisStateSupervisor) stepDown(t *term, startRes <-chan error, reason, code string, abort bool) {
 	s.logger.Warning(fmt.Sprintf("redis state: stepping down: %s", reason))
 	s.detach()
 	// Publish the non-writer state and drop the lease info now, before the waits below, so a poll in between does not
 	// see a healthy standby or a lease this proxy has already given up.
-	s.publishWriterStopped(t, reason)
+	s.publishWriterStopped(t, reason, code)
 	if abort {
 		t.w.Abort()
 	}
@@ -624,7 +685,7 @@ func (s *redisStateSupervisor) stepDown(t *term, startRes <-chan error, reason s
 // aborted, best-effort release. The loop does not run again, so the proxy stays a non-writer.
 func (s *redisStateSupervisor) abandon(t *term, reason string) {
 	s.detach()
-	s.publishWriterStopped(t, reason)
+	s.publishWriterStopped(t, reason, redisErrRoleLoopStopped)
 	t.w.Abort()
 	if t.startDone != nil {
 		<-t.startDone

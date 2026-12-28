@@ -6,6 +6,7 @@ import "sync"
 // It carries counts and names of sources only, never keys or payloads.
 type BootReport struct {
 	Source              string `json:"source"`
+	BootMode            string `json:"bootMode"`
 	Reason              string `json:"reason"`
 	SkippedSegments     int    `json:"skippedSegments"`
 	Flags               int    `json:"flags"`

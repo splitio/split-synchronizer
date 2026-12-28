@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
@@ -113,11 +114,28 @@ type API struct {
 
 // Start the Proxy service endpoints
 func (s *API) Start() error {
-	if s.server.TLSConfig != nil {
-		return s.server.ListenAndServeTLS("", "") // cert & key set in TLSConfig option
+	listener, err := s.Bind()
+	if err != nil {
+		return err
 	}
-	return s.server.ListenAndServe()
+	return s.Serve(listener)
 }
+
+// Bind reserves the configured SDK address synchronously.
+func (s *API) Bind() (net.Listener, error) {
+	return net.Listen("tcp", s.server.Addr)
+}
+
+// Serve runs the configured SDK handler on an already bound listener.
+func (s *API) Serve(listener net.Listener) error {
+	if s.server.TLSConfig != nil {
+		return s.server.ServeTLS(listener, "", "") // cert & key set in TLSConfig option
+	}
+	return s.server.Serve(listener)
+}
+
+// Close releases the SDK listener and active connections owned by this server.
+func (s *API) Close() error { return s.server.Close() }
 
 // New instantiates a new Server
 func New(options *Options) *API {

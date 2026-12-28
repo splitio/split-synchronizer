@@ -15,6 +15,7 @@ import (
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
+	pstorage "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 )
 
@@ -216,6 +217,9 @@ func (healthStubMonitor) Stop()           {}
 type healthStubRedisState struct{}
 
 func (healthStubRedisState) Status() redisstate.Status { return redisstate.Status{Healthy: true} }
+func (healthStubRedisState) Snapshot() redisstate.StateSnapshot {
+	return redisstate.StateSnapshot{Status: redisstate.Status{Healthy: true}, Role: "writer"}
+}
 
 // healthStubBootReport is a BootReporter stub with a fixed boot report.
 type healthStubBootReport struct{}
@@ -224,9 +228,38 @@ func (healthStubBootReport) BootReport() redisstate.BootReport {
 	return redisstate.BootReport{Source: "redis", Reason: "stub"}
 }
 
+func TestProxyAdminHasUnauthenticatedProbes(t *testing.T) {
+	opts := newTestServerOptions(&warningRecorder{}, "u", "p")
+	opts.Proxy = true
+	opts.HcAppMonitor = healthStubMonitor{}
+	opts.Storages.LocalTelemetryStorage = pstorage.NewTimeslicedProxyEndpointTelemetry(pstorage.NewProxyTelemetryFacade(), 50, 5)
+	srv, err := NewServer(opts)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	for _, path := range []string{"/health/liveness", "/health/readiness"} {
+		resp := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, path, nil))
+		if resp.Code != http.StatusOK && resp.Code != http.StatusServiceUnavailable {
+			t.Errorf("GET %s = %d, want a proxy probe response", path, resp.Code)
+		}
+	}
+
+	opts = newTestServerOptions(&warningRecorder{}, "", "")
+	srv, err = NewServer(opts)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	resp := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/health/liveness", nil))
+	if resp.Code != http.StatusNotFound {
+		t.Errorf("split-sync must not expose proxy probes, got %d", resp.Code)
+	}
+}
+
 func TestAdminHealthBootReportGatedOnRedisState(t *testing.T) {
 	cases := map[string]struct {
-		redisState redisstate.StatusReporter
+		redisState redisstate.SnapshotReporter
 		wantRedis  bool
 	}{
 		"redis state disabled": {redisState: nil, wantRedis: false},

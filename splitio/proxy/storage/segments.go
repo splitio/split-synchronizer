@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -35,6 +36,11 @@ type ProxySegmentStorageImpl struct {
 	mysegments     optimized.MySegmentsCache
 	redis          atomic.Pointer[redisstate.SegmentWriter] // nil when the Redis state is disabled or not attached yet
 	tillCap        tillCaps
+	restoreCount   int
+	restoreSkips   int
+	// unknownCN holds the preloaded segments without keys. Bolt keeps change numbers on keys only, so theirs is unknown
+	// until one is stored again. Only the SyncStorage view reports it.
+	unknownCN sync.Map
 }
 
 // CapServedTill holds the till served by ChangesSince for the segment at its committed cursor cn until lifted.
@@ -62,15 +68,16 @@ func NewProxySegmentStorage(db persistent.DBWrapper, logger logging.LoggerInterf
 	cache := optimized.NewMySegmentsCache()
 	disk := persistent.NewSegmentChangesCollection(db, logger)
 	nameCountCache := observability.NewActiveSegmentTracker(100) // just a guess, we don't know the size yet
-	if restoreFromBackup {
-		populateCachesFromDisk(cache, nameCountCache, disk, logger)
-	}
-	return &ProxySegmentStorageImpl{
+	toReturn := &ProxySegmentStorageImpl{
 		db:             disk,
 		mysegments:     cache,
 		logger:         logger,
 		nameCountCache: nameCountCache,
 	}
+	if restoreFromBackup {
+		toReturn.restoreCount, toReturn.restoreSkips = populateCachesFromDisk(cache, nameCountCache, &toReturn.unknownCN, disk, logger)
+	}
+	return toReturn
 }
 
 // ChangesSince returns the `segmentChanges` like payload to from a certain CN to the last snapshot
@@ -138,7 +145,24 @@ func (s *ProxySegmentStorageImpl) ChangeNumber(segment string) (int64, error) {
 // SetChangeNumber method
 func (s *ProxySegmentStorageImpl) SetChangeNumber(segment string, changeNumber int64) error {
 	s.db.SetChangeNumber(segment, changeNumber)
+	s.unknownCN.Delete(segment)
 	return nil
+}
+
+// SyncStorage returns the view of this storage that the segment sync must use. Its ChangeNumber returns -1 for a
+// preloaded segment without keys, so the sync fetches it from the start: the updater drops an empty delta for any other
+// since and would never advance.
+func (s *ProxySegmentStorageImpl) SyncStorage() storage.SegmentStorage {
+	return segmentSyncStorage{s}
+}
+
+type segmentSyncStorage struct{ *ProxySegmentStorageImpl }
+
+func (s segmentSyncStorage) ChangeNumber(segment string) (int64, error) {
+	if _, unknown := s.unknownCN.Load(segment); unknown {
+		return -1, nil
+	}
+	return s.ProxySegmentStorageImpl.ChangeNumber(segment)
 }
 
 // Keys method
@@ -175,6 +199,9 @@ func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet
 	}
 	errCache := s.mysegments.Update(name, toAdd, toRemove)
 	errDB := s.db.Update(name, toAdd, toRemove, changeNumber)
+	if errDB == nil {
+		s.unknownCN.Delete(name)
+	}
 	// Equal change numbers: if two separate calls carry the same cn for one segment (not reachable in practice,
 	// the fetcher advances cn on every change), Bolt and mySegments keep the last arrival while Redis keeps the
 	// state it already holds.
@@ -248,24 +275,33 @@ func (s *ProxySegmentStorageImpl) NamesAndCount() map[string]int {
 	return s.nameCountCache.NamesAndCount()
 }
 
+// RestoreStats returns the successful and undecodable records seen by the one preload pass. Both are RestoreUnreadable
+// when the segment collection could not be read at all.
+func (s *ProxySegmentStorageImpl) RestoreStats() (count, skipped int) {
+	return s.restoreCount, s.restoreSkips
+}
+
 func populateCachesFromDisk(
 	dst optimized.MySegmentsCache,
 	names *observability.ActiveSegmentTracker,
+	unknownCN *sync.Map,
 	src *persistent.SegmentChangesCollectionImpl,
 	logger logging.LoggerInterface,
-) {
-	all, err := src.FetchAll()
+) (int, int) {
+	all, skipped, err := src.FetchAllWithStats()
 	if err != nil {
 		if err.Error() == persistent.ErrorBucketNotFound.Error() {
 			logger.Warning("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
-		} else {
-			logger.Error("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
+			return 0, 0
 		}
-
-		return
+		logger.Error("Segment cache could not be restored from disk; proceeding with an empty cache: ", err)
+		return RestoreUnreadable, RestoreUnreadable
 	}
 
 	for idx := range all {
+		if len(all[idx].Keys) == 0 {
+			unknownCN.Store(all[idx].Name, struct{}{})
+		}
 		s := set.NewSet()
 		count := 0
 		for _, k := range all[idx].Keys {
@@ -277,6 +313,7 @@ func populateCachesFromDisk(
 		dst.Update(all[idx].Name, s, set.NewSet())
 		names.Update(all[idx].Name, count, 0)
 	}
+	return len(all), skipped
 }
 
 // stringsFrom returns the string members of the set, skipping any non-string member

@@ -3,6 +3,8 @@ package proxy
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	pTasks "github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
@@ -67,6 +70,8 @@ type offlineBoot struct {
 	splitStorage     *storage.ProxySplitStorageImpl
 	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl
 	segmentStorage   *storage.ProxySegmentStorageImpl
+	restore          BootRestoreStats
+	state            *redisstate.BootState // redis source only; the boot report reads its skipped segments
 }
 
 // bootOffline picks the state an offline proxy serves. A usable snapshot file wins. With redis enabled an absent or
@@ -117,6 +122,7 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 
 	dbInstance, err := persistent.NewBoltWrapper(dbpath, nil)
 	if err != nil {
+		_ = os.Remove(dbpath)
 		return nil, common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 	}
 
@@ -171,6 +177,8 @@ func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offline
 		splitStorage:     splitStorage,
 		ruleBasedStorage: ruleBasedStorage,
 		segmentStorage:   segmentStorage,
+		restore:          boot.Restore,
+		state:            boot.State,
 	}, nil
 }
 
@@ -196,11 +204,30 @@ func warnOfflineLargeSegments(logger logging.LoggerInterface, names *set.ThreadU
 }
 
 func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
+	bootStart := time.Now()
+	if err := checkOfflineIdentity(cfg); err != nil {
+		return err
+	}
+	if err := validateOfflineRedisSettings(cfg); err != nil {
+		return err
+	}
+	bootAdminServer, err := startBootAdmin(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer bootAdminServer.stop()
 	boot, err := bootOffline(logger, cfg)
 	if err != nil {
 		return err
 	}
 	dbInstance := boot.dbInstance
+	// Released on every return, including after serving: a temporary database must not outlive the process, and the SDK
+	// server has stopped using it by the time start returns.
+	defer func() {
+		if err := dbInstance.Discard(); err != nil {
+			logger.Warning(fmt.Sprintf("error discarding the offline boot database: %v", err))
+		}
+	}()
 	splitStorage := boot.splitStorage
 	ruleBasedStorage := boot.ruleBasedStorage
 	segmentStorage := boot.segmentStorage
@@ -228,13 +255,18 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	servicesMonitor.Start()
 
 	drop := pTasks.NewNoopRecordingTask()
-	rtm := common.NewRuntime(false, idleSyncManager{}, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
+	rtm := common.NewRuntime(true, idleSyncManager{}, logger, "Split Proxy", nil, nil, appMonitor, servicesMonitor)
+	bootReport := &redisstate.BootReportHolder{}
+	report := newBootReport(BootDecision{Source: boot.source, State: boot.state, Reason: "valid offline state", Restore: boot.restore}, true, bootStart, splitStorage, ruleBasedStorage, segmentStorage)
+	report.BootMode = "offline"
+	bootReport.Set(report)
 	storages := adminCommon.Storages{
 		SplitStorage:             splitStorage,
 		SegmentStorage:           segmentStorage,
 		LocalTelemetryStorage:    localTelemetryStorage,
 		LargeSegmentStorage:      largeSegmentStorage,
 		RuleBasedSegmentsStorage: ruleBasedStorage,
+		BootReport:               bootReport,
 	}
 
 	cfgForAdmin := *cfg
@@ -262,6 +294,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		HcServicesMonitor: servicesMonitor,
 		FullConfig:        cfgForAdmin,
 		TLS:               adminTLSConfig,
+		ProbeReadiness:    bootAdminServer.health,
 		FlagSpecVersion:   cfg.FlagSpecVersion,
 		SnapshotFlagSpec:  boot.snapSpec,
 		FlagSetsFilter:    cfg.FlagSetsFilter,
@@ -270,8 +303,6 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
 	}
-	go adminServer.Start()
-
 	tlsConfig, err := util.TLSConfigForServer(&cfg.Server.TLS)
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error setting up proxy TLS config: %w", err), common.ExitTLSError)
@@ -305,9 +336,30 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		Overrides:                   flagOverrides,
 		OverridesStamp:              overridesStamp,
 	})
-	go proxyAPI.Start()
-
-	rtm.RegisterShutdownHandler()
-	rtm.Block()
-	return nil
+	sdkServeResult, err := serveProxySDK(proxyAPI, bootAdminServer.health, func() {
+		rtm.SetShutdownHook(bootAdminServer.health.stop)
+		rtm.RegisterShutdownHandler()
+		bootAdminServer.promote(adminServer.Handler())
+	})
+	if err != nil {
+		return err
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		rtm.Block()
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+		_ = proxyAPI.Close()
+		<-sdkServeResult
+		return nil
+	case serveErr := <-sdkServeResult:
+		bootAdminServer.health.stop()
+		rtm.Shutdown()
+		if serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
+			return common.NewInitError(errors.New("proxy SDK server stopped unexpectedly"), common.ExitTaskInitialization)
+		}
+		return serveErr
+	}
 }
