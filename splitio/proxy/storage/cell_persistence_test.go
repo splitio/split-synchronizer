@@ -133,49 +133,37 @@ func TestCellPersistenceIsolationAndAcknowledgment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot exact cell B BoltPath: %v", err)
 	}
-	snapshotA, err := snapshot.New(snapshot.Metadata{Version: 1, Storage: snapshot.StorageBoltDB}, rawA)
-	if err != nil {
-		t.Fatalf("construct cell A snapshot: %v", err)
-	}
-	encodedSnapshotA, err := snapshotA.Encode()
-	if err != nil {
-		t.Fatalf("encode cell A snapshot: %v", err)
-	}
-	if err = os.WriteFile(entryA.SnapshotPath(), encodedSnapshotA, 0o600); err != nil {
-		t.Fatalf("write exact cell A SnapshotPath: %v", err)
-	}
-	persistedSnapshotA, err := snapshot.DecodeFromFile(entryA.SnapshotPath())
-	if err != nil {
-		t.Fatalf("decode exact cell A SnapshotPath: %v", err)
-	}
-	persistedDataA, err := persistedSnapshotA.Data()
-	if err != nil {
-		t.Fatalf("restore cell A snapshot data: %v", err)
-	}
+	persistedDataA := roundTripSnapshot(t, "cell A", entryA.SnapshotPath(), rawA)
 	if !bytes.Equal(persistedDataA, rawA) || bytes.Equal(persistedDataA, rawB) {
 		t.Fatal("cell A SnapshotPath did not restore its own acknowledged data")
 	}
 
-	snapshotB, err := snapshot.New(snapshot.Metadata{Version: 1, Storage: snapshot.StorageBoltDB}, rawB)
-	if err != nil {
-		t.Fatalf("construct cell B snapshot: %v", err)
-	}
-	encodedSnapshotB, err := snapshotB.Encode()
-	if err != nil {
-		t.Fatalf("encode cell B snapshot: %v", err)
-	}
-	if err = os.WriteFile(entryB.SnapshotPath(), encodedSnapshotB, 0o600); err != nil {
-		t.Fatalf("write exact cell B SnapshotPath: %v", err)
-	}
-	persistedSnapshotB, err := snapshot.DecodeFromFile(entryB.SnapshotPath())
-	if err != nil {
-		t.Fatalf("decode exact cell B SnapshotPath: %v", err)
-	}
-	persistedDataB, err := persistedSnapshotB.Data()
-	if err != nil {
-		t.Fatalf("restore cell B snapshot data: %v", err)
-	}
+	persistedDataB := roundTripSnapshot(t, "cell B", entryB.SnapshotPath(), rawB)
 	if !bytes.Equal(persistedDataB, rawB) || bytes.Equal(persistedDataB, rawA) {
 		t.Fatal("cell B SnapshotPath did not restore its own acknowledged data")
 	}
+}
+
+func roundTripSnapshot(t *testing.T, cell, path string, raw []byte) []byte {
+	t.Helper()
+	snap, err := snapshot.New(snapshot.Metadata{Version: 1, Storage: snapshot.StorageBoltDB}, raw)
+	if err != nil {
+		t.Fatalf("construct %s snapshot: %v", cell, err)
+	}
+	encoded, err := snap.Encode()
+	if err != nil {
+		t.Fatalf("encode %s snapshot: %v", cell, err)
+	}
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatalf("write exact %s SnapshotPath: %v", cell, err)
+	}
+	persisted, err := snapshot.DecodeFromFile(path)
+	if err != nil {
+		t.Fatalf("decode exact %s SnapshotPath: %v", cell, err)
+	}
+	data, err := persisted.Data()
+	if err != nil {
+		t.Fatalf("restore %s snapshot data: %v", cell, err)
+	}
+	return data
 }

@@ -60,6 +60,13 @@ func checkGenerationRepeatedCloseReturns(t *testing.T, name string, closeFn func
 }
 
 func testGenerationSpec(number int64, stores map[string]*GenerationStore) GenerationSpec {
+	if len(stores) == 0 {
+		stores = map[string]*GenerationStore{"flags": NewGenerationStore("shared-flags", nil)}
+	}
+	expectedStores := make([]string, 0, len(stores))
+	for name := range stores {
+		expectedStores = append(expectedStores, name)
+	}
 	return GenerationSpec{
 		Identity: GenerationIdentity{
 			CellReference: "cell-a",
@@ -67,7 +74,9 @@ func testGenerationSpec(number int64, stores map[string]*GenerationStore) Genera
 			Number:        number,
 		},
 		Stores:          stores,
+		ExpectedStores:  expectedStores,
 		Cursors:         map[string]int64{"flags": number * 10},
+		ExpectedCursors: []string{"flags"},
 		HistoryFloor:    number * 2,
 		FlagSpecVersion: "1.1",
 		FlagSets:        []string{fmt.Sprintf("set-%d", number)},
@@ -697,6 +706,81 @@ func TestGenerationPinPublishRetire(t *testing.T) {
 	})
 }
 
+func TestGenerationRejectsIncompleteConfiguredScope(t *testing.T) {
+	tests := []struct {
+		name      string
+		mutate    func(*GenerationSpec)
+		wantError string
+	}{
+		{name: "nil stores", mutate: func(spec *GenerationSpec) { spec.Stores = nil }, wantError: "generation: at least one store and cursor is required"},
+		{name: "empty stores", mutate: func(spec *GenerationSpec) { spec.Stores = map[string]*GenerationStore{} }, wantError: "generation: at least one store and cursor is required"},
+		{name: "nil cursors", mutate: func(spec *GenerationSpec) { spec.Cursors = nil }, wantError: "generation: at least one store and cursor is required"},
+		{name: "empty cursors", mutate: func(spec *GenerationSpec) { spec.Cursors = map[string]int64{} }, wantError: "generation: at least one store and cursor is required"},
+		{name: "missing expected stores", mutate: func(spec *GenerationSpec) { spec.ExpectedStores = nil }, wantError: "generation: expected store and cursor scopes are required"},
+		{name: "missing expected cursors", mutate: func(spec *GenerationSpec) { spec.ExpectedCursors = nil }, wantError: "generation: expected store and cursor scopes are required"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			generations := NewGenerationSet()
+			candidate, err := generations.TryStartCandidate()
+			if err != nil {
+				t.Fatalf("TryStartCandidate: %v", err)
+			}
+			spec := testGenerationSpec(1, nil)
+			test.mutate(&spec)
+			if err := candidate.Publish(spec); err == nil || err.Error() != test.wantError {
+				t.Fatalf("Publish error = %v, want %q", err, test.wantError)
+			}
+			probe, err := generations.TryStartCandidate()
+			if err != nil {
+				t.Fatalf("candidate was not released after scope rejection: %v", err)
+			}
+			probe.Abort()
+			if _, err := generations.Pin(); !errors.Is(err, ErrGenerationUnavailable) {
+				t.Fatalf("Pin error = %v, want ErrGenerationUnavailable", err)
+			}
+			if err := generations.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}
+
+func TestGenerationPublishesChangedCompleteScope(t *testing.T) {
+	generations := NewGenerationSet()
+	shared, sharedCloses := newTestGenerationStore("shared-flags")
+	publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{"flags": shared}))
+	segments, segmentsCloses := newTestGenerationStore("segments-2")
+	spec := testGenerationSpec(2, map[string]*GenerationStore{"flags": shared, "segments": segments})
+	spec.Cursors["segments"] = 200
+	spec.ExpectedCursors = []string{"flags", "segments"}
+	publishTestGeneration(t, generations, spec)
+
+	pin, err := generations.Pin()
+	if err != nil {
+		t.Fatalf("Pin: %v", err)
+	}
+	snapshot, err := pin.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snapshot.Stores) != 2 || snapshot.Stores["flags"] != "shared-flags" || snapshot.Stores["segments"] != "segments-2" {
+		t.Fatalf("changed complete stores = %+v", snapshot.Stores)
+	}
+	if len(snapshot.Cursors) != 2 || snapshot.Cursors["flags"] != 20 || snapshot.Cursors["segments"] != 200 {
+		t.Fatalf("changed complete cursors = %+v", snapshot.Cursors)
+	}
+	if err := pin.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if err := generations.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if sharedCloses.Load() != 1 || segmentsCloses.Load() != 1 {
+		t.Fatalf("changed-scope closes: shared=%d segments=%d, want 1 and 1", sharedCloses.Load(), segmentsCloses.Load())
+	}
+}
+
 func TestGenerationCandidateConstructionFailureStoreOwnership(t *testing.T) {
 	t.Run("validation_preserves_live_and_deduplicates", func(t *testing.T) {
 		generations := NewGenerationSet()
@@ -762,6 +846,14 @@ func TestGenerationCandidateConstructionFailureStoreOwnership(t *testing.T) {
 			{name: "invalid history floor", mutate: func(spec *GenerationSpec) { spec.HistoryFloor = -2 }, wantError: "generation: generation must not be negative and history floor must not be less than -1"},
 			{name: "empty store key", mutate: func(spec *GenerationSpec) { spec.Stores[""] = spec.Stores["fresh"] }, wantError: `generation: store "" is incomplete`},
 			{name: "nil store", mutate: func(spec *GenerationSpec) { spec.Stores["nil"] = nil }, wantError: `generation: store "nil" is incomplete`},
+			{name: "nil cursors", mutate: func(spec *GenerationSpec) { spec.Cursors = nil }, wantError: "generation: at least one store and cursor is required"},
+			{name: "empty cursors", mutate: func(spec *GenerationSpec) { spec.Cursors = map[string]int64{} }, wantError: "generation: at least one store and cursor is required"},
+			{name: "missing expected store scope", mutate: func(spec *GenerationSpec) { spec.ExpectedStores = nil }, wantError: "generation: expected store and cursor scopes are required"},
+			{name: "missing expected cursor scope", mutate: func(spec *GenerationSpec) { spec.ExpectedCursors = nil }, wantError: "generation: expected store and cursor scopes are required"},
+			{name: "missing expected store", mutate: func(spec *GenerationSpec) { spec.ExpectedStores = append(spec.ExpectedStores, "missing") }, wantError: "generation: stores do not match the expected scope"},
+			{name: "extra store", mutate: func(spec *GenerationSpec) { spec.Stores["extra"] = spec.Stores["fresh"] }, wantError: "generation: stores do not match the expected scope"},
+			{name: "missing expected cursor", mutate: func(spec *GenerationSpec) { spec.ExpectedCursors = append(spec.ExpectedCursors, "segments") }, wantError: "generation: cursors do not match the expected scope"},
+			{name: "extra cursor", mutate: func(spec *GenerationSpec) { spec.Cursors["segments"] = 20 }, wantError: "generation: cursors do not match the expected scope"},
 		}
 		for _, test := range tests {
 			t.Run(test.name, func(t *testing.T) {

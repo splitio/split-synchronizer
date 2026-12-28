@@ -81,8 +81,10 @@ func TestCellRegistryRejectsInvalidSetsBeforeConstruction(t *testing.T) {
 			if registry != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("NewCellRegistry = %v, %v; want error containing %q", registry, err, tc.want)
 			}
-			if strings.Contains(err.Error(), "upstream-a") {
-				t.Fatalf("error leaks an upstream key: %v", err)
+			for _, cell := range tc.cells {
+				if cell.UpstreamAPIKey != "" && strings.Contains(err.Error(), cell.UpstreamAPIKey) {
+					t.Fatalf("error leaks an upstream key: %v", err)
+				}
 			}
 		})
 	}

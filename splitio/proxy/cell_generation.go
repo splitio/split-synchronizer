@@ -3,7 +3,9 @@ package proxy
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sync"
 )
 
@@ -46,8 +48,12 @@ type GenerationSpec struct {
 	Identity GenerationIdentity
 	// Stores contains every configured immutable store by exact store key.
 	Stores map[string]*GenerationStore
+	// ExpectedStores is the independent configured store-key scope for this candidate.
+	ExpectedStores []string
 	// Cursors contains the complete upper cursor for every configured scope.
 	Cursors map[string]int64
+	// ExpectedCursors is the independent configured cursor-key scope for this candidate.
+	ExpectedCursors []string
 	// HistoryFloor is the oldest cursor retained by the candidate history.
 	// -1 means no history is retained.
 	HistoryFloor int64
@@ -140,6 +146,18 @@ func (s *GenerationStore) release() error {
 	return err
 }
 
+// closeIfUnheld closes the store when cleanup is its last holder and preserves
+// stores held by a live generation. Terminal-close synchronization stays in release.
+func (s *GenerationStore) closeIfUnheld() error {
+	if err := s.retain(); err != nil {
+		if errors.Is(err, ErrGenerationRetired) {
+			return nil
+		}
+		return err
+	}
+	return s.release()
+}
+
 type generation struct {
 	identity        GenerationIdentity
 	stores          map[string]*GenerationStore
@@ -168,6 +186,28 @@ func nilGenerationStoreValue(value any) bool {
 	}
 }
 
+func validateGenerationScope(spec GenerationSpec) error {
+	if len(spec.Stores) == 0 || len(spec.Cursors) == 0 {
+		return errors.New("generation: at least one store and cursor is required")
+	}
+	if len(spec.ExpectedStores) == 0 || len(spec.ExpectedCursors) == 0 {
+		return errors.New("generation: expected store and cursor scopes are required")
+	}
+	actualStores := slices.Sorted(maps.Keys(spec.Stores))
+	expectedStores := slices.Clone(spec.ExpectedStores)
+	slices.Sort(expectedStores)
+	if !slices.Equal(actualStores, expectedStores) {
+		return errors.New("generation: stores do not match the expected scope")
+	}
+	actualCursors := slices.Sorted(maps.Keys(spec.Cursors))
+	expectedCursors := slices.Clone(spec.ExpectedCursors)
+	slices.Sort(expectedCursors)
+	if !slices.Equal(actualCursors, expectedCursors) {
+		return errors.New("generation: cursors do not match the expected scope")
+	}
+	return nil
+}
+
 func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 	retained := make([]*GenerationStore, 0, len(spec.Stores))
 	defer func() {
@@ -181,7 +221,7 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 			}
 		}
 		visited := make(map[*GenerationStore]struct{}, len(spec.Stores))
-		for name, store := range spec.Stores {
+		for _, store := range spec.Stores {
 			if store == nil {
 				continue
 			}
@@ -189,14 +229,10 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 				continue
 			}
 			visited[store] = struct{}{}
-			if retainErr := store.retain(); retainErr != nil {
-				if !errors.Is(retainErr, ErrGenerationRetired) {
-					cleanupErrs = append(cleanupErrs, fmt.Errorf("generation: retain store %q during cleanup: %w", name, retainErr))
-				}
-				continue
-			}
-			if releaseErr := store.release(); releaseErr != nil {
-				cleanupErrs = append(cleanupErrs, releaseErr)
+			// Failed publication consumes otherwise-unheld candidate stores while
+			// preserving stores shared with a live generation.
+			if closeErr := store.closeIfUnheld(); closeErr != nil {
+				cleanupErrs = append(cleanupErrs, closeErr)
 			}
 		}
 		if cleanupErr := errors.Join(cleanupErrs...); cleanupErr != nil {
@@ -212,6 +248,14 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 	if spec.FlagSpecVersion == "" {
 		return nil, errors.New("generation: flag spec version is required")
 	}
+	for name, store := range spec.Stores {
+		if name == "" || store == nil || nilGenerationStoreValue(store.value) {
+			return nil, fmt.Errorf("generation: store %q is incomplete", name)
+		}
+	}
+	if err := validateGenerationScope(spec); err != nil {
+		return nil, err
+	}
 	g := &generation{
 		identity:        spec.Identity,
 		stores:          make(map[string]*GenerationStore, len(spec.Stores)),
@@ -219,11 +263,6 @@ func newGeneration(spec GenerationSpec) (_ *generation, err error) {
 		historyFloor:    spec.HistoryFloor,
 		flagSpecVersion: spec.FlagSpecVersion,
 		flagSets:        append([]string(nil), spec.FlagSets...),
-	}
-	for name, store := range spec.Stores {
-		if name == "" || store == nil || nilGenerationStoreValue(store.value) {
-			return nil, fmt.Errorf("generation: store %q is incomplete", name)
-		}
 	}
 	for name, store := range spec.Stores {
 		if err := store.retain(); err != nil {
