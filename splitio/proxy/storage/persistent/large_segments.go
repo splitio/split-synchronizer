@@ -497,12 +497,34 @@ func (s *LargeSegmentsStorage) replaceAll(entities []LargeSegmentEntity, cursors
 func (s *LargeSegmentsStorage) ReconcileDurableState() error {
 	s.writeMutex.Lock()
 	defer s.writeMutex.Unlock()
+	entityCursors := make(map[string]int64)
 	state, err := readLargeSegmentDurableStateWithEntityVisitor(s.db, func(name string, encoded []byte) error {
-		_, err := decodeLargeSegmentEntity(name, encoded)
-		return err
+		entity, err := decodeLargeSegmentEntity(name, encoded)
+		if err != nil {
+			return err
+		}
+		entityCursors[name] = entity.ChangeNumber()
+		return nil
 	}, s.beforeRead)
 	if err != nil {
 		return err
+	}
+	for name, definitionCursor := range entityCursors {
+		cursor, ok := state.cursors[name]
+		if !ok {
+			return fmt.Errorf("reconciling large segment %q: durable cursor is missing", name)
+		}
+		if cursor < -1 {
+			return fmt.Errorf("reconciling large segment %q: durable cursor %d is below -1", name, cursor)
+		}
+		if cursor < definitionCursor {
+			return fmt.Errorf("reconciling large segment %q: effective cursor %d is behind definition cursor %d", name, cursor, definitionCursor)
+		}
+	}
+	for name := range state.cursors {
+		if _, ok := entityCursors[name]; !ok {
+			return fmt.Errorf("reconciling large segment %q: durable entity is missing", name)
+		}
 	}
 	s.replaceCursors(state.cursors)
 	s.uncertain = false
