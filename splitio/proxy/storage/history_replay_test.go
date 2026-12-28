@@ -6,7 +6,6 @@ import (
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/flagsets"
-	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -133,48 +132,48 @@ func TestHistoryTombstoneAndRollbackReplay(t *testing.T) {
 		require.NoError(t, db.Discard())
 	})
 
-	t.Run("large member removal requires an explicit rebuild after reopen", func(t *testing.T) {
+	t.Run("large member removal and cursor survive durable reopen", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "large.db")
 		db, err := persistent.NewBoltWrapper(path, nil)
 		require.NoError(t, err)
-		large := inmemory.NewLargeSegmentsStorage()
-		large.Update("large", []string{"key-a", "key-b"}, 30)
-		large.Update("large", []string{"key-b"}, 31)
-		removed, err := large.IsInLargeSegment("large", "key-a")
+		large, err := persistent.NewLargeSegmentsStorage(db)
 		require.NoError(t, err)
-		assert.False(t, removed)
-		retained, err := large.IsInLargeSegment("large", "key-b")
-		require.NoError(t, err)
-		assert.True(t, retained)
-		assert.Equal(t, int64(31), large.ChangeNumber("large"))
-		require.NoError(t, db.Discard())
-
-		db, err = persistent.NewBoltWrapper(path, nil)
-		require.NoError(t, err)
-		rebuilt := inmemory.NewLargeSegmentsStorage()
-		present, err := rebuilt.IsInLargeSegment("large", "key-a")
-		require.Error(t, err, "an empty rebuilt cache must report a reset, not acknowledge durable membership")
-		assert.False(t, present)
-		assert.Equal(t, int64(-1), rebuilt.ChangeNumber("large"))
+		entity := func(changeNumber int64, keys ...string) persistent.LargeSegmentEntity {
+			definition := dtos.LargeSegmentRFDResponseDTO{
+				Name:             "large",
+				NotificationType: "LS_NEW_DEFINITION",
+				SpecVersion:      "1.0",
+				ChangeNumber:     changeNumber,
+				RFD: &dtos.RFD{
+					Data:   dtos.Data{Format: 1, TotalKeys: int64(len(keys)), FileSize: 128, ExpiresAt: 9999999999999},
+					Params: dtos.Params{Method: "GET", URL: "https://download.test/large.csv"},
+				},
+			}
+			result, err := persistent.NewLargeSegmentEntity(definition, dtos.LargeSegment{Name: "large", Keys: keys, ChangeNumber: changeNumber})
+			require.NoError(t, err)
+			return result
+		}
+		require.NoError(t, large.ReplaceAllWithCursors([]persistent.LargeSegmentEntity{entity(30, "key-a", "key-b")}, map[string]int64{"large": 30}))
+		require.NoError(t, large.ReplaceAllWithCursors([]persistent.LargeSegmentEntity{entity(31, "key-b")}, map[string]int64{"large": 31}))
 
 		previous := testGenerationManifest()
 		require.NoError(t, db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, previous) }))
 		withLargeCursor := previous
 		withLargeCursor.Cursors.LargeSegments = map[string]int64{"large": 31}
-		err = db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, withLargeCursor) })
-		require.NoError(t, err)
-		durable, err := ReadGenerationManifest(db)
-		require.NoError(t, err)
-		assert.Equal(t, withLargeCursor, durable, "the large segment cursor must survive with the durable identity")
+		require.NoError(t, db.Update(func(tx *bolt.Tx) error { return WriteGenerationManifest(tx, withLargeCursor) }))
+		require.NoError(t, db.Discard())
 
-		rebuilt.Update("large", []string{"key-b"}, 32)
-		removed, err = rebuilt.IsInLargeSegment("large", "key-a")
+		db, err = persistent.NewBoltWrapper(path, nil)
 		require.NoError(t, err)
-		assert.False(t, removed)
-		retained, err = rebuilt.IsInLargeSegment("large", "key-b")
+		large, err = persistent.NewLargeSegmentsStorage(db)
 		require.NoError(t, err)
-		assert.True(t, retained)
-		assert.Equal(t, int64(32), rebuilt.ChangeNumber("large"))
+		durableEntity, err := large.Fetch("large")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"key-b"}, durableEntity.Keys())
+		assert.Equal(t, int64(31), large.ChangeNumber("large"))
+		durableManifest, err := ReadGenerationManifest(db)
+		require.NoError(t, err)
+		assert.Equal(t, withLargeCursor, durableManifest)
 		require.NoError(t, db.Discard())
 	})
 

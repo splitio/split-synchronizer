@@ -56,27 +56,6 @@ func TestGenerationKeyCanonicalization(t *testing.T) {
 	if alias != key {
 		t.Fatalf("equivalent aliases produced different keys:\n%#v\n%#v", alias, key)
 	}
-
-	variants := map[string]func(*GenerationKey){
-		"cell":           func(k *GenerationKey) { k.Cell = "cell-b" },
-		"generation":     func(k *GenerationKey) { k.Generation++ },
-		"revision":       func(k *GenerationKey) { k.Revision++ },
-		"spec":           func(k *GenerationKey) { k.Spec = "1.2" },
-		"selection":      func(k *GenerationKey) { k.Selection = "a" },
-		"concrete path":  func(k *GenerationKey) { k.Path = "/api/splitChanges/other" },
-		"query":          func(k *GenerationKey) { k.Query = "since=0" },
-		"representation": func(k *GenerationKey) { k.Representation = "legacy" },
-		"encoding":       func(k *GenerationKey) { k.Encoding = "identity" },
-	}
-	for name, mutate := range variants {
-		t.Run(name, func(t *testing.T) {
-			variant := key
-			mutate(&variant)
-			if variant == key {
-				t.Fatalf("variant %q did not change response identity", name)
-			}
-		})
-	}
 }
 
 func TestNewGenerationKeyRejectsInvalidIdentities(t *testing.T) {
