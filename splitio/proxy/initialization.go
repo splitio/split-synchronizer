@@ -256,6 +256,11 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err := applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage); err != nil {
 		return err
 	}
+	if cfg.Storage.Persistent.Filename != "" {
+		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
+			return common.NewInitError(fmt.Errorf("moving boot database to configured persistent file %q: %w", cfg.Storage.Persistent.Filename, err), common.ExitErrorDB)
+		}
+	}
 	if afterRestoreHook != nil {
 		afterRestoreHook(splitStorage)
 	}

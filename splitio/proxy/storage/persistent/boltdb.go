@@ -5,6 +5,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -56,6 +57,101 @@ func (b *BoltDBWrapper) Discard() error {
 		return errors.Join(closeErr, fmt.Errorf("error removing db file: %w", err))
 	}
 	return closeErr
+}
+
+// MoveTo atomically replaces path with the current database and reopens it there.
+// It must be called before concurrent use. A zero-length existing file is an empty placeholder, so it is replaced
+// without Bolt validation. Discard closes the moved file without removing it.
+func (b *BoltDBWrapper) MoveTo(path string) error {
+	info, err := os.Stat(path)
+	switch {
+	case err == nil:
+		if info.IsDir() {
+			return fmt.Errorf("persistent database destination %q is a directory", path)
+		}
+		if info.Size() > 0 {
+			existing, openErr := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+			if openErr != nil {
+				return fmt.Errorf("validating persistent database destination %q: %w", path, openErr)
+			}
+			if closeErr := existing.Close(); closeErr != nil {
+				return fmt.Errorf("closing persistent database destination %q after validation: %w", path, closeErr)
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("checking persistent database destination %q: %w", path, err)
+	}
+
+	if err := b.wrapped.Close(); err != nil {
+		return fmt.Errorf("closing temporary boot database: %w", err)
+	}
+	sourcePath := b.path
+	tmpPath, err := copyBoltFile(sourcePath, path)
+	if err != nil {
+		return err
+	}
+	if err := renameBoltFile(tmpPath, path); err != nil {
+		removeErr := os.Remove(tmpPath)
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+		return fmt.Errorf("replacing persistent database destination %q: %w", path, err)
+	}
+
+	reopened, err := bolt.Open(path, 0o600, &bolt.Options{NoSync: true})
+	if err != nil {
+		return fmt.Errorf("reopening persistent database %q: %w", path, err)
+	}
+	b.wrapped = reopened
+	b.path = path
+	b.temp = false
+	if err := os.Remove(sourcePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing temporary boot database %q: %w", sourcePath, err)
+	}
+	return nil
+}
+
+var openBoltSource = func(sourcePath string) (io.ReadCloser, error) {
+	// #nosec G304 -- sourcePath is the wrapper-owned Bolt path, not an unrelated user-supplied read target.
+	return os.Open(sourcePath)
+}
+
+var renameBoltFile = os.Rename
+
+func copyBoltFile(sourcePath, destinationPath string) (tmpPath string, err error) {
+	source, err := openBoltSource(sourcePath)
+	if err != nil {
+		return "", fmt.Errorf("opening temporary boot database %q: %w", sourcePath, err)
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(destinationPath), "."+filepath.Base(destinationPath)+".tmp-*")
+	if err != nil {
+		if closeErr := source.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		return "", fmt.Errorf("creating persistent database temporary file beside %q: %w", destinationPath, err)
+	}
+	tmpPath = tmp.Name()
+	defer func() {
+		if tmp != nil {
+			err = errors.Join(err, tmp.Close())
+		}
+		if err != nil {
+			if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
+	// Close the source before the cleanup defer decides whether the temporary file must be removed.
+	defer func() { err = errors.Join(err, source.Close()) }()
+	if _, err = io.Copy(tmp, source); err != nil {
+		return tmpPath, fmt.Errorf("copying temporary boot database beside %q: %w", destinationPath, err)
+	}
+	if err = tmp.Close(); err != nil {
+		return tmpPath, fmt.Errorf("closing persistent database temporary file beside %q: %w", destinationPath, err)
+	}
+	tmp = nil
+	return tmpPath, nil
 }
 
 // Update executes a RW function within a transaction
