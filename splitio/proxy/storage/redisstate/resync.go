@@ -493,10 +493,14 @@ func (w *Writer) purge() error {
 }
 
 // startupPurge is the expiry pass at writer start and every purgeInterval: meta gives the fingerprint check, then purge.
-// A purge that fails is logged and reruns at the next purge or start. It returns errStopped so the worker exits.
+// A purge that fails is logged and reruns at the next purge or start. A transient drop also requests a resync so the
+// writer can clear degradation after Redis recovers. It returns errStopped so the worker exits.
 func (w *Writer) startupPurge() error {
 	fields, err := w.readMeta()
 	if err != nil {
+		if errors.Is(err, errDropped) {
+			w.RequestResync()
+		}
 		// READONLY is already logged by enterReadOnly, as in the purge branch below
 		if !errors.Is(err, errReadOnly) {
 			w.logger.Error(fmt.Sprintf("redis state: reading meta for the expiry purge failed, it reruns at the next purge or start: %v", err))
@@ -508,6 +512,9 @@ func (w *Writer) startupPurge() error {
 		return ErrEnvironmentMismatch
 	}
 	err = w.purge()
+	if errors.Is(err, errDropped) {
+		w.RequestResync()
+	}
 	switch {
 	case errors.Is(err, errStopped):
 		w.logger.Info("redis state: expiry purge cut short by Stop, it reruns at the next purge or start")

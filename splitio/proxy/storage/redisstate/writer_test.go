@@ -4382,6 +4382,38 @@ func TestStartupPurgeLogsFailureAndReturnsNil(t *testing.T) {
 	assert.GreaterOrEqual(t, e.log.errorCount(), 1)
 }
 
+func TestStartupPurgeDropRequestsResync(t *testing.T) {
+	tests := []struct {
+		name string
+		arm  func(*wtClient)
+	}{
+		{"meta_read", func(c *wtClient) {
+			c.metaErr = &net.OpError{Op: "read", Err: errors.New("i/o timeout")}
+		}},
+		{"purge_script", func(c *wtClient) {
+			c.purgeFail = func(int, wtCall) error {
+				return &net.OpError{Op: "read", Err: errors.New("i/o timeout")}
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newWtEnv(t, wtOptions())
+			// Start(source) enables this contract; call startupPurge directly without starting a worker.
+			e.w.canResync = true
+			e.client.meta = map[string]string{}
+			tt.arm(e.client)
+
+			require.NoError(t, e.w.startupPurge())
+			assert.False(t, e.w.Status().Healthy)
+			e.w.mtx.Lock()
+			scheduled := e.w.needResync
+			e.w.mtx.Unlock()
+			assert.True(t, scheduled, "a dropped purge must schedule the resync that clears degradation")
+		})
+	}
+}
+
 func TestStartupPurgeLogsPurgeInvalidTargetAndMember(t *testing.T) {
 	e := newWtEnv(t, wtOptions())
 	e.client.meta = map[string]string{}
@@ -4902,6 +4934,21 @@ func ftSeg(name string, from, to int, cn int64) SegmentState {
 	return SegmentState{Name: name, Active: a, Removed: map[string]int64{}, ChangeNumber: cn}
 }
 
+// ftPurgeObserver signals after the two purge-count reads for the empty flag and RBS indexes in the pause test.
+type ftPurgeObserver struct {
+	Client
+	reads atomic.Int32
+	done  chan struct{}
+}
+
+func (o *ftPurgeObserver) Get(key string) (string, error) {
+	value, err := o.Client.Get(key)
+	if o.reads.Add(1) == 2 {
+		close(o.done)
+	}
+	return value, err
+}
+
 func ftOpts() Options {
 	o := DefaultOptions()
 	o.BackoffMaxWait = 200 * time.Millisecond
@@ -4953,6 +5000,8 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 	srv := ftStartRedis(t)
 	log := &wtLogger{}
 	w, _, _ := ftWriter(t, srv, "ftpause", ftOpts(), log)
+	purgeObserver := &ftPurgeObserver{Client: w.client, done: make(chan struct{})}
+	w.client = purgeObserver
 
 	const segCount, keysPer = 5, 3000
 	src := &ftSource{flagsCn: 1}
@@ -4967,6 +5016,11 @@ func TestWriterClientPauseDropsThenRecovers(t *testing.T) {
 		s := w.Status()
 		return src.passes.Load() >= 1 && s.Healthy && s.PendingChanges == 0
 	})
+	select {
+	case <-purgeObserver.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup purge did not complete")
+	}
 	require.Zero(t, w.Status().DroppedChanges)
 	baseErrors := len(log.ftErrors())
 
