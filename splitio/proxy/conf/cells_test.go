@@ -13,7 +13,8 @@ import (
 
 func validMultiEnvironmentMain() Main {
 	config := Main{FlagSpecVersion: "1.3", MultiEnvironment: MultiEnvironment{
-		Enabled: true,
+		Enabled:      true,
+		MaxCellCount: 5,
 		Cells: []CellConfig{
 			{Reference: "cell-a", EnvironmentID: "environment-a", UpstreamAPIKey: "upstream-a", BoltPath: "cell-a.db"},
 			{Reference: "cell-b", EnvironmentID: "environment-b", UpstreamAPIKey: "upstream-b", BoltPath: "cell-b.db"},
@@ -515,22 +516,68 @@ func TestMultiEnvironmentConfigCellIdentityAndSelectionValidation(t *testing.T) 
 	}
 }
 
-func TestMultiEnvironmentConfigMaximumFiveCells(t *testing.T) {
-	config := validMultiEnvironmentMain()
-	config.MultiEnvironment.Cells = nil
-	for i := 0; i < 6; i++ {
-		config.MultiEnvironment.Cells = append(config.MultiEnvironment.Cells, CellConfig{
-			Reference: "cell-" + string(rune('a'+i)), EnvironmentID: "environment-" + string(rune('a'+i)),
-			UpstreamAPIKey: "upstream-" + string(rune('a'+i)), BoltPath: "cell-" + string(rune('a'+i)) + ".db",
-		})
+func TestMultiEnvironmentConfigCellCap(t *testing.T) {
+	configWithCells := func(count int) Main {
+		config := validMultiEnvironmentMain()
+		config.MultiEnvironment.Cells = nil
+		for i := 0; i < count; i++ {
+			suffix := string(rune('a' + i))
+			config.MultiEnvironment.Cells = append(config.MultiEnvironment.Cells, CellConfig{
+				Reference: "cell-" + suffix, EnvironmentID: "environment-" + suffix,
+				UpstreamAPIKey: "upstream-" + suffix, BoltPath: "cell-" + suffix + ".db",
+			})
+		}
+		return config
 	}
-	if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "at most 5 cells") {
-		t.Fatalf("six cells error = %v, want maximum-cell rejection", err)
-	}
-	config.MultiEnvironment.Cells = config.MultiEnvironment.Cells[:5]
-	if err := config.ValidateMultiEnvironment(); err != nil {
-		t.Fatalf("five cells were rejected: %v", err)
-	}
+
+	t.Run("default is five", func(t *testing.T) {
+		var config Main
+		if err := commonconf.PopulateDefaults(&config); err != nil {
+			t.Fatal(err)
+		}
+		if config.MultiEnvironment.MaxCellCount != 5 {
+			t.Fatalf("maxCellCount default = %d, want 5", config.MultiEnvironment.MaxCellCount)
+		}
+	})
+
+	t.Run("default accepts five cells", func(t *testing.T) {
+		config := configWithCells(5)
+		if err := config.ValidateMultiEnvironment(); err != nil {
+			t.Fatalf("five cells were rejected by the default cap: %v", err)
+		}
+	})
+
+	t.Run("default rejects six cells", func(t *testing.T) {
+		config := configWithCells(6)
+		if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "at most 5 cells") {
+			t.Fatalf("six cells error = %v, want default maximum-cell rejection", err)
+		}
+	})
+
+	t.Run("configured cap accepts twenty cells", func(t *testing.T) {
+		config := configWithCells(20)
+		config.MultiEnvironment.MaxCellCount = 20
+		if err := config.ValidateMultiEnvironment(); err != nil {
+			t.Fatalf("twenty cells were rejected by a configured cap of 20: %v", err)
+		}
+
+		config = configWithCells(21)
+		config.MultiEnvironment.MaxCellCount = 20
+		if err := config.ValidateMultiEnvironment(); err == nil || !strings.Contains(err.Error(), "at most 20 cells") {
+			t.Fatalf("twenty-one cells error = %v, want configured maximum-cell rejection", err)
+		}
+	})
+
+	t.Run("non-positive values are rejected", func(t *testing.T) {
+		for _, value := range []int64{0, -1} {
+			config := configWithCells(2)
+			config.MultiEnvironment.MaxCellCount = value
+			err := config.ValidateMultiEnvironment()
+			if err == nil || !strings.Contains(err.Error(), "multi-environment maxCellCount must be positive") {
+				t.Errorf("maxCellCount %d error = %v, want positive-value rejection", value, err)
+			}
+		}
+	})
 }
 
 func TestMultiEnvironmentConfigCLIJSONArrays(t *testing.T) {

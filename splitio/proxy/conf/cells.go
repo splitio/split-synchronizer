@@ -20,7 +20,6 @@ import (
 const LegacyCellReference = "legacy"
 
 const (
-	maximumCellCount                    = 5
 	maximumDownstreamCredentialBindings = 1024
 	maximumFlagSetEntries               = 1024
 	maximumDownloadHosts                = 16
@@ -164,8 +163,11 @@ func validateMultiEnvironment(config *Main) error {
 	if err := normalizeMultiEnvironmentJSON(multi); err != nil {
 		return err
 	}
-	if len(multi.Cells) > maximumCellCount {
-		return fmt.Errorf("multi-environment mode accepts at most %d cells", maximumCellCount)
+	if multi.MaxCellCount <= 0 {
+		return errors.New("multi-environment maxCellCount must be positive")
+	}
+	if int64(len(multi.Cells)) > multi.MaxCellCount {
+		return fmt.Errorf("multi-environment mode accepts at most %d cells", multi.MaxCellCount)
 	}
 	if len(multi.Cells) == 0 {
 		return errors.New("multi-environment mode requires at least one cell")

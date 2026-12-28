@@ -1293,7 +1293,8 @@ func startMultiEnvironmentRejectionConfig(t *testing.T, secretPrefix string) (*p
 		t.Fatalf("create cell database parent: %v", err)
 	}
 	cfg.MultiEnvironment = pconf.MultiEnvironment{
-		Enabled: true,
+		Enabled:      true,
+		MaxCellCount: 5,
 		Cells: []pconf.CellConfig{
 			{Reference: "cell-a", EnvironmentID: "environment-a", UpstreamAPIKey: secretPrefix + "-upstream-a", BoltPath: filepath.Join(cellsDir, "cell-a.db")},
 			{Reference: "cell-b", EnvironmentID: "environment-b", UpstreamAPIKey: secretPrefix + "-upstream-b", BoltPath: filepath.Join(cellsDir, "cell-b.db")},
