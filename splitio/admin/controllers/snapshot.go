@@ -12,6 +12,11 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
 )
 
+const snapshotExportErrorKey = "error"
+
+// SnapshotExportGuard reports whether an active restore cap must refuse snapshot export.
+type SnapshotExportGuard func() bool
+
 // SnapshotController bundles endpoints associated to snapshot management
 type SnapshotController struct {
 	logger          logging.LoggerInterface
@@ -19,13 +24,18 @@ type SnapshotController struct {
 	hash            string
 	flagSpecVersion string
 	flagSets        []string
+	exportGuard     SnapshotExportGuard
 }
 
 // NewSnapshotController constructs a new snapshot controller.
 // flagSpecVersion is written into snapshot metadata as the spec the exported data was fetched with.
 // flagSets is the flag sets filter used to compute the content id when db supports it.
-func NewSnapshotController(logger logging.LoggerInterface, db storage.Snapshotter, hash string, flagSpecVersion string, flagSets []string) *SnapshotController {
-	return &SnapshotController{logger: logger, db: db, hash: hash, flagSpecVersion: flagSpecVersion, flagSets: flagSets}
+func NewSnapshotController(logger logging.LoggerInterface, db storage.Snapshotter, hash string, flagSpecVersion string, flagSets []string, guards ...SnapshotExportGuard) *SnapshotController {
+	var guard SnapshotExportGuard
+	if len(guards) > 0 {
+		guard = guards[0]
+	}
+	return &SnapshotController{logger: logger, db: db, hash: hash, flagSpecVersion: flagSpecVersion, flagSets: flagSets, exportGuard: guard}
 }
 
 // Register mounts the endpoints int he provided router
@@ -33,7 +43,15 @@ func (c *SnapshotController) Register(router gin.IRouter) {
 	router.GET("/snapshot", c.downloadSnapshot)
 }
 
+func refuseSnapshotExport(ctx *gin.Context) {
+	ctx.JSON(http.StatusServiceUnavailable, gin.H{snapshotExportErrorKey: "snapshot export is temporarily unavailable"})
+}
+
 func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
+	if c.exportGuard != nil && c.exportGuard() {
+		refuseSnapshotExport(ctx)
+		return
+	}
 	// curl http://localhost:3010/admin/proxy/snapshot --output split.proxy.0001.snapshot.gz
 	snapshotName := fmt.Sprintf("split.proxy.%d.snapshot", time.Now().UnixNano())
 	var b []byte
@@ -52,6 +70,12 @@ func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
 	if err != nil {
 		c.logger.Error("error getting contents from db to build snapshot: ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error reading data"})
+		return
+	}
+
+	// A restore cap can appear between the first check and the read above: check again so those bytes are never served.
+	if c.exportGuard != nil && c.exportGuard() {
+		refuseSnapshotExport(ctx)
 		return
 	}
 

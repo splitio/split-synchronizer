@@ -458,6 +458,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSpecVersion:   cfg.FlagSpecVersion,
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
+
+		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -891,4 +893,16 @@ func getServicesCountersConfig(advanced conf.AdvancedConfig) []hcServicesCounter
 	streamingConfig := hcServicesCounter.DefaultConfig("Streaming", fmt.Sprintf("%s://%s", streamingURL.Scheme, streamingURL.Host), "/health")
 
 	return append(cfgs, telemetryConfig, authConfig, apiConfig, eventsConfig, streamingConfig)
+}
+
+// onlineSnapshotExportGuard refuses a snapshot export while any restore cap is active. Every cap is installed before
+// the admin server starts, so only lifting can change the answer afterwards.
+func onlineSnapshotExportGuard(
+	splitStorage *storage.ProxySplitStorageImpl,
+	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
+	segmentStorage *storage.ProxySegmentStorageImpl,
+) func() bool {
+	return func() bool {
+		return splitStorage.RestoreCapActive() || ruleBasedStorage.RestoreCapActive() || segmentStorage.RestoreCapActive()
+	}
 }

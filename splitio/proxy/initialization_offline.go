@@ -299,6 +299,8 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		SnapshotFlagSpec:  boot.snapSpec,
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
+
+		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
