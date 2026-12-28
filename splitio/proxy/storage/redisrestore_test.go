@@ -952,6 +952,26 @@ func TestApplyCommittedCursorsNegativeFlagCursorIsSkipped(t *testing.T) {
 	assert.Equal(t, int64(9), flagCN, "a negative flag cursor must not overwrite the restored change number")
 }
 
+func TestApplyCommittedCursorsZeroRuleBasedSegmentsCursorIsSkipped(t *testing.T) {
+	st := newRestoreStores(t)
+
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		Flags:                  []dtos.SplitDTO{{Name: "f1", ChangeNumber: 9, Status: "ACTIVE", TrafficTypeName: "ttt"}},
+		FlagCursor:             9,
+		RuleBasedSegmentCursor: 0,
+	}
+	require.Nil(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+	require.Nil(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+
+	flagCN, err := st.splits.ChangeNumber()
+	require.Nil(t, err)
+	assert.Equal(t, int64(9), flagCN)
+	rbsCN, err := st.rbs.ChangeNumber()
+	require.Nil(t, err)
+	assert.Equal(t, int64(-1), rbsCN, "a persisted empty-RBS cursor of 0 must restore as none, not as rbSince=0")
+}
+
 // benchFlagCount returns PROXY_BENCH_FLAGS when it is a positive int, otherwise 20.
 func benchFlagCount() int {
 	if n, err := strconv.Atoi(os.Getenv("PROXY_BENCH_FLAGS")); err == nil && n > 0 {

@@ -406,6 +406,8 @@ type Writer struct {
 
 	// tick is the maintenance tick the worker reads in next(). Nil means run creates a ticker; a test sets a channel before Start.
 	tick <-chan time.Time
+	// beforeSelect is a nil-by-default test seam invoked after the empty-queue unlock and before next selects.
+	beforeSelect func()
 	// slowResyncAt, purgeAt and purgeDue are owned by the worker goroutine. A zero time means not armed.
 	slowResyncAt time.Time
 	purgeAt      time.Time
@@ -605,16 +607,22 @@ func (w *Writer) Dead() bool {
 	return w.dead || w.mismatch || w.fenced
 }
 
-// Abort stops the writer without a drain: pending and in-flight changes are dropped and the worker is stopped (a Stop
-// already waiting on the drain returns early). It returns after the worker has exited, so it waits for the in-flight
-// Eval or Source callback to return; that wait is bounded by the client timeouts. It is idempotent and safe to call
-// together with Stop. It logs at Error only when changes were dropped.
-func (w *Writer) Abort() {
+// BeginAbort makes the writer refuse every new change and tells the worker to stop at once. It never blocks and does
+// not wait for the worker: call Abort for that. It is idempotent and safe to call together with Stop and Abort.
+func (w *Writer) BeginAbort() {
 	w.abort.Store(true)
 	w.stopOnce.Do(func() {
 		w.drainUntil = w.now()
 		close(w.stop)
 	})
+}
+
+// Abort stops the writer without a drain: pending and in-flight changes are dropped and the worker is stopped (a Stop
+// already waiting on the drain returns early). It returns after the worker has exited, so it waits for the in-flight
+// Eval or Source callback to return; that wait is bounded by the client timeouts. It is idempotent and safe to call
+// together with Stop. It logs at Error only when changes were dropped.
+func (w *Writer) Abort() {
+	w.BeginAbort()
 	dropped := w.waitAndDrop()
 	msg := fmt.Sprintf("redis state writer aborted, %d queued changes dropped without a drain, their cursors were not written so Redis stays behind the source", dropped)
 	if dropped > 0 {
@@ -1556,12 +1564,21 @@ func (w *Writer) next() (job, bool) {
 			}
 		}
 		w.mtx.Unlock()
+		if w.beforeSelect != nil {
+			w.beforeSelect()
+		}
 
 		select {
 		case <-w.signal:
 		case <-w.tick:
 			w.onTick()
 		case <-w.stop:
+			w.mtx.Lock()
+			serveQueuedChanges := !w.aborted() && !w.fenced && !w.mismatch && len(w.queue) > 0
+			w.mtx.Unlock()
+			if serveQueuedChanges {
+				continue
+			}
 			return job{}, false
 		}
 	}

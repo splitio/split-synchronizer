@@ -152,10 +152,12 @@ func TestRedisStateSourceEmptyBucketFreshInstall(t *testing.T) {
 	assert.Empty(t, flags)
 	assert.Equal(t, int64(0), cn)
 
+	// No rule-based segments were ever stored: the cursor must stay "none" (-1), not 0. A 0 written to redis would be
+	// restored as the starting point and sent upstream as rbSince=0, which the backend rejects with a 503.
 	rbDTOs, rbCN, err := source.RuleBasedSegments()
 	require.Nil(t, err)
 	assert.Empty(t, rbDTOs)
-	assert.Equal(t, int64(0), rbCN)
+	assert.Equal(t, int64(-1), rbCN)
 }
 
 func TestRedisStateSourceMissingBucketWithCursorIsError(t *testing.T) {

@@ -57,11 +57,24 @@ func (s *RedisStateSource) RuleBasedSegments() ([]dtos.RuleBasedSegmentDTO, int6
 			if cn > 0 {
 				return nil, 0, fmt.Errorf("rule-based segments bucket is missing while change number is %d: %w", cn, err)
 			}
-			return []dtos.RuleBasedSegmentDTO{}, cn, nil
+			return []dtos.RuleBasedSegmentDTO{}, noRuleBasedSegmentsCursor(cn), nil
 		}
 		return nil, 0, fmt.Errorf("reading rule-based segments: %w", err)
 	}
+	if len(all) == 0 {
+		cn = noRuleBasedSegmentsCursor(cn)
+	}
 	return all, cn, nil
+}
+
+// noRuleBasedSegmentsCursor maps the Bolt change number of an empty rule-based segments store to -1, the "none" cursor.
+// Bolt reports 0 when nothing was stored. Written to redis, that 0 would be restored as the starting point and sent
+// upstream as rbSince=0, which the backend can reject (503), instead of the rbSince=-1 of a cold start.
+func noRuleBasedSegmentsCursor(cn int64) int64 {
+	if cn <= 0 {
+		return -1
+	}
+	return cn
 }
 
 // Segments visits one segment at a time. The change number of a segment is read before its keys,
