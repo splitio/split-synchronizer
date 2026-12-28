@@ -175,12 +175,14 @@ func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight
 		finished = true
 		return GenerationResponse{}, err
 	}
-	c.finish(key, flight, response, err, false)
-	finished = true
 	cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
 	if chargeErr != nil {
+		c.finish(key, flight, response, err, false)
+		finished = true
 		return GenerationResponse{}, chargeErr
 	}
+	c.finish(key, flight, response, err, false)
+	finished = true
 	return cloned, err
 }
 

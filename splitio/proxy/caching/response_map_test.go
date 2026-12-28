@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,28 +250,47 @@ func TestResponseMapBoundsAndConcurrency(t *testing.T) {
 }
 
 func TestResponseMapGetChargedRefusalSkipsClone(t *testing.T) {
+	const bodySize = 1 << 20
 	key := GenerationKey{}
-	response := GenerationResponse{Key: key, StatusCode: http.StatusOK, Body: []byte("body"), Successful: true}
-	responses := NewResponseMap(1, 4)
+	response := GenerationResponse{Key: key, StatusCode: http.StatusOK, Body: make([]byte, bodySize), Successful: true}
+	responses := NewResponseMap(1, bodySize)
 	if !responses.Put(response) {
-		t.Fatal("four-byte response was not inserted")
+		t.Fatal("one MiB response was not inserted")
 	}
-	var charged int64
+
+	successfulCalls := 0
 	got, hit, err := responses.GetCharged(key, func(size int64) error {
-		charged = size
+		successfulCalls++
+		if size != bodySize {
+			t.Errorf("successful charge size = %d, want %d", size, bodySize)
+		}
 		return nil
 	})
-	if err != nil || !hit || charged != 4 || string(got.Body) != "body" {
-		t.Fatalf("charged lookup = %q, %v, %d, %v", got.Body, hit, charged, err)
+	if err != nil || !hit || len(got.Body) != bodySize || successfulCalls != 1 {
+		t.Fatalf("charged lookup = body %d, hit %v, calls %d, err %v", len(got.Body), hit, successfulCalls, err)
 	}
+	ordinary, hit := responses.Get(key)
+	if !hit || len(ordinary.Body) != bodySize {
+		t.Fatalf("ordinary Get = body %d, hit %v", len(ordinary.Body), hit)
+	}
+
 	refused := errors.New("refused")
-	if _, hit, err = responses.GetCharged(key, func(int64) error { return refused }); !hit || !errors.Is(err, refused) {
-		t.Fatalf("refused lookup hit/error = %v/%v", hit, err)
-	}
-	allocations := testing.AllocsPerRun(100, func() {
-		_, _, _ = responses.GetCharged(key, func(int64) error { return refused })
+	refusedCalls := 0
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	got, hit, err = responses.GetCharged(key, func(size int64) error {
+		refusedCalls++
+		if size != bodySize {
+			t.Errorf("refused charge size = %d, want %d", size, bodySize)
+		}
+		return refused
 	})
-	if allocations != 0 {
-		t.Fatalf("refused charge allocated %.2f times; clone must be skipped", allocations)
+	runtime.ReadMemStats(&after)
+	if !hit || err != refused || got.Body != nil || refusedCalls != 1 {
+		t.Fatalf("refused lookup = body %d, hit %v, calls %d, err %v", len(got.Body), hit, refusedCalls, err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 512<<10 {
+		t.Fatalf("refused lookup allocated %d bytes, want less than %d", allocated, 512<<10)
 	}
 }
