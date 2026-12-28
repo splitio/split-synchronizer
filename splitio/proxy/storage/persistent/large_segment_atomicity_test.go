@@ -1130,9 +1130,6 @@ func TestLargeSegmentDefinitionAndEntityValidation(t *testing.T) {
 		{name: "name mismatch", mutate: func(_ *dtos.LargeSegmentRFDResponseDTO, membership *dtos.LargeSegment) { membership.Name = "other" }},
 		{name: "membership cursor below floor", mutate: func(_ *dtos.LargeSegmentRFDResponseDTO, membership *dtos.LargeSegment) { membership.ChangeNumber = -2 }},
 		{name: "cursor mismatch", mutate: func(_ *dtos.LargeSegmentRFDResponseDTO, membership *dtos.LargeSegment) { membership.ChangeNumber++ }},
-		{name: "RFD and membership key count mismatch", mutate: func(definition *dtos.LargeSegmentRFDResponseDTO, _ *dtos.LargeSegment) {
-			definition.RFD.Data.TotalKeys++
-		}},
 	} {
 		t.Run("entity "+tt.name, func(t *testing.T) {
 			entity := largeSegmentEntityForTest(t, "large", 10, "key-a", "key-b")

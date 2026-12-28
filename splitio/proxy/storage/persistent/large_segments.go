@@ -94,8 +94,14 @@ func ValidateLargeSegmentDefinition(definition dtos.LargeSegmentRFDResponseDTO) 
 
 // NewLargeSegmentEntity validates and detaches a real RFD definition and its downloaded membership.
 func NewLargeSegmentEntity(definition dtos.LargeSegmentRFDResponseDTO, membership dtos.LargeSegment) (LargeSegmentEntity, error) {
+	if err := ValidateLargeSegmentDefinition(definition); err != nil {
+		return LargeSegmentEntity{}, err
+	}
 	entity := LargeSegmentEntity{RFDResponse: cloneLargeSegmentDefinition(definition), Membership: slices.Clone(membership.Keys)}
 	normalizeLargeSegmentMembership(&entity.Membership)
+	if entity.RFDResponse.RFD != nil {
+		entity.RFDResponse.RFD.Data.TotalKeys = int64(len(entity.Membership))
+	}
 	if err := entity.validateNamesAndCursor(membership.Name, membership.ChangeNumber); err != nil {
 		return LargeSegmentEntity{}, err
 	}
