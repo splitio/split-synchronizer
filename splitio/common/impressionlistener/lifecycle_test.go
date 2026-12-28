@@ -3,6 +3,7 @@ package impressionlistener_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -101,47 +102,86 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 	})
 
 	t.Run("blocking Stop joins without cancelling in flight post", func(t *testing.T) {
-		started := make(chan *http.Request, 1)
-		release := make(chan struct{})
-		var releaseOnce sync.Once
-		releaseTransport := func() { releaseOnce.Do(func() { close(release) }) }
-		defer releaseTransport()
-		transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			started <- request
-			<-release
-			return &http.Response{
-				StatusCode: http.StatusNoContent,
-				Body:       io.NopCloser(bytes.NewReader(nil)),
-			}, nil
-		})
-		listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 1, &http.Client{Transport: transport})
-		require.NoError(t, err)
-		require.NoError(t, listener.Start())
-		require.NoError(t, listener.Submit(impressions, metadata))
+		transportFailure := errors.New("transport failed")
+		for _, test := range []struct {
+			name         string
+			queueAnother bool
+			transportErr error
+			wantAtStop   impressionlistener.ListenerLossCounters
+			wantFinal    impressionlistener.ListenerLossCounters
+		}{
+			{
+				name:         "successful delivery with queued bulk",
+				queueAnother: true,
+				wantAtStop:   impressionlistener.ListenerLossCounters{Undrained: 2},
+			},
+			{
+				name:         "transport failure",
+				transportErr: transportFailure,
+				wantAtStop:   impressionlistener.ListenerLossCounters{Undrained: 1},
+				wantFinal:    impressionlistener.ListenerLossCounters{TransportErrors: 1},
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				started := make(chan *http.Request, 1)
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseTransport := func() { releaseOnce.Do(func() { close(release) }) }
+				defer releaseTransport()
+				transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+					started <- request
+					<-release
+					if test.transportErr != nil {
+						return nil, test.transportErr
+					}
+					return &http.Response{
+						StatusCode: http.StatusNoContent,
+						Body:       io.NopCloser(bytes.NewReader(nil)),
+					}, nil
+				})
+				listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 2, &http.Client{Transport: transport})
+				require.NoError(t, err)
+				require.NoError(t, listener.Start())
+				require.NoError(t, listener.Submit(impressions, metadata))
 
-		var request *http.Request
-		select {
-		case request = <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("listener request did not start")
-		}
-		stopped := make(chan error, 1)
-		go func() { stopped <- listener.Stop(true) }()
-		require.Eventually(t, func() bool {
-			return listener.LossCounters().Undrained == 1
-		}, 2*time.Second, time.Millisecond)
-		assert.NoError(t, request.Context().Err(), "Stop must not cancel the request it joins")
-		select {
-		case err := <-stopped:
-			t.Fatalf("Stop returned before the in-flight post completed: %v", err)
-		default:
-		}
-		releaseTransport()
-		select {
-		case err := <-stopped:
-			require.NoError(t, err)
-		case <-time.After(2 * time.Second):
-			t.Fatal("Stop did not join the in-flight post")
+				var request *http.Request
+				select {
+				case request = <-started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("listener request did not start")
+				}
+				if test.queueAnother {
+					require.NoError(t, listener.Submit(impressions, metadata))
+				}
+				stopped := make(chan error, 1)
+				go func() { stopped <- listener.Stop(true) }()
+				require.Eventually(t, func() bool {
+					return listener.LossCounters().Undrained == test.wantAtStop.Undrained
+				}, 2*time.Second, time.Millisecond)
+				assert.Equal(t, test.wantAtStop, listener.LossCounters())
+				assert.NoError(t, request.Context().Err(), "Stop must not cancel the request it joins")
+				select {
+				case err := <-stopped:
+					t.Fatalf("Stop returned before the in-flight post completed: %v", err)
+				default:
+				}
+				releaseTransport()
+				select {
+				case err := <-stopped:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("Stop did not join the in-flight post")
+				}
+				counters := listener.LossCounters()
+				if test.queueAnother {
+					assert.GreaterOrEqual(t, counters.Delivered, int64(1))
+					assert.Equal(t, int64(2), counters.Delivered+counters.TransportErrors+counters.Undrained)
+					assert.Zero(t, counters.QueueFull)
+					assert.Zero(t, counters.TransportErrors)
+				} else {
+					assert.Equal(t, test.wantFinal, counters)
+				}
+			})
 		}
 	})
 
@@ -270,7 +310,8 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		require.ErrorIs(t, listener.Submit(impressions, metadata), impressionlistener.ErrNotRunning)
 
 		logs := &lifecycleLogBuffer{}
-		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: logs})
+		errorLogs := &lifecycleLogBuffer{}
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelDebug, DebugWriter: logs, ErrorWriter: errorLogs})
 		sink := &lifecycleDeferredSink{}
 		controller := controllers.NewEventsServerController(logger, sink, sink, sink, listener, func(string) bool { return true })
 		recorder := httptest.NewRecorder()
@@ -284,8 +325,49 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 			return strings.Contains(logs.String(), "error pushing impressions to listener:") &&
 				strings.Contains(logs.String(), impressionlistener.ErrNotRunning.Error())
 		}, 2*time.Second, time.Millisecond, "the caller must handle Submit's terminal error")
+		assert.NotContains(t, errorLogs.String(), "error pushing impressions to listener:")
 		assert.NotContains(t, logs.String(), "keyName")
 		assert.NotContains(t, logs.String(), "user")
+	})
+
+	t.Run("listener submit failures use expected log levels", func(t *testing.T) {
+		for _, test := range []struct {
+			name      string
+			submitErr error
+			wantDebug bool
+		}{
+			{name: "queue full uses debug", submitErr: impressionlistener.ErrQueueFull, wantDebug: true},
+			{name: "unexpected failure uses error", submitErr: errors.New("unexpected listener failure")},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				listener := &lifecycleListenerFake{submitErr: test.submitErr}
+				debugLogs := &lifecycleLogBuffer{}
+				errorLogs := &lifecycleLogBuffer{}
+				logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelDebug, DebugWriter: debugLogs, ErrorWriter: errorLogs})
+				sink := &lifecycleDeferredSink{}
+				controller := controllers.NewEventsServerController(logger, sink, sink, sink, listener, func(string) bool { return true })
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				body := `[{"testName":"flag","keyImpressions":[{"keyName":"user","treatment":"on"}]}]`
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/api/testImpressions/bulk", bytes.NewBufferString(body))
+				controller.TestImpressionsBulk(ctx)
+				assert.Equal(t, http.StatusOK, recorder.Code)
+				assert.Equal(t, int32(1), sink.stages.Load())
+
+				expectedLogs := errorLogs
+				otherLogs := debugLogs
+				if test.wantDebug {
+					expectedLogs, otherLogs = otherLogs, expectedLogs
+				}
+				require.Eventually(t, func() bool {
+					return strings.Contains(expectedLogs.String(), "error pushing impressions to listener:") &&
+						strings.Contains(expectedLogs.String(), test.submitErr.Error())
+				}, 2*time.Second, time.Millisecond)
+				assert.NotContains(t, otherLogs.String(), "error pushing impressions to listener:")
+				assert.NotContains(t, expectedLogs.String(), "keyName")
+				assert.NotContains(t, expectedLogs.String(), "user")
+			})
+		}
 	})
 
 	t.Run("multi environment start rejects before callbacks", func(t *testing.T) {
@@ -330,13 +412,14 @@ func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) 
 }
 
 type lifecycleListenerFake struct {
-	starts  atomic.Int32
-	submits atomic.Int32
+	starts    atomic.Int32
+	submits   atomic.Int32
+	submitErr error
 }
 
 func (l *lifecycleListenerFake) Submit([]impressionlistener.ImpressionsForListener, *dtos.Metadata) error {
 	l.submits.Add(1)
-	return nil
+	return l.submitErr
 }
 
 func (l *lifecycleListenerFake) Start() error {
