@@ -30,13 +30,13 @@ import (
 )
 
 const (
-	outerPreAuthReadHeaderTimeout        = 10 * time.Second
-	outerPreAuthReadTimeout              = 30 * time.Second
-	outerPreAuthWriteTimeout             = 30 * time.Second
-	outerPreAuthIdleTimeout              = 60 * time.Second
-	outerPreAuthMaxHeaderBytes           = 1 << 20
-	outerPreAuthMaxConnections           = 1024
-	outerPreAuthRejectionSummaryInterval = 100
+	outerPreAuthReadHeaderTimeout    = 10 * time.Second
+	outerPreAuthReadTimeout          = 30 * time.Second
+	outerPreAuthWriteTimeout         = 30 * time.Second
+	outerPreAuthIdleTimeout          = 60 * time.Second
+	outerPreAuthMaxHeaderBytes       = 1 << 20
+	outerPreAuthMaxConnections       = 1024
+	outerPreAuthRejectionLogInterval = time.Second
 )
 
 // Options struct to set options for Proxy mode.
@@ -188,8 +188,6 @@ type connectionBoundListener struct {
 	rejectionMu         sync.Mutex
 	rejections          uint64
 	recoveredRejections uint64
-	recoveries          uint64
-	recoverySuppressed  uint64
 	closed              bool
 
 	rejectionLogWake chan struct{}
@@ -265,16 +263,8 @@ func (l *connectionBoundListener) recordRejectionRecovery() {
 		return
 	}
 	l.rejectionMu.Lock()
-	if !l.closed {
-		burstRejections := l.rejections - l.recoveredRejections
-		if burstRejections > 0 {
-			l.recoveredRejections = l.rejections
-			l.recoveries++
-			suppressed := burstRejections - 1
-			if suppressed > 0 && suppressed%outerPreAuthRejectionSummaryInterval != 0 {
-				l.recoverySuppressed += suppressed
-			}
-		}
+	if !l.closed && l.rejections > l.recoveredRejections {
+		l.recoveredRejections = l.rejections
 	}
 	l.rejectionMu.Unlock()
 	l.signalRejectionLogger()
@@ -291,10 +281,9 @@ func (l *connectionBoundListener) signalRejectionLogger() {
 }
 
 type outerPreAuthRejectionLogState struct {
-	burstStart         uint64
-	loggedInBurst      uint64
-	recoveries         uint64
-	recoverySuppressed uint64
+	burstStart       uint64
+	loggedRejections uint64
+	lastWarning      time.Time
 }
 
 func (l *connectionBoundListener) logRejections() {
@@ -304,77 +293,61 @@ func (l *connectionBoundListener) logRejections() {
 			stdlog.Printf("outer pre-auth rejection logger stopped after panic: %v\n%s", recovered, debug.Stack())
 		}
 	}()
+	ticker := time.NewTicker(outerPreAuthRejectionLogInterval)
+	defer ticker.Stop()
 	state := outerPreAuthRejectionLogState{}
 	for {
 		select {
 		case <-l.rejectionLogWake:
-			l.flushRejectionWarnings(&state)
+			l.flushRejectionWarnings(&state, false)
+		case <-ticker.C:
+			l.flushRejectionWarnings(&state, false)
 		case <-l.rejectionLogStop:
-			l.flushRejectionWarnings(&state)
+			l.flushRejectionWarnings(&state, true)
 			return
 		}
 	}
 }
 
-func (l *connectionBoundListener) flushRejectionWarnings(state *outerPreAuthRejectionLogState) {
+func (l *connectionBoundListener) flushRejectionWarnings(state *outerPreAuthRejectionLogState, final bool) {
 	for {
 		l.rejectionMu.Lock()
 		rejections := l.rejections
 		recoveredRejections := l.recoveredRejections
-		recoveries := l.recoveries
-		recoverySuppressed := l.recoverySuppressed
 		l.rejectionMu.Unlock()
 
-		pendingRecoveries := recoveries - state.recoveries
-		if pendingRecoveries > 1 {
-			coalescedRejections := recoveredRejections - state.burstStart
-			coalescedSuppressed := recoverySuppressed - state.recoverySuppressed
-			message := fmt.Sprintf("outer pre-auth connection limit reached; coalesced recoveries=%d; rejected=%d", pendingRecoveries, coalescedRejections)
-			if coalescedSuppressed > 0 {
-				message = fmt.Sprintf("%s; recovery suppressed=%d", message, coalescedSuppressed)
+		if recoveredRejections > state.burstStart {
+			if recoveredRejections > state.loggedRejections {
+				l.logger.Warning(outerPreAuthRejectionWarning(outerPreAuthRejectionTail(state, recoveredRejections)))
+				state.loggedRejections = recoveredRejections
 			}
-			l.logger.Warning(message)
 			state.burstStart = recoveredRejections
-			state.loggedInBurst = 0
-			state.recoveries = recoveries
-			state.recoverySuppressed = recoverySuppressed
+			state.lastWarning = time.Time{}
 			continue
 		}
 
-		if pendingRecoveries == 1 {
-			burstRejections := recoveredRejections - state.burstStart
-			next := nextOuterPreAuthRejectionWarning(state.loggedInBurst)
-			if next <= burstRejections {
-				l.logger.Warning(outerPreAuthRejectionWarning(next - 1))
-				state.loggedInBurst = next
-				continue
-			}
-			suppressed := recoverySuppressed - state.recoverySuppressed
-			if suppressed > 0 {
-				l.logger.Warning(outerPreAuthRejectionWarning(suppressed))
-			}
-			state.burstStart = recoveredRejections
-			state.loggedInBurst = 0
-			state.recoveries = recoveries
-			state.recoverySuppressed = recoverySuppressed
-			continue
-		}
-
-		burstRejections := rejections - state.burstStart
-		next := nextOuterPreAuthRejectionWarning(state.loggedInBurst)
-		if next > burstRejections {
+		if rejections == state.loggedRejections {
 			return
 		}
-		l.logger.Warning(outerPreAuthRejectionWarning(next - 1))
-		state.loggedInBurst = next
+		now := time.Now()
+		if !final && state.loggedRejections > state.burstStart && now.Sub(state.lastWarning) < outerPreAuthRejectionLogInterval {
+			return
+		}
+		suppressed := rejections - state.burstStart - 1
+		if final {
+			suppressed = outerPreAuthRejectionTail(state, rejections)
+		}
+		l.logger.Warning(outerPreAuthRejectionWarning(suppressed))
+		state.loggedRejections = rejections
+		state.lastWarning = now
 	}
 }
 
-func nextOuterPreAuthRejectionWarning(logged uint64) uint64 {
-	if logged == 0 {
-		return 1
+func outerPreAuthRejectionTail(state *outerPreAuthRejectionLogState, rejections uint64) uint64 {
+	if state.loggedRejections > state.burstStart {
+		return rejections - state.loggedRejections
 	}
-	return logged + outerPreAuthRejectionSummaryInterval
+	return rejections - state.burstStart - 1
 }
 
 func outerPreAuthRejectionWarning(suppressed uint64) string {
