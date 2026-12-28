@@ -68,6 +68,7 @@ type ImpressionBulkListenerImpl struct {
 	stopped       bool
 	draining      bool
 	terminal      bool
+	joinedStop    bool
 	drainErr      error
 	outstanding   int64
 	counters      ListenerLossCounters
@@ -188,9 +189,13 @@ func (l *ImpressionBulkListenerImpl) finish(err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.terminal {
-		return
+		if !l.joinedStop {
+			return
+		}
+		l.counters.Undrained--
+	} else {
+		l.outstanding--
 	}
-	l.outstanding--
 	if err != nil {
 		l.counters.TransportErrors++
 	} else {
@@ -207,6 +212,7 @@ func (l *ImpressionBulkListenerImpl) Stop(blocking bool) error {
 		return ErrNotRunning
 	}
 	doneCh := l.doneCh
+	l.joinedStop = blocking && !l.draining
 	l.stopLocked()
 	l.mu.Unlock()
 
