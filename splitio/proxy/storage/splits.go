@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -435,6 +436,7 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("replacing feature flag snapshot, history and cursor: %v", recovered)
+			p.logger.Error(fmt.Sprintf("replacing feature flag snapshot, history and cursor panicked (%T)\n%s", recovered, debug.Stack()))
 		}
 	}()
 

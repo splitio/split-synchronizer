@@ -689,7 +689,7 @@ func TestCursorOnlyAdvanceCommitsManifestWithoutEntityWrites(t *testing.T) {
 	assert.Equal(t, manifest, readCommittedManifest(t, path))
 }
 
-func TestIncrementalCommitSkipsUnchangedCandidate(t *testing.T) {
+func TestIncrementalCommitRecordsNewerGenerationForUnchangedCandidate(t *testing.T) {
 	previousManifest := incrementalCommitManifest(6, 42)
 	path := newIncrementalCommitDestination(t, "unchanged", "42", previousManifest)
 	persistence, _ := newIncrementalCommitCandidate(t, "unchanged", "42")
@@ -698,9 +698,18 @@ func TestIncrementalCommitSkipsUnchangedCandidate(t *testing.T) {
 	observe := func(bucket, key string) { writes = append(writes, bucket+":"+key) }
 
 	err := persistence.commitIncremental(context.Background(), path, manifest, observe)
-	require.ErrorIs(t, err, ErrCandidatePersistenceUnchanged)
-	assert.Empty(t, writes, "an unchanged candidate must not start durable entity writes")
-	assert.Equal(t, previousManifest, readCommittedManifest(t, path), "the previous completion marker must survive")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"generation_manifest:manifest"}, writes, "only the newer completion marker should be written")
+	assert.Equal(t, manifest, readCommittedManifest(t, path))
+
+	divergent, _ := newIncrementalCommitCandidate(t, "divergent", "43")
+	err = divergent.CommitIncremental(context.Background(), path, incrementalCommitManifest(7, 43))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrCandidatePersistenceStale)
+	assert.NotErrorIs(t, err, ErrCandidatePersistenceUnchanged)
+	assert.Equal(t, manifest, readCommittedManifest(t, path))
+	assert.Equal(t, "unchanged", readBoltContents(t, path)["flags"]["split-a"])
+	assert.Equal(t, int64(42), readStoredSplitCursor(t, path))
 }
 
 func TestIncrementalCommitFailurePreservesDurableManifest(t *testing.T) {

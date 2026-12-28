@@ -879,11 +879,15 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 
 func waitForCount(t *testing.T, counter *atomic.Int64, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
 	for counter.Load() < want {
-		if time.Now().After(deadline) {
+		select {
+		case <-deadline.C:
 			t.Fatalf("count = %d, want %d", counter.Load(), want)
+		case <-poll.C:
 		}
-		runtime.Gosched()
 	}
 }
