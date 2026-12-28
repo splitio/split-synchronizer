@@ -1546,6 +1546,7 @@ func TestWriterRoleNonWriterLogs(t *testing.T) {
 
 func TestForeignFingerprintRefusalLogsRemedy(t *testing.T) {
 	h := newRoleHarness(t, false, false)
+	eventually(t, func() bool { return h.sup.Status().LastError == "not writer: waiting for first cloud sync" }, "initial waiting state")
 	reason := "not writer: refused: foreign fingerprint; use a different redis-state-namespace, or, only if the stored state is no longer needed, start once with force-fresh-startup and then remove it"
 
 	h.sup.reportAcquireError(redisstate.ErrEnvironmentMismatch)
@@ -1560,6 +1561,7 @@ func TestForeignFingerprintRefusalLogsRemedy(t *testing.T) {
 
 func TestSchemaUnsupportedRefusalReportsFault(t *testing.T) {
 	h := newRoleHarness(t, false, false)
+	eventually(t, func() bool { return h.sup.Status().LastError == "not writer: waiting for first cloud sync" }, "initial waiting state")
 	reason := "not writer: refused: unsupported state schema"
 
 	h.sup.reportAcquireError(redisstate.ErrSchemaUnsupported)
