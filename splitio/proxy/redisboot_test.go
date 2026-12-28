@@ -897,6 +897,9 @@ func TestBootRestorePolicyGate(t *testing.T) {
 						assert.Zero(t, logger.count("warning"))
 					}
 					for _, entry := range logger.entries {
+						if entry.level == "warning" {
+							assert.Equal(t, "redis maxmemory-policy check inconclusive: policy unknown; attempting to read redis state without eviction-policy confirmation", entry.msg)
+						}
 						if tc.raw != "" {
 							assert.NotContains(t, entry.msg, tc.raw)
 						}
@@ -960,16 +963,23 @@ func TestBootRefusesUnsupportedSchema(t *testing.T) {
 						assert.Zero(t, *snapshotCalls, "schema refusal must precede the snapshot comparison")
 					}
 					assert.Equal(t, wantSource, decision.Source)
-					assert.Equal(t, "unsupported state schema", decision.Reason)
+					assert.Equal(t, redisstate.ReasonUnsupportedSchema, decision.Reason)
 					require.NotNil(t, decision.State)
 					assert.Equal(t, redisstate.BootForeign, decision.State.Status)
-					assert.Equal(t, "unsupported state schema", decision.State.Reason)
-					assert.True(t, logger.has("warning", "unsupported state schema"))
+					assert.Equal(t, redisstate.ReasonUnsupportedSchema, decision.State.Reason)
+					warning := fmt.Sprintf("redis state in namespace %s has %s, nothing restored from redis; use a different redis-state-namespace or delete the keys of that namespace", cfg.Storage.Redis.Namespace, redisstate.ReasonUnsupportedSchema)
+					assert.True(t, logger.has("warning", warning))
 					assert.False(t, logger.has("warning", "force-fresh-startup"), "force-fresh cannot override an unsupported schema")
 					assert.Equal(t, int64(-1), decision.State.FlagCursor)
 					assert.Equal(t, int64(-1), decision.State.RuleBasedSegmentCursor)
 					assert.Zero(t, sink.flags+sink.rbs+len(sink.segments))
 					assert.Equal(t, 1, client.closes)
+					logBootSummary(logger, cfg, decision.Summary())
+					if withSnapshot {
+						assert.Equal(t, 1, logger.count("warning"), "schema refusal must not be warned again by the snapshot summary")
+					} else {
+						assert.Equal(t, 2, logger.count("warning"), "a cold summary must retain the schema warning")
+					}
 				})
 			}
 		})
@@ -2293,7 +2303,7 @@ func TestBootSummaryCorruptOrForeignWithSnapshotLogsOneWarning(t *testing.T) {
 // A configured snapshot file that restored nothing is reported as cold; the summary must still not warn a second time
 // for a redis problem the decision already warned about, but a cold boot with no snapshot configured still warns.
 func TestLogBootSummaryColdWithConfiguredSnapshotStaysInfo(t *testing.T) {
-	for _, reason := range []string{"corrupt redis state", "foreign redis state", "absent redis state", "redis unreachable at boot"} {
+	for _, reason := range []string{"corrupt redis state", "foreign redis state", "absent redis state", "redis unreachable at boot", redisstate.ReasonUnsupportedSchema} {
 		logger := &bootTestLogger{}
 		logBootSummary(logger, bootTestConfig("/tmp/snapshot.json"), BootSummary{Source: BootSourceCold, Reason: reason})
 		assert.Equal(t, 0, logger.count("warning"), reason)

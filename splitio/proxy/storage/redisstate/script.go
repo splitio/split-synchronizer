@@ -459,6 +459,7 @@ if #ARGV < 3 or #ARGV > 503 or #KEYS < 2 or #KEYS > 502 then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
 checkFence(KEYS[1], KEYS[2], ARGV[1], ARGV[2])
+checkMeta(KEYS[2])
 local mode = ARGV[3]
 local removed = 0
 if mode == 'meta' or mode == 'del' then
