@@ -752,10 +752,8 @@ func TestRequestResyncRepairsSkippedEntityOnSameWriter(t *testing.T) {
 	}
 }
 
-// when the meta hash disappears mid-run (Redis data loss), the next write
-// recreates the fingerprint and writes the cursor. Detection is out of scope; a later change that makes this write refuse
-// must be a deliberate decision, so this test fails on it.
-func TestFingerprintMissingMidRunRecreatedByNextWrite(t *testing.T) {
+// When the meta hash disappears mid-run, the next write is refused as data loss and a resync restores the source state.
+func TestFingerprintMissingMidRunRefusesWriteAndSchedulesResync(t *testing.T) {
 	e := newScriptEnv(t)
 	w, _ := newRealWriter(t, e, wtOptions())
 	src := newSegDoneSource(&wtSource{flags: wtFlags("f1"), flagsCn: 1})
@@ -769,13 +767,17 @@ func TestFingerprintMissingMidRunRecreatedByNextWrite(t *testing.T) {
 	require.NoError(t, err)
 	e.seedLease(testOwner, testToken)
 	w.PutFlags([]dtos.SplitDTO{wtFlag("f2", 2, "ACTIVE")}, nil, 2)
-	wtWaitUntil(t, "the write after the fingerprint loss", func() bool { return w.Status().PendingChanges == 0 })
+	wtWaitUntil(t, "the refused write and repairing resync", func() bool {
+		return src.passes.Load() == 2 && w.Status().PendingChanges == 0 && w.Status().Healthy
+	})
 	w.Stop()
 
 	d := e.dump()
 	fk := e.keys.FlagScriptKeys()
-	assert.Equal(t, wtFingerprint, d[e.keys.Meta()].Fields[FingerprintField], "the next write recreates the fingerprint")
-	assert.Equal(t, "2", d[fk[0]].Fields[e.keys.FlagCursorField()], "the next write writes the cursor")
+	assert.Equal(t, int64(1), w.Status().DroppedChanges, "the live write was refused, not applied")
+	assert.Equal(t, wtFingerprint, d[e.keys.Meta()].Fields[FingerprintField], "the resync recreates the fingerprint")
+	assert.Equal(t, "1", d[fk[0]].Fields[e.keys.FlagCursorField()], "the resync restores the source cursor")
+	assert.NotContains(t, d[fk[1]].Fields, "f2", "the refused live write did not reach Redis")
 }
 
 // cutClient is a real client whose link can be cut: while down, every Eval is refused. cutAfter cuts the link once

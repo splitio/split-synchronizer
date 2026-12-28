@@ -7,6 +7,8 @@ const (
 	EnvMismatchMarker = "PROXY_ENV_MISMATCH"
 	// BadArgsMarker is the error text a script returns when its argument count is inconsistent
 	BadArgsMarker = "PROXY_BAD_ARGS"
+	// LostWriteMarker is the error text a write script returns when Redis no longer has the writer's last acknowledged cursor
+	LostWriteMarker = "PROXY_LOST_WRITE"
 	// MetaWrongTypeMarker is the error text a script returns when the meta hash key holds another type. Unlike a plain
 	// WRONGTYPE (an entity key), it is a round failure: the writer retries it and skips nothing.
 	MetaWrongTypeMarker = "PROXY_META_WRONGTYPE"
@@ -128,12 +130,12 @@ end
 // the entities are then applied against the new watermarks: an archived entity at or below its name's watermark is
 // skipped, and any applied active entity clears the watermark of its name.
 const FlagScript = luaPrelude + luaExpire + `-- KEYS: 1 meta, 2 data hash, 3 index zset, 4 removed zset, 5 purged zset, 6 lease (last)
--- ARGV: 1 fingerprint, 2 retentionMs, 3 cursorField, 4 cursor, 5 n, then per entity 4 values: name, cn, removed(0|1), json, then owner, token (last two)
-if not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[4]) or not isint(ARGV[5]) then
+-- ARGV: 1 fingerprint, 2 retentionMs, 3 cursorField, 4 cursor, 5 n, then per entity 4 values: name, cn, removed(0|1), json, then expected, owner, token (last three)
+if not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[4]) or not isint(ARGV[5]) or not isint(ARGV[#ARGV - 2]) then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
 local n = tonumber(ARGV[5])
-if n < 0 or #ARGV ~= 7 + n * 4 then
+if n < 0 or #ARGV ~= 8 + n * 4 then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
 for i = 0, n - 1 do
@@ -153,6 +155,17 @@ checkType(KEYS[2], 'hash')
 checkType(KEYS[3], 'zset')
 checkType(KEYS[4], 'zset')
 checkType(KEYS[5], 'zset')
+local expected = tonumber(ARGV[#ARGV - 2])
+if expected >= 0 then
+  local raw = redis.call('HGET', KEYS[1], ARGV[3])
+  if raw == false or raw == nil then
+    return redis.error_reply('PROXY_LOST_WRITE')
+  end
+  local stored = tonumber(raw)
+  if stored ~= nil and stored < expected then
+    return redis.error_reply('PROXY_LOST_WRITE')
+  end
+end
 if not fp then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])
 end
@@ -209,13 +222,13 @@ const RuleBasedSegmentScript = FlagScript
 // A key in both lists of one call ends active (add wins). Across calls a tie at an equal cn keeps the existing state.
 // KEYS come from Keys.SegmentKeys plus Keys.Lease as the last key.
 const SegmentScript = luaPrelude + `-- KEYS: 1 meta, 2 active zset, 3 removed zset, 4 segat zset (removal ms), 5 lease (last)
--- ARGV: 1 fingerprint, 2 retentionMs (validated, unused: segment tombstones do not expire), 3 name, 4 cursorField, 5 cursor, 6 nAdd, 7 nRemove, then nAdd pairs (key, cn), then nRemove pairs (key, cn), then owner, token (last two)
+-- ARGV: 1 fingerprint, 2 retentionMs (validated, unused: segment tombstones do not expire), 3 name, 4 cursorField, 5 cursor, 6 nAdd, 7 nRemove, then nAdd pairs (key, cn), then nRemove pairs (key, cn), then expected, owner, token (last three)
 local nAdd = tonumber(ARGV[6])
 local nRem = tonumber(ARGV[7])
-if not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[5]) or not isint(ARGV[6]) or not isint(ARGV[7]) then
+if not isint(ARGV[2]) or tonumber(ARGV[2]) < 0 or not isint(ARGV[5]) or not isint(ARGV[6]) or not isint(ARGV[7]) or not isint(ARGV[#ARGV - 2]) then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
-if nAdd < 0 or nRem < 0 or #ARGV ~= 9 + 2 * (nAdd + nRem) then
+if nAdd < 0 or nRem < 0 or #ARGV ~= 10 + 2 * (nAdd + nRem) then
   return redis.error_reply('PROXY_BAD_ARGS')
 end
 local base = 7 + 2 * nAdd
@@ -239,6 +252,17 @@ checkFence(KEYS[#KEYS], KEYS[1], ARGV[#ARGV - 1], ARGV[#ARGV])
 checkType(KEYS[2], 'zset')
 checkType(KEYS[3], 'zset')
 checkType(KEYS[4], 'zset')
+local expected = tonumber(ARGV[#ARGV - 2])
+if expected >= 0 then
+  local raw = redis.call('HGET', KEYS[1], ARGV[4])
+  if raw == false or raw == nil then
+    return redis.error_reply('PROXY_LOST_WRITE')
+  end
+  local stored = tonumber(raw)
+  if stored ~= nil and stored < expected then
+    return redis.error_reply('PROXY_LOST_WRITE')
+  end
+end
 if not fp then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])
 end

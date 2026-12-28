@@ -93,6 +93,7 @@ const (
 	errTransient errClass = iota
 	errEnvMismatch
 	errFenced
+	errLostWrite
 	errPermanent
 	errUnknown
 	// errConfig is a reply that no retry can fix because the configuration is wrong (READONLY: the endpoint is a replica)
@@ -147,6 +148,8 @@ func classify(err error) errClass {
 		return errEnvMismatch
 	case ErrorHasMarker(err, FencedMarker):
 		return errFenced
+	case ErrorHasMarker(err, LostWriteMarker):
+		return errLostWrite
 	case strings.Contains(msg, "@user_script:"), slices.Contains(permanentHeads, head), evalUnavailable(msg):
 		return errPermanent
 	}
@@ -709,6 +712,9 @@ func (w *Writer) Reset() error {
 		return fmt.Errorf("deleting the redis state of environment %s: %w", w.keys.Env(), err)
 	}
 	w.mtx.Lock()
+	for _, g := range w.groups {
+		g.hasLast = false
+	}
 	w.clearQueueLocked()
 	w.mismatch = false
 	w.refusedLogged = false
@@ -1770,6 +1776,17 @@ func (w *Writer) recordSuccess() {
 	w.mtx.Unlock()
 }
 
+// recordLostWrite marks an acknowledged-write rollback visible until a clean resync repairs the group.
+func (w *Writer) recordLostWrite(last error) {
+	w.mtx.Lock()
+	w.stats.Healthy = false
+	w.stats.LastError = last.Error()
+	w.stats.ErrorClass = "unknown"
+	w.markDegradedLocked("an acknowledged write was rolled back: "+last.Error(), "unknown")
+	w.mtx.Unlock()
+	w.logger.Warning(fmt.Sprintf("redis state: Redis lost an acknowledged cursor, the write was refused and the group is frozen until the next resync: %s", last))
+}
+
 // recordDrop reports a change dropped after its transient tries ran out: one Error line, unhealthy until a write succeeds
 func (w *Writer) recordDrop(what string, attempts int, last error) {
 	w.mtx.Lock()
@@ -1826,6 +1843,9 @@ func (w *Writer) retry(what string, op func() error) error {
 		case errConfig:
 			// no retry can fix a wrong endpoint: the change is dropped and the slow probe decides when to try again
 			return w.enterReadOnly(what, err)
+		case errLostWrite:
+			w.recordLostWrite(err)
+			return fmt.Errorf("%w: %w", errDropped, err)
 		case errPermanent:
 			w.recordRefused(err)
 			// the wrapped error keeps the Redis text for the caller's log, and errors.Is still sees errChunkRejected
@@ -1930,9 +1950,9 @@ func (w *Writer) newEntity(name string, cn int64, removed bool, dto interface{})
 	return entity{name: name, cn: cn, removed: removed, json: string(raw)}, true
 }
 
-// buildEntityArgs returns the ARGV of FlagScript and RuleBasedSegmentScript: fingerprint, retentionMs,
-// cursor field, cursor, count, then name, cn, removed (0|1), json for every entity. The script tests run these
-// args against the scripts, so the positions here and in script.go must change together.
+// buildEntityArgs returns the leading ARGV of FlagScript and RuleBasedSegmentScript: fingerprint, retentionMs,
+// cursor field, cursor, count, then name, cn, removed (0|1), json for every entity. The send path appends expected,
+// owner and token. The script tests run these args against the scripts, so positions here and in script.go change together.
 func buildEntityArgs(fingerprint string, retentionMs int64, cursorField string, cursor int64, ents []entity) []interface{} {
 	args := make([]interface{}, 0, 5+4*len(ents))
 	args = append(args, fingerprint, retentionMs, cursorField, cursor, len(ents))
@@ -1946,8 +1966,9 @@ func buildEntityArgs(fingerprint string, retentionMs int64, cursorField string, 
 	return args
 }
 
-// buildSegmentArgs returns the ARGV of SegmentScript: fingerprint, retentionMs, name, cursor field, cursor,
-// nAdd, nRemove, then the (key, cn) pairs of the additions and then of the removals.
+// buildSegmentArgs returns the leading ARGV of SegmentScript: fingerprint, retentionMs, name, cursor field, cursor,
+// nAdd, nRemove, then the (key, cn) pairs of the additions and then of the removals. The send path appends expected,
+// owner and token.
 func buildSegmentArgs(fingerprint string, retentionMs int64, name, cursorField string, cursor int64, adds, rems []segmentKey) []interface{} {
 	args := make([]interface{}, 0, 7+2*(len(adds)+len(rems)))
 	args = append(args, fingerprint, retentionMs, name, cursorField, cursor, len(adds), len(rems))
@@ -2160,10 +2181,17 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 		if last {
 			cur = g.cursorToSend(cursor, skipped || pending || g.whole || w.overflowFrozen())
 		}
-		args := append(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), w.opts.Owner, w.opts.Token)
+		expected := noCursor
+		if g.hasLast && !w.resyncPass {
+			expected = g.last
+		}
+		args := append(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), expected, w.opts.Owner, w.opts.Token)
 		if err := w.eval(what, script, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
+				if ErrorHasMarker(err, LostWriteMarker) {
+					g.hasLast = false
+				}
 			}
 			return err
 		}
@@ -2279,10 +2307,17 @@ func (w *Writer) writeSegment(name string, adds, rems []segmentKey, cursor int64
 		if last {
 			cur = g.cursorToSend(cursor, skipped || g.whole || w.overflowFrozen())
 		}
-		args := append(buildSegmentArgs(w.fingerprint, w.opts.Retention.Milliseconds(), name, field, cur, a, r), w.opts.Owner, w.opts.Token)
+		expected := noCursor
+		if g.hasLast && !w.resyncPass {
+			expected = g.last
+		}
+		args := append(buildSegmentArgs(w.fingerprint, w.opts.Retention.Milliseconds(), name, field, cur, a, r), expected, w.opts.Owner, w.opts.Token)
 		if err := w.eval("segment write", SegmentScript, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
+				if ErrorHasMarker(err, LostWriteMarker) {
+					g.hasLast = false
+				}
 			}
 			return err
 		}

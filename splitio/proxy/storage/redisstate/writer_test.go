@@ -858,7 +858,8 @@ func TestWriterSuccess(t *testing.T) {
 	assert.Equal(t, slices.Concat(e.w.keys.FlagScriptKeys(), []string{e.w.keys.Lease()}), calls[0].keys, "the lease key is the last KEY")
 	args := calls[0].args
 	assert.Equal(t, wtFingerprint, args[0])
-	assert.Len(t, args, 5+4+2, "ARGV carries no clock: the script reads Redis TIME; owner and token are the last two args")
+	assert.Len(t, args, 5+4+1+2, "ARGV carries no clock: the script reads Redis TIME; expected, owner and token are the last three args")
+	assert.Equal(t, noCursor, args[len(args)-3])
 	assert.Equal(t, testOwner, args[len(args)-2])
 	assert.Equal(t, testToken, args[len(args)-1])
 	assert.Equal(t, e.opts.Retention.Milliseconds(), args[1])

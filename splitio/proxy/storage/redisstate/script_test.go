@@ -212,17 +212,17 @@ type ent = entity
 type segKey = segmentKey
 
 func entityArgs(fp string, retention int64, cursorField string, cursor int64, ents ...ent) []interface{} {
-	return buildEntityArgs(fp, retention, cursorField, cursor, ents)
+	return append(buildEntityArgs(fp, retention, cursorField, cursor, ents), noCursor)
 }
 
 func segmentArgs(fp string, retention int64, name, cursorField string, cursor int64, adds, rems []segKey) []interface{} {
-	return buildSegmentArgs(fp, retention, name, cursorField, cursor, adds, rems)
+	return append(buildSegmentArgs(fp, retention, name, cursorField, cursor, adds, rems), noCursor)
 }
 
 func TestBuiltArgsRunAgainstScripts(t *testing.T) {
 	e := newScriptEnv(t)
 	ents := []ent{{"a", 5, false, `{"v":1}`}, {"b", 6, true, `{"v":2}`}}
-	require.Nil(t, e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(buildEntityArgs(testFp, testRetention, e.keys.FlagCursorField(), 7, ents))))
+	require.Nil(t, e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(append(buildEntityArgs(testFp, testRetention, e.keys.FlagCursorField(), 7, ents), noCursor))))
 
 	d := e.dump()
 	assert.Equal(t, map[string]string{"a": `{"v":1}`, "b": `{"v":2}`}, d[e.keys.FlagData()].Fields)
@@ -232,7 +232,7 @@ func TestBuiltArgsRunAgainstScripts(t *testing.T) {
 
 	adds := []segKey{{"k1", 3}}
 	rems := []segKey{{"k2", 4}}
-	require.Nil(t, e.client.Eval(SegmentScript, e.fenceKeys(e.keys.SegmentKeys("s")), fenceArgs(buildSegmentArgs(testFp, testRetention, "s", e.keys.SegmentCursorField("s"), 9, adds, rems))))
+	require.Nil(t, e.client.Eval(SegmentScript, e.fenceKeys(e.keys.SegmentKeys("s")), fenceArgs(append(buildSegmentArgs(testFp, testRetention, "s", e.keys.SegmentCursorField("s"), 9, adds, rems), noCursor))))
 
 	d = e.dump()
 	assert.Equal(t, map[string]float64{"k1": 3}, d[e.keys.SegmentActive("s")].Scores)
@@ -931,6 +931,15 @@ func TestScriptRejectsInvalidNumbers(t *testing.T) {
 	segCount := segmentArgs(testFp, testRetention, "seg.one", e.keys.SegmentCursorField("seg.one"), 1, []segKey{{"k1", 1}}, nil)
 	segCount[5] = "1.5"
 	rejected(e.client.Eval(SegmentScript, e.fenceKeys(sk), fenceArgs(segCount)))
+
+	flagExpected := append(buildEntityArgs(testFp, testRetention, cf, 6, []entity{{name: "a", cn: 5, json: `{}`}}), "1.5")
+	rejected(e.client.Eval(FlagScript, e.fenceKeys(fk), fenceArgs(flagExpected)))
+
+	segExpected := append(buildSegmentArgs(testFp, testRetention, "seg.one", e.keys.SegmentCursorField("seg.one"), 1, []segKey{{"k1", 1}}, nil), "1.5")
+	rejected(e.client.Eval(SegmentScript, e.fenceKeys(sk), fenceArgs(segExpected)))
+
+	validExpected := append(buildEntityArgs(testFp, testRetention, cf, 6, []entity{{name: "a", cn: 5, json: `{}`}}), noCursor)
+	require.NoError(t, e.client.Eval(FlagScript, e.fenceKeys(fk), fenceArgs(validExpected)))
 }
 
 func TestSegmentRegisteredOnFirstChunk(t *testing.T) {

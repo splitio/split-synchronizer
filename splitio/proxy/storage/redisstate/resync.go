@@ -381,6 +381,10 @@ func segmentAhead(s SegmentState, field string, fields map[string]string) bool {
 // cursor over a partial segment.
 func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]string, frozen bool) error {
 	if segmentAhead(s, field, fields) {
+		if stored := storedCursor(fields, field); stored >= 0 {
+			g := w.freezeOf(field)
+			g.last, g.hasLast = stored, true
+		}
 		return nil
 	}
 	if !frozen && storedCursor(fields, field) >= s.ChangeNumber {
@@ -389,6 +393,10 @@ func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]str
 			return fmt.Errorf("checking segment %q: %w", s.Name, err)
 		}
 		if intact {
+			if stored := storedCursor(fields, field); stored >= 0 {
+				g := w.freezeOf(field)
+				g.last, g.hasLast = stored, true
+			}
 			return nil
 		}
 		w.logger.Warning(fmt.Sprintf("redis state: segment %s has a current cursor but a different key count in Redis, rewriting it", s.Name))
