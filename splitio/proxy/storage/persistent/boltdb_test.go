@@ -122,6 +122,34 @@ func TestMoveToRefusesForeignNonEmptyFileBytesUnchanged(t *testing.T) {
 	requireNoMoveTempFiles(t, destination)
 }
 
+func TestMoveToDamagedFileNamesRemedy(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	damaged := []byte(strings.Repeat("x", 200))
+	if err := os.WriteFile(destination, damaged, 0o600); err != nil {
+		t.Fatalf("write damaged file: %v", err)
+	}
+	before := sha256.Sum256(damaged)
+
+	err := db.MoveTo(destination)
+	if err == nil {
+		t.Fatal("MoveTo accepted a damaged non-empty file")
+	}
+	if !strings.Contains(err.Error(), "delete") {
+		t.Errorf("MoveTo error = %q, want deletion remedy", err)
+	}
+	after, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatalf("read damaged file: %v", err)
+	}
+	if sha256.Sum256(after) != before {
+		t.Errorf("damaged file bytes changed: before %x, after %x", before, sha256.Sum256(after))
+	}
+	requireMoveTestValue(t, db, "candidate")
+	requireNoMoveTempFiles(t, destination)
+}
+
 func TestMoveToRefusesLockedFile(t *testing.T) {
 	db := newMoveTestWrapper(t)
 	putMoveTestValue(t, db, "candidate")
@@ -163,6 +191,30 @@ func TestCopyBoltFileSourceCloseFailureRemovesTemporaryFile(t *testing.T) {
 	}
 	if _, statErr := os.Stat(tmpPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Errorf("temporary file remains after source close failure: %v", statErr)
+	}
+	requireNoMoveTempFiles(t, destination)
+}
+
+func TestCopyBoltFileSyncFailureRemovesTemporaryFile(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source.db")
+	if err := os.WriteFile(source, []byte("candidate"), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	syncErr := errors.New("injected sync failure")
+	originalSync := syncBoltFile
+	syncBoltFile = func(*os.File) error { return syncErr }
+	t.Cleanup(func() { syncBoltFile = originalSync })
+
+	tmpPath, err := copyBoltFile(source, destination)
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("copyBoltFile error = %v, want injected sync failure", err)
+	}
+	if tmpPath == "" {
+		t.Fatal("copyBoltFile did not return the failed temporary path")
+	}
+	if _, statErr := os.Stat(tmpPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("temporary file remains after sync failure: %v", statErr)
 	}
 	requireNoMoveTempFiles(t, destination)
 }

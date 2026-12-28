@@ -72,7 +72,7 @@ func (b *BoltDBWrapper) MoveTo(path string) error {
 		if info.Size() > 0 {
 			existing, openErr := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
 			if openErr != nil {
-				return fmt.Errorf("validating persistent database destination %q: %w", path, openErr)
+				return fmt.Errorf("validating persistent database destination %q: %w; if this file is the proxy's own persistent file, delete it, the contents are rebuilt at start", path, openErr)
 			}
 			if closeErr := existing.Close(); closeErr != nil {
 				return fmt.Errorf("closing persistent database destination %q after validation: %w", path, closeErr)
@@ -117,6 +117,7 @@ var openBoltSource = func(sourcePath string) (io.ReadCloser, error) {
 }
 
 var renameBoltFile = os.Rename
+var syncBoltFile = (*os.File).Sync
 
 func copyBoltFile(sourcePath, destinationPath string) (tmpPath string, err error) {
 	source, err := openBoltSource(sourcePath)
@@ -146,6 +147,9 @@ func copyBoltFile(sourcePath, destinationPath string) (tmpPath string, err error
 	defer func() { err = errors.Join(err, source.Close()) }()
 	if _, err = io.Copy(tmp, source); err != nil {
 		return tmpPath, fmt.Errorf("copying temporary boot database beside %q: %w", destinationPath, err)
+	}
+	if err = syncBoltFile(tmp); err != nil {
+		return tmpPath, fmt.Errorf("syncing persistent database temporary file beside %q: %w", destinationPath, err)
 	}
 	if err = tmp.Close(); err != nil {
 		return tmpPath, fmt.Errorf("closing persistent database temporary file beside %q: %w", destinationPath, err)
