@@ -49,6 +49,34 @@ func TestRefusedResyncArmsSlowResync(t *testing.T) {
 	assert.False(t, f.env.w.Status().Healthy)
 }
 
+func TestRefusedSegmentRepairArmsSlowResync(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var repairs atomic.Int64
+	e.client.fail = func(_ int, call wtCall) error {
+		if call.script == SegmentRepairScript {
+			repairs.Add(1)
+			return errors.New("NOPERM this user has no permissions to run a script")
+		}
+		return nil
+	}
+	src := &wtSource{segs: []SegmentState{{
+		Name:         "s",
+		Active:       map[string]int64{"key": 1},
+		ChangeNumber: 1,
+	}}}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the refused segment repair", func() bool {
+		return repairs.Load() == 1 && !e.w.Status().Healthy
+	})
+	e.settleTicks(tick)
+
+	assert.Equal(t, e.clock.Now().Add(slowResyncInterval), e.w.slowResyncAt)
+	assert.Equal(t, int64(1), repairs.Load(), "a refused repair does not immediately request another pass")
+}
+
 func TestRefusedResyncDoesNotSpin(t *testing.T) {
 	f := newRecoveryFixture(t, errors.New("NOPERM this user has no permissions to run a script"))
 	for want := int64(2); want <= 3; want++ {

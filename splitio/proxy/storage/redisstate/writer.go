@@ -1497,7 +1497,7 @@ func (w *Writer) run(source Source) {
 			}
 			resyncDrops = 0
 			w.slowResyncAt = time.Time{}
-			if err == nil && w.refusedInResync {
+			if w.refusedInResync {
 				w.armSlowResync()
 			}
 			if err != nil && !errors.Is(err, ErrEnvironmentMismatch) && !errors.Is(err, ErrFenced) {
