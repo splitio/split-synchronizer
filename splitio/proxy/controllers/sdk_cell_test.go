@@ -1620,20 +1620,110 @@ func TestOldSinceRoutesUpstreamWithoutCaching(t *testing.T) {
 	})
 }
 
+func TestSDKFailuresLogCellAndRoute(t *testing.T) {
+	tests := []struct {
+		name   string
+		path   string
+		route  string
+		status int
+		cause  string
+		setup  func(*testCellRuntime)
+	}{
+		{
+			name:   "split_storage",
+			path:   "/api/splitChanges?since=5&rbSince=-1&s=1.3",
+			route:  "/api/splitChanges",
+			status: http.StatusInternalServerError,
+			cause:  "forced split storage failure",
+			setup: func(runtime *testCellRuntime) {
+				splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+				splits.On("ChangesSince", int64(5), []string(nil)).Return((*dtos.SplitChangesDTO)(nil), errors.New("forced split storage failure")).Once()
+			},
+		},
+		{
+			name:   "split_upstream",
+			path:   "/api/splitChanges?since=5&rbSince=-1&s=1.3",
+			route:  "/api/splitChanges",
+			status: http.StatusInternalServerError,
+			cause:  "forced upstream failure",
+			setup: func(runtime *testCellRuntime) {
+				splits := runtime.deps.SplitStorage.(*psmocks.ProxySplitStorageMock)
+				splits.On("ChangesSince", int64(5), []string(nil)).Return((*dtos.SplitChangesDTO)(nil), storage.ErrSinceParamTooOld).Once()
+				runtime.deps.Fetcher = upstreamFetcherFunc(func(*service.FlagRequestParams) (dtos.FFResponse, error) {
+					return nil, errors.New("forced upstream failure")
+				})
+			},
+		},
+		{
+			name:   "segment_not_found",
+			path:   "/api/segmentChanges/segment-a?since=-1",
+			route:  "/api/segmentChanges/:name",
+			status: http.StatusNotFound,
+			cause:  "not present",
+			setup: func(runtime *testCellRuntime) {
+				segments := &psmocks.ProxySegmentStorageMock{}
+				segments.On("ChangesSince", "segment-a", int64(-1)).Return((*dtos.SegmentChangesDTO)(nil), storage.ErrSegmentNotFound).Once()
+				runtime.deps.SegmentStorage = segments
+			},
+		},
+		{
+			name:   "segment_storage",
+			path:   "/api/segmentChanges/segment-a?since=-1",
+			route:  "/api/segmentChanges/:name",
+			status: http.StatusInternalServerError,
+			cause:  "forced segment changes failure",
+			setup: func(runtime *testCellRuntime) {
+				segments := &psmocks.ProxySegmentStorageMock{}
+				segments.On("ChangesSince", "segment-a", int64(-1)).Return((*dtos.SegmentChangesDTO)(nil), errors.New("forced segment changes failure")).Once()
+				runtime.deps.SegmentStorage = segments
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := newSplitCellRuntime("cell-a", 1)
+			tc.setup(runtime)
+			logger := &recordingLogger{}
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, tc.path, "sdk-a"))
+			require.Equal(t, tc.status, response.Code)
+			require.Equal(t, 1, logger.count(tc.cause), "underlying failure was not logged exactly once")
+			require.True(t, logger.contains(tc.route), "registered route was not logged")
+			require.True(t, logger.contains("cell-a"), "resolved cell was not logged")
+			require.False(t, logger.contains("sdk-a"), "credential reached the log sink")
+			require.False(t, logger.contains("Authorization"), "credential header reached the log sink")
+		})
+	}
+}
+
 func TestSDKHandlersDoNotLogUserKey(t *testing.T) {
 	const userKey = "raw-user-key-that-must-not-be-logged"
-	runtime := newSplitCellRuntime("cell-a", 1)
-	segments := &psmocks.ProxySegmentStorageMock{}
-	segments.On("SegmentsFor", userKey).Return([]string(nil), errors.New("forced segment lookup failure")).Twice()
-	runtime.deps.SegmentStorage = segments
-	logger := &recordingLogger{}
-	fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
-	for _, path := range []string{"/api/mySegments/" + userKey, "/api/memberships/" + userKey} {
-		response := httptest.NewRecorder()
-		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, path, "sdk-a"))
-		require.Equal(t, http.StatusInternalServerError, response.Code)
+	for _, tc := range []struct {
+		name  string
+		path  string
+		route string
+	}{
+		{name: "my_segments", path: "/api/mySegments/" + userKey, route: "/api/mySegments/:key"},
+		{name: "memberships", path: "/api/memberships/" + userKey, route: "/api/memberships/:key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := newSplitCellRuntime("cell-a", 1)
+			segments := &psmocks.ProxySegmentStorageMock{}
+			segments.On("SegmentsFor", userKey).Return([]string(nil), errors.New("forced segment lookup failure")).Once()
+			runtime.deps.SegmentStorage = segments
+			logger := &recordingLogger{}
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 1<<20, logger)
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, tc.path, "sdk-a"))
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+			require.True(t, logger.contains("forced segment lookup failure"), "underlying error was not logged")
+			require.True(t, logger.contains(tc.route), "registered route was not logged")
+			require.True(t, logger.contains("cell-a"), "resolved cell was not logged")
+			require.False(t, logger.contains(userKey), "raw user key reached the log sink")
+			require.False(t, logger.contains("sdk-a"), "credential reached the log sink")
+			require.False(t, logger.contains("Authorization"), "credential header reached the log sink")
+			segments.AssertExpectations(t)
+		})
 	}
-	require.True(t, logger.contains("forced segment lookup failure"), "underlying error was not logged")
-	require.False(t, logger.contains(userKey), "raw user key reached the log sink")
-	segments.AssertExpectations(t)
 }
