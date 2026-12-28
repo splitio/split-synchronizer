@@ -36,22 +36,52 @@ func (h *HistoricChangesImpl) GetUpdatedSince(since int64, flagSets []string) []
 
 func (h *HistoricChangesImpl) Update(toAdd []dtos.SplitDTO, toRemove []dtos.SplitDTO, newCN int64) {
 	h.mutex.Lock()
-	h.updateFrom(toAdd)
-	h.updateFrom(toRemove)
+	index := h.bulkIndex(len(toAdd) + len(toRemove))
+	h.updateFrom(toAdd, index)
+	h.updateFrom(toRemove, index)
 	sort.Slice(h.data, func(i, j int) bool { return h.data[i].LastUpdated < h.data[j].LastUpdated })
 	h.mutex.Unlock()
 }
 
 // public interface ends here
 
-func (h *HistoricChangesImpl) updateFrom(source []dtos.SplitDTO) {
+// bulkIndexThreshold is the batch size from which Update resolves names through a map instead of one linear search per
+// row. A restore hands over every persisted row in one call, which made the linear search quadratic; a streaming update
+// carries a handful of rows and keeps the allocation-free search.
+const bulkIndexThreshold = 64
+
+// bulkIndex maps each stored name to its position in h.data for the duration of one Update, or returns nil for a small
+// batch. Positions stay valid because rows are only appended until the sort at the end of Update.
+func (h *HistoricChangesImpl) bulkIndex(incoming int) map[string]int {
+	if incoming < bulkIndexThreshold {
+		return nil
+	}
+	index := make(map[string]int, len(h.data)+incoming)
+	for idx := range h.data {
+		index[h.data[idx].Name] = idx
+	}
+	return index
+}
+
+func (h *HistoricChangesImpl) updateFrom(source []dtos.SplitDTO, index map[string]int) {
 	for idx := range source {
-		if current := h.findByName(source[idx].Name); current != nil {
+		var current *FeatureView
+		if index != nil {
+			if pos, ok := index[source[idx].Name]; ok {
+				current = &h.data[pos]
+			}
+		} else {
+			current = h.findByName(source[idx].Name)
+		}
+		if current != nil {
 			current.updateFrom(&source[idx])
 		} else {
 			var toAdd FeatureView
 			toAdd.updateFrom(&source[idx])
 			h.data = append(h.data, toAdd)
+			if index != nil {
+				index[toAdd.Name] = len(h.data) - 1
+			}
 		}
 	}
 }

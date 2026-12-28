@@ -125,12 +125,12 @@ var (
 	transientTexts = []string{"ERR max number of clients reached", "redis: connection pool timeout", "redis: client is closed"}
 	// configHeads are replies that mean the writer is configured against the wrong endpoint
 	configHeads    = []string{"READONLY"}
-	permanentHeads = []string{"PROXY_BAD_ARGS", "PROXY_DATA_WRONGTYPE", "WRONGTYPE", "CROSSSLOT", "NOPERM"}
+	permanentHeads = []string{"PROXY_BAD_ARGS", "PROXY_DATA_WRONGTYPE", "PROXY_PURGE_INVALID", "WRONGTYPE", "CROSSSLOT", "NOPERM"}
 )
 
 // classify maps a Redis or client error to its class. The order is the table: configuration (READONLY) and transient first (even inside a Lua
-// wrapper), then the environment mismatch and fenced markers, then permanent (a permanent marker or a Lua runtime error), and
-// anything else is unknown.
+// wrapper), then exact-head purge-invalid so member text cannot trigger environment or fenced handling, then those markers, then
+// permanent (another permanent marker or a Lua runtime error), and anything else is unknown.
 func classify(err error) errClass {
 	msg := err.Error()
 	head := errHead(msg)
@@ -141,6 +141,8 @@ func classify(err error) errClass {
 	case slices.Contains(transientHeads, head), slices.Contains(transientTexts, msg), errors.As(err, &netErr),
 		errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.EPIPE):
 		return errTransient
+	case head == PurgeInvalidMarker:
+		return errPermanent
 	case ErrorHasMarker(err, EnvMismatchMarker):
 		return errEnvMismatch
 	case ErrorHasMarker(err, FencedMarker):
@@ -419,6 +421,8 @@ type Writer struct {
 
 	// tick is the maintenance tick the worker reads in next(). Nil means run creates a ticker; a test sets a channel before Start.
 	tick <-chan time.Time
+	// beforeSelect is a nil-by-default test seam invoked after the empty-queue unlock and before next selects.
+	beforeSelect func()
 	// slowResyncAt, purgeAt and purgeDue are owned by the worker goroutine. A zero time means not armed.
 	slowResyncAt time.Time
 	purgeAt      time.Time
@@ -624,16 +628,22 @@ func (w *Writer) Dead() bool {
 	return w.dead || w.mismatch || w.fenced
 }
 
-// Abort stops the writer without a drain: pending and in-flight changes are dropped and the worker is stopped (a Stop
-// already waiting on the drain returns early). It returns after the worker has exited, so it waits for the in-flight
-// Eval or Source callback to return; that wait is bounded by the client timeouts. It is idempotent and safe to call
-// together with Stop. It logs at Error only when changes were dropped.
-func (w *Writer) Abort() {
+// BeginAbort makes the writer refuse every new change and tells the worker to stop at once. It never blocks and does
+// not wait for the worker: call Abort for that. It is idempotent and safe to call together with Stop and Abort.
+func (w *Writer) BeginAbort() {
 	w.abort.Store(true)
 	w.stopOnce.Do(func() {
 		w.drainUntil = w.now()
 		close(w.stop)
 	})
+}
+
+// Abort stops the writer without a drain: pending and in-flight changes are dropped and the worker is stopped (a Stop
+// already waiting on the drain returns early). It returns after the worker has exited, so it waits for the in-flight
+// Eval or Source callback to return; that wait is bounded by the client timeouts. It is idempotent and safe to call
+// together with Stop. It logs at Error only when changes were dropped.
+func (w *Writer) Abort() {
+	w.BeginAbort()
 	dropped := w.waitAndDrop()
 	msg := fmt.Sprintf("redis state writer aborted, %d queued changes dropped without a drain, their cursors were not written so Redis stays behind the source", dropped)
 	if dropped > 0 {
@@ -714,7 +724,7 @@ func (w *Writer) Reset() error {
 //  1. HGetAll meta, read only.
 //  2. 'meta' calls HDEL every meta field except fence, fingerprint and the segment cursors (flags.till and rbs.till
 //     included), so the reader is invalid before any data key goes.
-//  3. 'del' calls, each with at most resetBatch data keys: the 7 fixed keys first, then each segment's three keys
+//  3. 'del' calls, each with at most resetBatch data keys: the 9 fixed keys first, then each segment's three keys
 //     together with its cursor field as ARGV, so a segment and its cursor leave in the same call and never straddle two.
 //     An aborted Reset leaves only the segments not yet deleted, each still with its cursor, so a rerun deletes them.
 //  4. 'fingerprint' sets meta fingerprint to the writer's own, taking over a foreign one.
@@ -759,6 +769,7 @@ func (w *Writer) resetFenced() error {
 	for _, key := range []string{
 		k.PurgeLast(), k.FlagData(), k.FlagIndex(), k.FlagRemoved(),
 		k.RuleBasedSegmentData(), k.RuleBasedSegmentIndex(), k.RuleBasedSegmentRemoved(),
+		k.FlagPurged(), k.RuleBasedSegmentPurged(),
 	} {
 		units = append(units, unit{keys: []string{key}})
 	}
@@ -1575,12 +1586,21 @@ func (w *Writer) next() (job, bool) {
 			}
 		}
 		w.mtx.Unlock()
+		if w.beforeSelect != nil {
+			w.beforeSelect()
+		}
 
 		select {
 		case <-w.signal:
 		case <-w.tick:
 			w.onTick()
 		case <-w.stop:
+			w.mtx.Lock()
+			serveQueuedChanges := !w.aborted() && !w.fenced && !w.mismatch && len(w.queue) > 0
+			w.mtx.Unlock()
+			if serveQueuedChanges {
+				continue
+			}
 			return job{}, false
 		}
 	}
@@ -1835,10 +1855,10 @@ func (w *Writer) write(c *change) (bool, error) {
 	switch c.kind {
 	case kindFlags:
 		ents, skipped := w.flagEntities(c.flags, c.removals)
-		return w.writeEntities("flag write", FlagScript, w.keys.FlagKeys(), w.keys.FlagCursorField(), ents, c.cn, skipped)
+		return w.writeEntities("flag write", FlagScript, w.keys.FlagScriptKeys(), w.keys.FlagCursorField(), ents, c.cn, skipped)
 	case kindRuleBasedSegments:
 		ents, skipped := w.rbsEntities(c.rbs, c.removals)
-		return w.writeEntities("rule-based segment write", RuleBasedSegmentScript, w.keys.RuleBasedSegmentKeys(), w.keys.RuleBasedSegmentCursorField(), ents, c.cn, skipped)
+		return w.writeEntities("rule-based segment write", RuleBasedSegmentScript, w.keys.RuleBasedSegmentScriptKeys(), w.keys.RuleBasedSegmentCursorField(), ents, c.cn, skipped)
 	default:
 		return w.writeSegment(c.segment, c.adds, c.rems, c.cn, false)
 	}

@@ -26,7 +26,9 @@ var errSegmentCollectionNotRestorable = errors.New("segment collection does not 
 // ApplyCommittedCursors sets the committed change numbers from a BootValid state. Items above a cursor (the writer
 // can leave them while a cursor is frozen) stay in the storages, but the till served for incremental requests is
 // capped at the cursor until the first sync succeeds: call LiftServedTillCap on the splits and rule-based segments
-// and LiftServedTillCaps on the segments then. Negative cursors and state.SkippedSegments are skipped.
+// and LiftServedTillCaps on the segments then. Negative cursors and state.SkippedSegments are skipped. A rule-based
+// segments cursor of 0 is skipped too: an older writer persisted the empty Bolt value 0 for "none", and restoring it
+// would send rbSince=0 upstream instead of the rbSince=-1 of a cold start.
 func ApplyCommittedCursors(
 	state redisstate.BootState,
 	splits *ProxySplitStorageImpl,
@@ -45,7 +47,7 @@ func ApplyCommittedCursors(
 		splits.CapServedTill(state.FlagCursor)
 	}
 
-	if state.RuleBasedSegmentCursor >= 0 {
+	if state.RuleBasedSegmentCursor > 0 {
 		if err := rbs.SetChangeNumber(state.RuleBasedSegmentCursor); err != nil {
 			return fmt.Errorf("error applying rule-based segments cursor %d: %w", state.RuleBasedSegmentCursor, err)
 		}
