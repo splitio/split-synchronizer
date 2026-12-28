@@ -86,7 +86,7 @@ func (w *Writer) resync(source Source) error {
 	ents, skipped := w.flagEntities(all, removals)
 	skipped = append(skipped, goneSkipped...)
 	released := w.releaseGroup(w.keys.FlagCursorField())
-	if _, err := w.writeEntities("flag resync", FlagScript, w.keys.FlagKeys(), w.keys.FlagCursorField(), ents, flagsCn, skipped); err != nil {
+	if _, err := w.writeEntities("flag resync", FlagScript, w.keys.FlagScriptKeys(), w.keys.FlagCursorField(), ents, flagsCn, skipped); err != nil {
 		w.restoreGroup(w.keys.FlagCursorField(), released)
 		return fmt.Errorf("writing flags: %w", err)
 	}
@@ -121,7 +121,7 @@ func (w *Writer) resync(source Source) error {
 	rbsEnts, rbsSkipped := w.rbsEntities(allRBS, rbsRemovals)
 	rbsSkipped = append(rbsSkipped, goneRBSSkipped...)
 	releasedRBS := w.releaseGroup(w.keys.RuleBasedSegmentCursorField())
-	if _, err := w.writeEntities("rule-based segment resync", RuleBasedSegmentScript, w.keys.RuleBasedSegmentKeys(), w.keys.RuleBasedSegmentCursorField(), rbsEnts, rbsCn, rbsSkipped); err != nil {
+	if _, err := w.writeEntities("rule-based segment resync", RuleBasedSegmentScript, w.keys.RuleBasedSegmentScriptKeys(), w.keys.RuleBasedSegmentCursorField(), rbsEnts, rbsCn, rbsSkipped); err != nil {
 		w.restoreGroup(w.keys.RuleBasedSegmentCursorField(), releasedRBS)
 		return fmt.Errorf("writing rule-based segments: %w", err)
 	}
@@ -454,10 +454,11 @@ func (w *Writer) purge() error {
 	batch := w.purgeBatch()
 	retention := w.opts.Retention.Milliseconds()
 	type target struct {
+		label   string
 		keys    []string
 		hasData string
 	}
-	targets := []target{{w.keys.FlagKeys(), "1"}, {w.keys.RuleBasedSegmentKeys(), "1"}}
+	targets := []target{{"flags", w.keys.FlagScriptKeys(), "1"}, {"rule-based segments", w.keys.RuleBasedSegmentScriptKeys(), "1"}}
 	for _, t := range targets {
 		for iter := 1; ; iter++ {
 			if w.stopped() {
@@ -468,7 +469,12 @@ func (w *Writer) purge() error {
 				break
 			}
 			err := w.retry("expiry purge", func() error {
-				return w.writeEval(PurgeScript, slices.Concat(t.keys, []string{w.keys.PurgeLast(), w.keys.Lease()}), w.fingerprint, retention, batch, t.hasData, w.opts.Owner, w.opts.Token)
+				err := w.writeEval(PurgeScript, slices.Concat(t.keys, []string{w.keys.PurgeLast(), w.keys.Lease()}), w.fingerprint, retention, batch, t.hasData, w.opts.Owner, w.opts.Token)
+				if err != nil && errHead(err.Error()) == PurgeInvalidMarker {
+					// Keep the Redis error first so retry's exact-head classification still sees the marker.
+					return fmt.Errorf("%w: purging %s", err, t.label)
+				}
+				return err
 			})
 			if err != nil {
 				return err

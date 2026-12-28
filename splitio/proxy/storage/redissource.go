@@ -24,20 +24,10 @@ func NewRedisStateSource(splits *ProxySplitStorageImpl, rbs *ProxyRuleBasedSegme
 
 var _ redisstate.Source = (*RedisStateSource)(nil)
 
-// Flags returns all flags (archived included) and the flag change number; the cursor is never ahead of the returned data
+// Flags returns all flags (archived included) and the flag change number; the cursor is never ahead of the returned data.
+// It reads the in-memory view, not Bolt: a Bolt write that failed still leaves the flag in memory.
 func (s *RedisStateSource) Flags() ([]dtos.SplitDTO, int64, error) {
-	// The cursor is read before the data: a concurrent Update can only leave the cursor behind the data read
-	cn := s.splits.db.ChangeNumber()
-	all, err := s.splits.db.FetchAll()
-	if err != nil {
-		if errors.Is(err, persistent.ErrorBucketNotFound) {
-			if cn > 0 {
-				return nil, 0, fmt.Errorf("flags bucket is missing while change number is %d: %w", cn, err)
-			}
-			return []dtos.SplitDTO{}, cn, nil
-		}
-		return nil, 0, fmt.Errorf("reading flags: %w", err)
-	}
+	all, cn := s.splits.completeSnapshot()
 	for idx := range all {
 		// Flags outside the configured flag sets are kept locally but must reach Redis as removed, as on the live path
 		if all[idx].Status == constants.SplitStatusActive && !s.splits.flagSets.Instersect(all[idx].Sets) {
@@ -47,23 +37,10 @@ func (s *RedisStateSource) Flags() ([]dtos.SplitDTO, int64, error) {
 	return all, cn, nil
 }
 
-// RuleBasedSegments returns all rule-based segments and their change number; the cursor is never ahead of the returned data
+// RuleBasedSegments returns all rule-based segments and their change number; the cursor is never ahead of the returned data.
+// It reads the in-memory view, not Bolt, as Flags does.
 func (s *RedisStateSource) RuleBasedSegments() ([]dtos.RuleBasedSegmentDTO, int64, error) {
-	// The cursor is read before the data, as in Flags
-	cn := s.rbs.db.ChangeNumber()
-	all, err := s.rbs.db.FetchAll()
-	if err != nil {
-		if errors.Is(err, persistent.ErrorBucketNotFound) {
-			if cn > 0 {
-				return nil, 0, fmt.Errorf("rule-based segments bucket is missing while change number is %d: %w", cn, err)
-			}
-			return []dtos.RuleBasedSegmentDTO{}, noRuleBasedSegmentsCursor(cn), nil
-		}
-		return nil, 0, fmt.Errorf("reading rule-based segments: %w", err)
-	}
-	if len(all) == 0 {
-		cn = noRuleBasedSegmentsCursor(cn)
-	}
+	all, cn := s.rbs.completeSnapshot()
 	return all, cn, nil
 }
 

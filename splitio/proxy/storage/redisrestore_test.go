@@ -605,6 +605,7 @@ func TestRedisStateSourceReadsRestoredBolt(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(4), flagCN)
 	assert.ElementsMatch(t, []string{"f1", "f2"}, splitNames(flags))
+	assert.Equal(t, map[string]string{"f1": "ACTIVE", "f2": "ARCHIVED"}, flagStatuses(flags))
 
 	rbAll, rbCN, err := src.RuleBasedSegments()
 	require.NoError(t, err)

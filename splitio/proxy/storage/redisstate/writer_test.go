@@ -195,6 +195,7 @@ func wtResetFixture(t *testing.T, c *wtClient) (*wtEnv, []string) {
 	want := []string{
 		u.PurgeLast(), u.FlagData(), u.FlagIndex(), u.FlagRemoved(),
 		u.RuleBasedSegmentData(), u.RuleBasedSegmentIndex(), u.RuleBasedSegmentRemoved(),
+		u.FlagPurged(), u.RuleBasedSegmentPurged(),
 		u.SegmentActive("s1"), u.SegmentTombstones("s1"), u.SegmentRemovalClock("s1"),
 		u.SegmentActive("s2"), u.SegmentTombstones("s2"), u.SegmentRemovalClock("s2"),
 		u.Meta(),
@@ -306,6 +307,7 @@ func TestResetKeepsMetaWhenDelFails(t *testing.T) {
 	flagAndRBS := []string{
 		u.PurgeLast(), u.FlagData(), u.FlagIndex(), u.FlagRemoved(),
 		u.RuleBasedSegmentData(), u.RuleBasedSegmentIndex(), u.RuleBasedSegmentRemoved(),
+		u.FlagPurged(), u.RuleBasedSegmentPurged(),
 	}
 	assert.Subset(t, delivered, flagAndRBS, "the keys of the batch before the failure are gone")
 	for _, k := range failedBatch {
@@ -853,7 +855,7 @@ func TestWriterSuccess(t *testing.T) {
 	calls := e.client.evals()
 	require.Len(t, calls, 1)
 	assert.Equal(t, FlagScript, calls[0].script)
-	assert.Equal(t, slices.Concat(e.w.keys.FlagKeys(), []string{e.w.keys.Lease()}), calls[0].keys, "the lease key is the last KEY")
+	assert.Equal(t, slices.Concat(e.w.keys.FlagScriptKeys(), []string{e.w.keys.Lease()}), calls[0].keys, "the lease key is the last KEY")
 	args := calls[0].args
 	assert.Equal(t, wtFingerprint, args[0])
 	assert.Len(t, args, 5+4+2, "ARGV carries no clock: the script reads Redis TIME; owner and token are the last two args")
@@ -1032,7 +1034,7 @@ func TestWriterCrashBetweenDataAndCursor(t *testing.T) {
 
 	var cursors []int64
 	for _, c := range e.client.evals() {
-		if slices.Equal(c.keys, slices.Concat(e.w.keys.FlagKeys(), []string{e.w.keys.Lease()})) {
+		if slices.Equal(c.keys, slices.Concat(e.w.keys.FlagScriptKeys(), []string{e.w.keys.Lease()})) {
 			cursors = append(cursors, wtFlagCursor(c.args))
 		}
 	}
@@ -4136,7 +4138,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 			assert.Equal(t, int64(2), w.Status().DroppedChanges)
 			assert.Equal(t, 0, w.Status().PendingChanges, "Stop empties the queue it reported as dropped")
 
-			fk := e.keys.FlagKeys()
+			fk := e.keys.FlagScriptKeys()
 			d := e.dump()
 			assert.Equal(t, "1", d[e.keys.Meta()].Fields[e.keys.FlagCursorField()], "the dropped flag change never moved the cursor")
 			assert.Len(t, d[fk[2]].Scores, 1, "f2 was not written")
@@ -4256,6 +4258,21 @@ func TestStartupPurgeLogsFailureAndReturnsNil(t *testing.T) {
 	c.meta = map[string]string{}
 	assert.NoError(t, e.w.startupPurge())
 	assert.GreaterOrEqual(t, e.log.errorCount(), 1)
+}
+
+func TestStartupPurgeLogsPurgeInvalidTargetAndMember(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.meta = map[string]string{}
+	e.client.purgeFail = func(int, wtCall) error {
+		return fmt.Errorf("ERR user_script:12: %s member=%q", PurgeInvalidMarker, `bad "quoted" name`)
+	}
+
+	assert.NoError(t, e.w.startupPurge())
+	assert.Len(t, e.client.purgeEvals(), 1, "a permanent startup refusal is not retried and stops before rule-based segments")
+	assert.Contains(t, e.log.errorText(), "purging flags")
+	assert.Contains(t, e.log.errorText(), `member="bad \"quoted\" name"`)
+	assert.Contains(t, e.w.Status().LastError, "purging flags")
+	assert.Contains(t, e.w.Status().LastError, `member="bad \"quoted\" name"`)
 }
 
 // a purge refused with READONLY is logged once by enterReadOnly, not again by the purge handler
@@ -4589,7 +4606,7 @@ func TestCursorOnlyRefusalIsLoggedAndFreezes(t *testing.T) {
 	e := newWtEnv(t, wtOptions())
 	e.client.fail = func(int, wtCall) error { return errors.New("PROXY_BAD_ARGS cursor") }
 	field := e.w.keys.FlagCursorField()
-	refused, err := e.w.writeEntities("flag write", FlagScript, e.w.keys.FlagKeys(), field, nil, 5, nil)
+	refused, err := e.w.writeEntities("flag write", FlagScript, e.w.keys.FlagScriptKeys(), field, nil, 5, nil)
 	require.NoError(t, err)
 	assert.True(t, refused)
 	assert.Contains(t, e.log.errorText(), "PROXY_BAD_ARGS", "the refusal of the cursor-only call is logged with the Redis text")
@@ -5146,14 +5163,15 @@ func TestResetStopsWithErrFencedWhenLeaseMoves(t *testing.T) {
 	ftSeedLease(t, srv, keys)
 	ctx := context.Background()
 
-	// 170 segments make 7 fixed data keys plus 510 segment keys. The first del batch takes the 7 fixed keys and
-	// 164 whole segments (499 keys, a segment never straddles batches); the second takes the other 6 segments.
+	// 170 segments make 9 fixed data keys plus 510 segment keys. The first del batch takes the 9 fixed keys and
+	// 163 whole segments (498 keys, a segment never straddles batches); the second takes the other 7 segments.
 	const segments = 170
-	const firstBatchSegments = (resetBatch - 7) / 3
+	const firstBatchSegments = (resetBatch - 9) / 3
 	fields := map[string]interface{}{"fingerprint": wtFingerprint, "flags.till": 1, "rbs.till": 1}
 	var allData []string
 	allData = append(allData, keys.PurgeLast(), keys.FlagData(), keys.FlagIndex(), keys.FlagRemoved(),
-		keys.RuleBasedSegmentData(), keys.RuleBasedSegmentIndex(), keys.RuleBasedSegmentRemoved())
+		keys.RuleBasedSegmentData(), keys.RuleBasedSegmentIndex(), keys.RuleBasedSegmentRemoved(),
+		keys.FlagPurged(), keys.RuleBasedSegmentPurged())
 	for i := 0; i < segments; i++ {
 		name := fmt.Sprintf("s%03d", i)
 		fields["seg."+name+".till"] = 1
@@ -5194,7 +5212,7 @@ func TestResetStopsWithErrFencedWhenLeaseMoves(t *testing.T) {
 
 	existing, err := srv.admin.Exists(ctx, allData...).Result()
 	require.NoError(t, err)
-	assert.Equal(t, int64(len(allData)-(7+3*firstBatchSegments)), existing, "only the first del batch may have removed data keys")
+	assert.Equal(t, int64(len(allData)-(9+3*firstBatchSegments)), existing, "only the first del batch may have removed data keys")
 }
 
 func TestResetWithStaleTokenDeletesNothing(t *testing.T) {
@@ -5596,4 +5614,88 @@ func TestReadOnlyFoundByPurgeIsCleared(t *testing.T) {
 		st := e.w.Status()
 		return st.Healthy && st.LastError == ""
 	})
+}
+
+// PROXY_PURGE_INVALID is a permanent refusal: the writer's retry helper does not retry a permanent class, so the purge
+// call is attempted once and the error is returned.
+func TestWriterPurgeInvalidIsPermanent(t *testing.T) {
+	assert.Equal(t, "PROXY_PURGE_INVALID", PurgeInvalidMarker)
+	assert.Equal(t, errPermanent, classify(errors.New("ERR user_script:12: PROXY_PURGE_INVALID script: 0, on @user_script:12")))
+	assert.Equal(t, errPermanent, classify(errors.New("PROXY_PURGE_INVALID")))
+	for _, marker := range []string{EnvMismatchMarker, FencedMarker} {
+		member := "bad " + marker
+		err := fmt.Sprintf("ERR user_script:12: %s member=%q script: 0, on @user_script:12", PurgeInvalidMarker, member)
+		assert.Equal(t, errPermanent, classify(errors.New(err)), "member text %q must not change the purge refusal class", member)
+	}
+
+	t.Run("returned error unwraps the Redis cause", func(t *testing.T) {
+		e := newWtEnv(t, wtOptions())
+		e.client.meta = map[string]string{}
+		cause := errors.New("original Redis detail")
+		e.client.purgeFail = func(int, wtCall) error {
+			return fmt.Errorf("ERR user_script:12: %s member=%q: %w", PurgeInvalidMarker, `bad "quoted" name`, cause)
+		}
+
+		err := e.w.purge()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, cause)
+		assert.ErrorIs(t, err, errChunkRejected)
+		assert.Contains(t, err.Error(), "purging flags")
+		assert.Contains(t, err.Error(), `member="bad \"quoted\" name"`)
+	})
+
+	for _, g := range entityGroups {
+		for _, marker := range []string{EnvMismatchMarker, FencedMarker} {
+			t.Run(g.name+" "+marker, func(t *testing.T) {
+				e := newScriptEnv(t)
+				member := "bad " + marker
+				k := g.keys(e)
+				require.Nil(t, g.write(e, testFp, testLongRetention, 9, ent{"good", 8, true, `{}`}, ent{member, 9, true, `{}`}))
+				require.Nil(t, e.client.Eval(`redis.call('ZREM', KEYS[1], ARGV[1]) return 1`, []string{k[2]}, member))
+				opts := wtOptions()
+				opts.Retention = time.Millisecond
+				rec := &recordingClient{PrefixedRedisClient: e.client}
+				w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
+				require.NoError(t, err)
+				newest := e.dump()[k[3]].Scores[member]
+				wtWaitUntil(t, "the Redis clock to pass the retention of the tombstones", func() bool {
+					return e.redisNowMs() >= newest+float64(opts.Retention.Milliseconds())+1
+				})
+				before := e.dumpAll()
+
+				err = w.purge()
+				require.Error(t, err)
+				target := "purging " + g.name
+				quotedMember := `member="` + member + `"`
+				assert.ErrorIs(t, err, errChunkRejected)
+				assert.NotErrorIs(t, err, ErrEnvironmentMismatch)
+				assert.NotErrorIs(t, err, ErrFenced)
+				assert.Contains(t, err.Error(), target)
+				assert.Contains(t, err.Error(), quotedMember)
+				assert.Contains(t, err.Error(), "user_script:", "the original Redis error text is retained")
+				st := w.Status()
+				assert.False(t, st.Healthy)
+				assert.False(t, st.EnvironmentMismatch)
+				assert.Contains(t, st.LastError, target)
+				assert.Contains(t, st.LastError, quotedMember)
+				purges := 0
+				for _, c := range rec.recorded() {
+					if c.script == PurgeScript {
+						purges++
+					}
+				}
+				wantPurges := 1
+				if g.name == "rule-based segments" {
+					wantPurges = 2
+				}
+				assert.Equal(t, wantPurges, purges, "one attempt for the failing target and no target after a flags failure")
+				after := e.dumpAll()
+				if g.name == "rule-based segments" {
+					assert.Equal(t, "0", after[e.keys.PurgeLast()].Str, "the preceding empty flags purge records its count")
+					delete(after, e.keys.PurgeLast())
+				}
+				assert.Equal(t, before, after, "the refused target wrote nothing")
+			})
+		}
+	}
 }
