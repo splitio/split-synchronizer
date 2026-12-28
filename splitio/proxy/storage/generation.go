@@ -418,7 +418,7 @@ func syncCandidateBuckets(ctx context.Context, candidateTx, destinationTx *bolt.
 
 // CommitIncremental writes only changed keys and writes the completed manifest last in the same transaction.
 // An older generation is rejected, and a repeat of the durable generation is accepted only as an exact retry.
-// A newer candidate identical to durable state returns ErrCandidatePersistenceUnchanged without writing.
+// A newer no-op candidate persists its generation marker without entity writes.
 func (c *CandidatePersistence) CommitIncremental(ctx context.Context, exactBoltPath string, manifest GenerationManifest) error {
 	return c.commitIncremental(ctx, exactBoltPath, manifest, nil)
 }
@@ -497,7 +497,8 @@ func (c *CandidatePersistence) commitIncremental(ctx context.Context, exactBoltP
 	if err != nil {
 		return abandon(err)
 	}
-	unchanged := hasPreviousManifest && entitiesEqual && sameManifestState(previousManifest, manifest)
+	unchanged := hasPreviousManifest && manifest.Generation == previousManifest.Generation &&
+		entitiesEqual && sameManifestState(previousManifest, manifest)
 	if hasPreviousManifest && manifest.Generation == previousManifest.Generation && !unchanged {
 		return abandon(fmt.Errorf("candidate diverges from durable generation %d", manifest.Generation))
 	}
