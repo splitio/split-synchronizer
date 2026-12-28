@@ -185,6 +185,72 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		}
 	})
 
+	t.Run("blocking Stop during drain records joined outcome", func(t *testing.T) {
+		started := make(chan *http.Request, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseTransport := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseTransport()
+		transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			started <- request
+			<-release
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		})
+		listener, err := impressionlistener.NewImpressionBulkListener("http://legacy.invalid", 2, &http.Client{Transport: transport})
+		require.NoError(t, err)
+		require.NoError(t, listener.Start())
+		require.NoError(t, listener.Submit(impressions, metadata))
+
+		var request *http.Request
+		select {
+		case request = <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("listener request did not start")
+		}
+		require.NoError(t, listener.Submit(impressions, metadata))
+		drainCtx := &drainReadyContext{Context: context.Background(), ready: make(chan struct{})}
+		drained := make(chan error, 1)
+		go func() { drained <- listener.Drain(drainCtx) }()
+		select {
+		case <-drainCtx.ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("drain did not reach its wait")
+		}
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- listener.Stop(true) }()
+		require.Eventually(t, func() bool {
+			return listener.LossCounters().Undrained == 2
+		}, 2*time.Second, time.Millisecond)
+		assert.NoError(t, request.Context().Err(), "Stop must not cancel the request it joins")
+		select {
+		case err := <-stopped:
+			t.Fatalf("Stop returned before the in-flight post completed: %v", err)
+		default:
+		}
+		releaseTransport()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop did not join the in-flight post")
+		}
+		select {
+		case err := <-drained:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Drain did not join the worker")
+		}
+		counters := listener.LossCounters()
+		assert.GreaterOrEqual(t, counters.Delivered, int64(1))
+		assert.Equal(t, int64(2), counters.Delivered+counters.TransportErrors+counters.Undrained)
+		assert.Zero(t, counters.QueueFull)
+		assert.Zero(t, counters.TransportErrors)
+	})
+
 	t.Run("expired drain counts queued and in flight work as undrained", func(t *testing.T) {
 		started := make(chan struct{}, 1)
 		cancelled := make(chan struct{})

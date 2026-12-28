@@ -212,7 +212,7 @@ func (l *ImpressionBulkListenerImpl) Stop(blocking bool) error {
 		return ErrNotRunning
 	}
 	doneCh := l.doneCh
-	l.joinedStop = blocking && !l.draining
+	l.joinedStop = blocking
 	l.stopLocked()
 	l.mu.Unlock()
 
