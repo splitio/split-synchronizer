@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/optimized"
@@ -251,6 +252,7 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("replacing rule-based segment snapshot, history and cursor: %v", recovered)
+			p.logger.Error(fmt.Sprintf("replacing rule-based segment snapshot, history and cursor panicked (%T)\n%s", recovered, debug.Stack()))
 		}
 	}()
 
