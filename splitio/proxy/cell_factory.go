@@ -47,6 +47,7 @@ type cellGenerationSource struct {
 
 type cellRuntime struct {
 	coordinator    cellRefreshCoordinator
+	restoreMutex   sync.Mutex
 	entry          *CellEntry
 	advanced       conf.AdvancedConfig
 	upstream       *api.SplitAPI
@@ -76,12 +77,14 @@ type MultiEnvironmentRuntime struct {
 	cells          map[string]*cellRuntime
 	order          []string
 
-	lifecycleMu sync.Mutex
-	closed      bool
-	started     bool
-	cancel      context.CancelFunc
-	workers     sync.WaitGroup
-	workerCount int
+	lifecycleMu  sync.Mutex
+	closed       bool
+	started      bool
+	cancel       context.CancelFunc
+	workers      sync.WaitGroup
+	workerCount  int
+	shutdownDone chan struct{}
+	shutdownErr  error
 }
 
 // NewMultiEnvironmentRuntime constructs all cell dependencies atomically. Any
@@ -272,37 +275,8 @@ func (r *MultiEnvironmentRuntime) resolve(reference string) (*cellRuntime, error
 	return cell, nil
 }
 
-// Close releases every constructed cell in reverse construction order. Real
-// Bolt paths are closed, never deleted, and diagnostics retain only cell names.
+// Close releases every constructed cell and preserves the legacy unbounded cleanup path.
+// Real Bolt paths are closed, never deleted, and diagnostics retain only cell names.
 func (r *MultiEnvironmentRuntime) Close() error {
-	if r == nil {
-		return nil
-	}
-	r.lifecycleMu.Lock()
-	if r.closed {
-		r.lifecycleMu.Unlock()
-		return nil
-	}
-	r.closed = true
-	cancel := r.cancel
-	r.lifecycleMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	r.workers.Wait()
-
-	var errs []error
-	for i := len(r.order) - 1; i >= 0; i-- {
-		reference := r.order[i]
-		cell := r.cells[reference]
-		if cell == nil {
-			continue
-		}
-		if cell.generations != nil {
-			if err := cell.generations.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("cell %q generation close failed", reference))
-			}
-		}
-	}
-	return errors.Join(errs...)
+	return r.Shutdown(context.Background())
 }

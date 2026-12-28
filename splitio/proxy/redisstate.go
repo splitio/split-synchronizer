@@ -56,6 +56,33 @@ func goRedisAttempts(maxRetries int) int {
 
 // stopRedisState stops the Redis writer on shutdown. Stop runs in its own goroutine so that a writer stuck on Redis
 // cannot block the process exit. It returns false when Stop did not return within timeout.
+// newRedisStateStopper starts Stop at most once and returns the first terminal result to every caller.
+// The caller owns the only timeout; a later deferred cleanup cannot start a second drain or wait.
+func newRedisStateStopper(writer interface{ Stop() }, logger logging.LoggerInterface) func(context.Context) error {
+	var once sync.Once
+	var result error
+	return func(ctx context.Context) error {
+		once.Do(func() {
+			if writer == nil {
+				return
+			}
+			logger.Info("stopping redis writer, waiting for the queue to drain")
+			done := make(chan struct{})
+			go func() {
+				writer.Stop()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				result = ctx.Err()
+				logger.Warning("redis state writer did not stop before the process shutdown deadline; lease release was not confirmed, so a takeover may have to wait for the lease TTL")
+			}
+		})
+		return result
+	}
+}
+
 func stopRedisState(writer interface{ Stop() }, logger logging.LoggerInterface, timeout time.Duration) bool {
 	if writer == nil {
 		return true
