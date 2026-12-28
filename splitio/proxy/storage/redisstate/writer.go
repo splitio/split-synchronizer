@@ -366,10 +366,11 @@ type Writer struct {
 	// with a Source completes; overflowEpoch counts overflows so a resync can tell whether one happened after it started.
 	overflow      bool
 	overflowEpoch uint64
-	// resyncPass and skipsSeen are owned by the worker goroutine: resyncPass ignores overflow (a resync rewrites the whole
-	// state with source cursors), skipsSeen records any skip during the pass.
-	resyncPass bool
-	skipsSeen  bool
+	// resyncPass, skipsSeen and refusedInResync are owned by the worker goroutine: resyncPass ignores overflow (a resync
+	// rewrites the whole state with source cursors), skipsSeen records any skip, and refusedInResync records a Redis refusal.
+	resyncPass      bool
+	skipsSeen       bool
+	refusedInResync bool
 
 	client      Client
 	keys        Keys
@@ -1472,6 +1473,7 @@ func (w *Writer) run(source Source) {
 			continue
 		}
 		if j.resync {
+			w.refusedInResync = false
 			err := w.resync(source)
 			w.finishResync(err)
 			if errors.Is(err, errStopped) {
@@ -1495,6 +1497,9 @@ func (w *Writer) run(source Source) {
 			}
 			resyncDrops = 0
 			w.slowResyncAt = time.Time{}
+			if err == nil && w.refusedInResync {
+				w.armSlowResync()
+			}
 			if err != nil && !errors.Is(err, ErrEnvironmentMismatch) && !errors.Is(err, ErrFenced) {
 				w.logger.Error(fmt.Sprintf("redis state: resync failed, it reruns at the next request or start: %v", err))
 			}
@@ -1517,7 +1522,9 @@ func (w *Writer) run(source Source) {
 				w.mtx.Lock()
 				w.stats.DroppedChanges++
 				w.mtx.Unlock()
-				w.RequestResync()
+				if resyncDrops < maxResyncDrops {
+					w.RequestResync()
+				}
 			} else if refused {
 				w.scheduleRefusedResync()
 			} else if err == nil && w.sourceReachedAhead(j.change) {
@@ -1802,6 +1809,9 @@ func (w *Writer) recordDrop(what string, attempts int, last error) {
 
 // recordRefused marks the writer unhealthy after a permanent rejection. It logs nothing: the caller logs the skipped entity.
 func (w *Writer) recordRefused(last error) {
+	if w.resyncPass {
+		w.refusedInResync = true
+	}
 	w.mtx.Lock()
 	w.stats.Healthy = false
 	w.stats.LastError = last.Error()
