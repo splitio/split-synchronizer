@@ -72,8 +72,9 @@ end
 
 // luaExpire defines expireEntities, the one purge helper shared by the standalone purge (strict) and the inline expiry of
 // the entity script (lenient). It selects up to limit rows of the removal clock older than cutoff, then for every valid
-// row writes max(existing watermark, row CN) into the purged zset and deletes the data, index and removal entries, all
-// in the one script call. A row is valid when the index holds a numeric change number for it. Strict mode raises
+// row deletes the data, index and removal entries before writing max(existing watermark, row CN) into the purged zset,
+// all in the one script call. Deletes come first so Redis can free memory before the watermark write at maxmemory. A row
+// is valid when the index holds a numeric change number for it. Strict mode raises
 // PROXY_PURGE_INVALID with the safely quoted member before any write when a selected row is invalid. Lenient mode leaves an
 // invalid row untouched, so
 // a resync can rebuild its index entry. Lenient mode pages past invalid rows but inspects at most 10 x limit removal
@@ -110,12 +111,12 @@ const luaExpire = `local function expireEntities(dataKey, indexKey, removedKey, 
   for i, name in ipairs(names) do
     local cn = cns[i]
     local cur = redis.call('ZSCORE', purgedKey, name)
-    if cur == false or cur == nil or tonumber(cur) < cn then
-      redis.call('ZADD', purgedKey, cn, name)
-    end
     redis.call('HDEL', dataKey, name)
     redis.call('ZREM', indexKey, name)
     redis.call('ZREM', removedKey, name)
+    if cur == false or cur == nil or tonumber(cur) < cn then
+      redis.call('ZADD', purgedKey, cn, name)
+    end
   end
   return #names
 end

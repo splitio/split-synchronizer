@@ -1,9 +1,11 @@
 package redisstate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -1615,6 +1617,56 @@ func assertPurged(t *testing.T, e *scriptEnv, g entityGroup, name string, wantWa
 	assert.NotContains(t, d[k[2]].Scores, name, "index entry gone")
 	assert.NotContains(t, d[k[3]].Scores, name, "removal entry gone")
 	assert.Equal(t, wantWatermark, d[k[4]].Scores[name], "watermark")
+}
+
+func TestExpireEntitiesDeletesBeforeWatermark(t *testing.T) {
+	hdel := strings.Index(luaExpire, "redis.call('HDEL', dataKey, name)")
+	indexDelete := strings.Index(luaExpire, "redis.call('ZREM', indexKey, name)")
+	removedDelete := strings.Index(luaExpire, "redis.call('ZREM', removedKey, name)")
+	watermark := strings.Index(luaExpire, "redis.call('ZADD', purgedKey, cn, name)")
+	require.NotEqual(t, -1, hdel)
+	require.NotEqual(t, -1, indexDelete)
+	require.NotEqual(t, -1, removedDelete)
+	require.NotEqual(t, -1, watermark)
+	assert.Less(t, hdel, watermark)
+	assert.Less(t, indexDelete, watermark)
+	assert.Less(t, removedDelete, watermark)
+}
+
+func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
+	if os.Getenv("PURGE_OOM_TEST") != "1" {
+		t.Skip("set PURGE_OOM_TEST=1 to run against a private Redis")
+	}
+	e := newScriptEnv(t)
+	g := entityGroups[0]
+	k := g.keys(e)
+	const name = "expired"
+	const cn = int64(9)
+	require.Nil(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"status":"ARCHIVED"}`}))
+	require.NotContains(t, e.dump()[k[4]].Scores, name)
+
+	lease, err := NewLeaseClient(&conf.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lease.Close() })
+	originalMaxmemory, err := lease.ConfigGet("maxmemory")
+	require.NoError(t, err)
+	originalPolicy, err := lease.ConfigGet("maxmemory-policy")
+	require.NoError(t, err)
+	setConfig := func(parameter, value string) {
+		t.Helper()
+		ctx, cancel := withBound(context.Background())
+		defer cancel()
+		require.NoError(t, lease.client.ConfigSet(ctx, parameter, value).Err())
+	}
+	t.Cleanup(func() {
+		setConfig("maxmemory", originalMaxmemory)
+		setConfig("maxmemory-policy", originalPolicy)
+	})
+	setConfig("maxmemory-policy", "noeviction")
+	setConfig("maxmemory", "1")
+
+	require.NoError(t, e.purgeEntities(k, 0, false))
+	assertPurged(t, e, g, name, float64(cn))
 }
 
 func TestScriptPurgeStoresFlagWatermarkAndBlocksArchivedReplay(t *testing.T) {
