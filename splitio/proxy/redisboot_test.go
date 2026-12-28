@@ -88,6 +88,10 @@ type bootFakeClient struct {
 
 func (f *bootFakeClient) Prefix() string { return bootTestPrefix }
 
+func (f *bootFakeClient) ConfigGet(context.Context, string) (string, error) {
+	return "noeviction", nil
+}
+
 func (f *bootFakeClient) HGetAll(_ context.Context, key string) (map[string]string, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -471,14 +475,41 @@ func TestCursorFailuresAreInitErrors(t *testing.T) {
 
 // bootPopulatedClient serves a full Redis state from memory. Sorted sets are flat member, score pairs.
 type bootPopulatedClient struct {
-	hashes map[string]map[string]string
-	zsets  map[string][]string
-	closes int
+	hashes       map[string]map[string]string
+	zsets        map[string][]string
+	metaKey      string
+	metaReads    int
+	configPolicy *string
+	configErr    error
+	configBlock  bool
+	configCalls  int
+	closes       int
 }
 
 func (f *bootPopulatedClient) Prefix() string { return bootTestPrefix }
 
+func (f *bootPopulatedClient) ConfigGet(ctx context.Context, parameter string) (string, error) {
+	f.configCalls++
+	if parameter != "maxmemory-policy" {
+		return "", fmt.Errorf("unexpected CONFIG parameter %q", parameter)
+	}
+	if f.configBlock {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	if f.configErr != nil {
+		return "", f.configErr
+	}
+	if f.configPolicy == nil {
+		return "noeviction", nil
+	}
+	return *f.configPolicy, nil
+}
+
 func (f *bootPopulatedClient) HGetAll(_ context.Context, key string) (map[string]string, error) {
+	if key == f.metaKey {
+		f.metaReads++
+	}
 	out := map[string]string{}
 	for field, value := range f.hashes[key] {
 		out[field] = value
@@ -557,7 +588,7 @@ func bootRbsJSON(t *testing.T, name string, changeNumber int64, segments ...stri
 func bootPopulatedRedis(t *testing.T, cfg *pconf.Main, lag int64) *bootPopulatedClient {
 	t.Helper()
 	keys := bootTestKeys(t, cfg)
-	f := &bootPopulatedClient{hashes: map[string]map[string]string{}, zsets: map[string][]string{}}
+	f := &bootPopulatedClient{hashes: map[string]map[string]string{}, zsets: map[string][]string{}, metaKey: keys.Meta()}
 	f.hashes[keys.Meta()] = map[string]string{
 		redisstate.FingerprintField:        bootTestFingerprint(cfg),
 		keys.FlagCursorField():             fmt.Sprint(10 - lag),
@@ -572,9 +603,9 @@ func bootPopulatedRedis(t *testing.T, cfg *pconf.Main, lag int64) *bootPopulated
 	f.setScores(keys.FlagIndex(), map[string]int64{"f1": 10, "f2": 9})
 	f.hashes[keys.RuleBasedSegmentData()] = map[string]string{"r1": bootRbsJSON(t, "r1", 20, "s2")}
 	f.setScores(keys.RuleBasedSegmentIndex(), map[string]int64{"r1": 20})
-	f.setScores(keys.SegmentActive("s1"), map[string]int64{"k1": 30, "k2": 25})
-	f.setScores(keys.SegmentTombstones("s1"), map[string]int64{"k3": 28})
-	f.setScores(keys.SegmentActive("s2"), map[string]int64{"k9": 31})
+	f.setScores(keys.SegmentActive("s1"), map[string]int64{"k1": 30 - lag, "k2": 25 - lag})
+	f.setScores(keys.SegmentTombstones("s1"), map[string]int64{"k3": 28 - lag})
+	f.setScores(keys.SegmentActive("s2"), map[string]int64{"k9": 31 - lag})
 	return f
 }
 
@@ -780,6 +811,204 @@ func TestSkippedSegmentsLogged(t *testing.T) {
 	assert.Equal(t, BootSourceRedis, decision.Source)
 	assert.Equal(t, []string{"s2"}, decision.State.SkippedSegments)
 	assert.True(t, logger.has("warning", "s2 (referenced by a flag or rule-based segment but has no cursor in meta)"))
+}
+
+func bootPolicyString(value string) *string {
+	return &value
+}
+
+func TestBootRestorePolicyGate(t *testing.T) {
+	originalTimeout := bootMetaTimeout
+	bootMetaTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { bootMetaTimeout = originalTimeout })
+
+	type policyCase struct {
+		name        string
+		policy      *string
+		probeErr    error
+		block       bool
+		proceed     bool
+		wantWarning bool
+		wantReason  string
+		raw         string
+	}
+	cases := []policyCase{
+		{name: "exact noeviction", policy: bootPolicyString("noeviction"), proceed: true},
+		{name: "unrecognized non-allkeys policy", policy: bootPolicyString("custom-secret-policy"), proceed: true, raw: "custom-secret-policy"},
+		{name: "empty", policy: bootPolicyString(""), proceed: true, wantWarning: true},
+		{name: "probe error", probeErr: errors.New("redis secret error"), proceed: true, wantWarning: true, raw: "redis secret error"},
+		{name: "NOPERM", probeErr: errors.New("NOPERM secret permission detail"), proceed: true, wantWarning: true, raw: "NOPERM secret permission detail"},
+		{name: "unknown command", probeErr: errors.New("ERR unknown command secret"), proceed: true, wantWarning: true, raw: "ERR unknown command secret"},
+		{name: "blocked probe", block: true, proceed: true, wantWarning: true},
+	}
+	for _, policy := range []string{"volatile-lru", "volatile-random", "volatile-ttl", "volatile-lfu"} {
+		cases = append(cases, policyCase{name: policy, policy: bootPolicyString(policy), proceed: true})
+	}
+	for _, policy := range []string{"allkeys-lru", "allkeys-random", "allkeys-lfu"} {
+		cases = append(cases, policyCase{
+			name: policy, policy: bootPolicyString(policy), wantReason: "redis maxmemory-policy can evict state keys", raw: policy,
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, withSnapshot := range []bool{false, true} {
+				t.Run(fmt.Sprintf("snapshot=%t", withSnapshot), func(t *testing.T) {
+					snapshot := ""
+					if withSnapshot {
+						snapshot = "/tmp/snapshot.json"
+					}
+					cfg := bootTestConfig(snapshot)
+					populated := bootPopulatedRedis(t, cfg, 0)
+					populated.configPolicy = tc.policy
+					populated.configErr = tc.probeErr
+					populated.configBlock = tc.block
+					sink := &bootRecordingSink{}
+					logger := &bootTestLogger{}
+					options := []bootOption{}
+					var snapshotCalls *int
+					if withSnapshot {
+						var peek func() (int64, error)
+						peek, snapshotCalls = snapCN(-1, nil)
+						options = append(options, withSnapshotCN(peek))
+					}
+					type result struct {
+						decision BootDecision
+						err      error
+					}
+					done := make(chan result, 1)
+					start := time.Now()
+					go func() {
+						decision, err := resolveRedisBootInto(cfg, logger, func(*pconf.Main) (bootReadClient, error) { return populated, nil }, sink, options...)
+						done <- result{decision: decision, err: err}
+					}()
+					var got result
+					select {
+					case got = <-done:
+					case <-time.After(2 * time.Second):
+						t.Fatal("CONFIG probe was not bounded by bootMetaTimeout")
+					}
+					require.NoError(t, got.err)
+					assert.Equal(t, 1, populated.closes)
+					assert.Equal(t, 1, populated.configCalls)
+					if tc.wantWarning {
+						assert.Equal(t, 1, logger.count("warning"))
+					} else {
+						assert.Zero(t, logger.count("warning"))
+					}
+					for _, entry := range logger.entries {
+						if tc.raw != "" {
+							assert.NotContains(t, entry.msg, tc.raw)
+						}
+					}
+					sinkWrites := sink.flags + sink.rbs + len(sink.segments)
+					if tc.proceed {
+						assert.Equal(t, BootSourceRedis, got.decision.Source)
+						assert.Positive(t, sinkWrites)
+						assert.Positive(t, populated.metaReads)
+						if tc.block {
+							assert.Less(t, time.Since(start), 2*time.Second)
+						}
+						return
+					}
+					wantSource := BootSourceCold
+					if withSnapshot {
+						wantSource = BootSourceSnapshotFile
+						assert.Zero(t, *snapshotCalls, "policy refusal must precede the snapshot comparison")
+					}
+					assert.Equal(t, wantSource, got.decision.Source)
+					assert.Equal(t, tc.wantReason, got.decision.Reason)
+					assert.NotContains(t, got.decision.Reason, tc.raw)
+					assert.Zero(t, sinkWrites, "policy refusal must precede every sink write")
+					assert.Zero(t, populated.metaReads, "policy refusal must precede ReadMeta and full reads")
+					assert.Nil(t, got.decision.State)
+				})
+			}
+		})
+	}
+}
+
+func TestBootRefusesUnsupportedSchema(t *testing.T) {
+	for _, schema := range []string{"2", "x"} {
+		t.Run("schema="+schema, func(t *testing.T) {
+			for _, withSnapshot := range []bool{false, true} {
+				t.Run(fmt.Sprintf("snapshot=%t", withSnapshot), func(t *testing.T) {
+					snapshot := ""
+					if withSnapshot {
+						snapshot = "/tmp/snapshot.json"
+					}
+					cfg := bootTestConfig(snapshot)
+					client := bootPopulatedRedis(t, cfg, 0)
+					keys := bootTestKeys(t, cfg)
+					client.hashes[keys.Meta()]["schema"] = schema
+					sink := &bootRecordingSink{}
+					options := []bootOption{}
+					var snapshotCalls *int
+					if withSnapshot {
+						var peek func() (int64, error)
+						peek, snapshotCalls = snapCN(-1, nil)
+						options = append(options, withSnapshotCN(peek))
+					}
+
+					logger := &bootTestLogger{}
+					decision, err := resolveRedisBootInto(cfg, logger, func(*pconf.Main) (bootReadClient, error) { return client, nil }, sink, options...)
+
+					require.NoError(t, err)
+					wantSource := BootSourceCold
+					if withSnapshot {
+						wantSource = BootSourceSnapshotFile
+						assert.Zero(t, *snapshotCalls, "schema refusal must precede the snapshot comparison")
+					}
+					assert.Equal(t, wantSource, decision.Source)
+					assert.Equal(t, "unsupported state schema", decision.Reason)
+					require.NotNil(t, decision.State)
+					assert.Equal(t, redisstate.BootForeign, decision.State.Status)
+					assert.Equal(t, "unsupported state schema", decision.State.Reason)
+					assert.True(t, logger.has("warning", "unsupported state schema"))
+					assert.False(t, logger.has("warning", "force-fresh-startup"), "force-fresh cannot override an unsupported schema")
+					assert.Equal(t, int64(-1), decision.State.FlagCursor)
+					assert.Equal(t, int64(-1), decision.State.RuleBasedSegmentCursor)
+					assert.Zero(t, sink.flags+sink.rbs+len(sink.segments))
+					assert.Equal(t, 1, client.closes)
+				})
+			}
+		})
+	}
+}
+
+func TestBootKeepsUsableSourceAfterSegmentReferenceDrop(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	client := bootPopulatedRedis(t, cfg, 0)
+	keys := bootTestKeys(t, cfg)
+	client.hashes[keys.FlagData()]["f1"] = bootFlagJSON(t, "f1", 10)
+	peek, snapshotCalls := snapCN(5, nil)
+
+	decision, err := bootFreshest(t, client, peek, &bootTestLogger{})
+
+	require.NoError(t, err)
+	assert.Equal(t, BootSourceRedis, decision.Source)
+	assert.Equal(t, 1, *snapshotCalls)
+	require.NotNil(t, decision.State)
+	assert.Len(t, decision.State.Flags, 2)
+	require.Len(t, decision.State.Segments, 1)
+	assert.Equal(t, "s2", decision.State.Segments[0].Name)
+}
+
+func TestBootSkippedSegmentStillBeatsOlderSnapshot(t *testing.T) {
+	cfg := bootTestConfig("/tmp/snapshot.json")
+	client := bootPopulatedRedis(t, cfg, 0)
+	keys := bootTestKeys(t, cfg)
+	delete(client.hashes[keys.Meta()], keys.SegmentCursorField("s2"))
+	peek, snapshotCalls := snapCN(5, nil)
+
+	decision, err := bootFreshest(t, client, peek, &bootTestLogger{})
+
+	require.NoError(t, err)
+	assert.Equal(t, BootSourceRedis, decision.Source)
+	assert.Equal(t, 1, *snapshotCalls)
+	require.NotNil(t, decision.State)
+	assert.Equal(t, []string{"s2"}, decision.State.SkippedSegments)
+	assert.NotContains(t, decision.State.SegmentCursors, "s2")
 }
 
 // bootAdminGet retries a GET until the admin listener answers or 2s pass, and returns the status and decoded JSON body.

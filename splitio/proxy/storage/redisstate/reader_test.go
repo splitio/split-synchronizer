@@ -897,6 +897,11 @@ func TestReader_BudgetSentinel(t *testing.T) {
 	assert.False(t, state.BudgetExhausted)
 }
 
+func TestDefaultRestoreBudgetIsFiveMinutes(t *testing.T) {
+	s := newRdFixture(t)
+	assert.Equal(t, 5*time.Minute, s.reader().budget)
+}
+
 func TestIsTransientConnectionErrors(t *testing.T) {
 	for _, msg := range []string{"dial tcp: connection refused", "write: broken pipe", "EOF", "read tcp: EOF"} {
 		assert.True(t, isTransient(errors.New(msg)), msg)
@@ -1109,6 +1114,15 @@ func TestReadMetaStatuses(t *testing.T) {
 		{"foreign", func(k Keys) map[string]string {
 			return map[string]string{FingerprintField: "other", k.FlagCursorField(): "10"}
 		}, BootForeign, -1},
+		{"schema 1", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", "schema": "1"}
+		}, BootValid, 10},
+		{"schema 2", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", "schema": "2"}
+		}, BootForeign, -1},
+		{"schema x", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", "schema": "x"}
+		}, BootForeign, -1},
 		{"unparsable flag cursor", func(k Keys) map[string]string {
 			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "abc"}
 		}, BootCorrupt, -1},
@@ -1179,4 +1193,28 @@ func TestReadMetaAgreesWithRead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, full.Status, meta.Status)
 	assert.Equal(t, BootCorrupt, meta.Status)
+
+	for _, tc := range []struct {
+		schema     string
+		wantStatus BootStatus
+	}{
+		{schema: "1", wantStatus: BootValid},
+		{schema: "2", wantStatus: BootForeign},
+		{schema: "x", wantStatus: BootForeign},
+	} {
+		t.Run("schema="+tc.schema, func(t *testing.T) {
+			s := newRdFixture(t)
+			s.hash(s.keys.Meta(), map[string]string{FingerprintField: rdFp, s.keys.FlagCursorField(): "10", "schema": tc.schema})
+			meta, err := s.reader().ReadMeta(context.Background())
+			require.NoError(t, err)
+			full, err := s.reader().Read(context.Background(), func(SegmentState) error { return nil })
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStatus, meta.Status)
+			assert.Equal(t, full.Status, meta.Status)
+			if tc.wantStatus == BootForeign {
+				assert.Equal(t, "unsupported state schema", meta.Reason)
+				assert.Equal(t, "unsupported state schema", full.Reason)
+			}
+		})
+	}
 }

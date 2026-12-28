@@ -86,9 +86,9 @@ const (
 	// readCallTimeout bounds each redis call. Scans have no total bound, so a progressing scan never fails.
 	readCallTimeout = 30 * time.Second
 	// defaultRestoreBudget bounds the whole read. A local Redis reads and restores 2M segment keys in about 2.5 s
-	// (restore benchmark in the storage package), so 30 minutes leaves room for a slow or remote Redis and very
+	// (restore benchmark in the storage package), so 5 minutes leaves room for a slow or remote Redis and very
 	// large segments.
-	defaultRestoreBudget = 30 * time.Minute
+	defaultRestoreBudget = 5 * time.Minute
 	// defaultRetryPause is the wait before retrying a transient error or a torn read.
 	defaultRetryPause = 200 * time.Millisecond
 	// readAttempts is the total attempts for one redis call on transient errors.
@@ -294,6 +294,9 @@ func (r *Reader) readMeta(ctx context.Context) (parsedMeta, error) {
 	}
 	if fingerprint != r.fingerprint {
 		return parsedMeta{status: BootForeign, reason: "fingerprint differs", flagCursor: noCursor, rbsCursor: noCursor}, nil
+	}
+	if schema, ok := meta[SchemaField]; ok && schema != SchemaVersion {
+		return parsedMeta{status: BootForeign, reason: "unsupported state schema", flagCursor: noCursor, rbsCursor: noCursor}, nil
 	}
 	flagCursor, err := optionalCursor(meta, r.keys.FlagCursorField())
 	if err != nil {

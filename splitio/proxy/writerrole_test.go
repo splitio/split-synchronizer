@@ -1544,6 +1544,34 @@ func TestWriterRoleNonWriterLogs(t *testing.T) {
 	assert.Equal(t, 1, h.logCount("redis state: not writer"), "the not-writer line is logged once")
 }
 
+func TestForeignFingerprintRefusalLogsRemedy(t *testing.T) {
+	h := newRoleHarness(t, false, false)
+	reason := "not writer: refused: foreign fingerprint; use a different redis-state-namespace, or, only if the stored state is no longer needed, start once with force-fresh-startup and then remove it"
+
+	h.sup.reportAcquireError(redisstate.ErrEnvironmentMismatch)
+	h.sup.reportAcquireError(redisstate.ErrEnvironmentMismatch)
+
+	status := h.sup.Status()
+	assert.Equal(t, reason, status.LastError)
+	assert.True(t, status.EnvironmentMismatch)
+	assert.Equal(t, redisErrMismatch, h.sup.Snapshot().ErrorCode)
+	assert.Equal(t, 1, h.logCount("redis state: "+reason), "the refusal and remedy are logged once per state change")
+}
+
+func TestSchemaUnsupportedRefusalReportsFault(t *testing.T) {
+	h := newRoleHarness(t, false, false)
+	reason := "not writer: refused: unsupported state schema"
+
+	h.sup.reportAcquireError(redisstate.ErrSchemaUnsupported)
+	h.sup.reportAcquireError(redisstate.ErrSchemaUnsupported)
+
+	status := h.sup.Status()
+	assert.Equal(t, reason, status.LastError)
+	assert.True(t, status.EnvironmentMismatch)
+	assert.Equal(t, redisErrMismatch, h.sup.Snapshot().ErrorCode)
+	assert.Equal(t, 1, h.logCount("redis state: "+reason), "the schema refusal is logged once per state change")
+}
+
 func TestWriterRoleReadOnlyAcquireRetriesSlowly(t *testing.T) {
 	h := newRoleHarness(t, false, true)
 	readOnly := fmt.Errorf("%w: READONLY You can't write against a read only replica", redisstate.ErrLeaseReadOnly)

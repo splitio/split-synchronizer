@@ -26,6 +26,10 @@ const (
 	UpdatedAtField = "updatedAtMs"
 	// FenceField is the meta hash field holding the fencing token of the current lease owner. The Lua scripts keep the same literal.
 	FenceField = "fence"
+	// SchemaField is the meta hash field holding the persisted state schema version. The Lua scripts keep the same literal.
+	SchemaField = "schema"
+	// SchemaVersion is the only persisted state schema this binary can read or write.
+	SchemaVersion = "1"
 )
 
 var namespaceRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)

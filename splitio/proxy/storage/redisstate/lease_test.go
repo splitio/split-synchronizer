@@ -3,6 +3,7 @@ package redisstate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -62,6 +63,39 @@ func TestLeaseAcquireOnlyOneWins(t *testing.T) {
 	tokenB, err := lc.Acquire(ctx, keys, "owner-b", "fp", time.Minute, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, tokenA+1, tokenB)
+}
+
+func TestSchemaMissingIsVersionOne(t *testing.T) {
+	lc, keys := newLeaseTestEnv(t)
+	ctx := context.Background()
+
+	token, err := lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, true, false)
+	require.NoError(t, err)
+	assert.Positive(t, token)
+	schema, err := lc.client.HGet(ctx, keys.Meta(), SchemaField).Result()
+	require.NoError(t, err)
+	assert.Equal(t, SchemaVersion, schema)
+}
+
+func TestAcquireRefusesUnsupportedSchema(t *testing.T) {
+	for _, schema := range []string{"2", "x"} {
+		for _, forceFresh := range []bool{false, true} {
+			t.Run(fmt.Sprintf("schema=%s/force-fresh=%t", schema, forceFresh), func(t *testing.T) {
+				lc, keys := newLeaseTestEnv(t)
+				ctx := context.Background()
+				require.NoError(t, lc.client.HSet(ctx, keys.Meta(), FingerprintField, "fp", SchemaField, schema).Err())
+				beforeSize := lc.client.DBSize(ctx).Val()
+				beforeMeta := lc.client.HGetAll(ctx, keys.Meta()).Val()
+
+				_, err := lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, true, forceFresh)
+
+				assert.ErrorIs(t, err, ErrSchemaUnsupported)
+				assert.Equal(t, beforeSize, lc.client.DBSize(ctx).Val())
+				assert.Equal(t, beforeMeta, lc.client.HGetAll(ctx, keys.Meta()).Val())
+				assert.Zero(t, lc.client.Exists(ctx, keys.Lease()).Val())
+			})
+		}
+	}
 }
 
 // TestLeaseCallBoundHungCall covers T3: a lease call against a server that accepts and never replies returns an error
@@ -326,6 +360,7 @@ func TestAcquireErrorClassesReadOnly(t *testing.T) {
 	assert.Contains(t, other.Error(), "lease acquire")
 
 	assert.ErrorIs(t, acquireError(errors.New(EnvMismatchMarker)), ErrEnvironmentMismatch)
+	assert.ErrorIs(t, acquireError(errors.New(SchemaUnsupportedMarker)), ErrSchemaUnsupported)
 }
 
 func TestLeaseConfigGet(t *testing.T) {

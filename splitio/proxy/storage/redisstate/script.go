@@ -5,6 +5,8 @@ import "strings"
 const (
 	// EnvMismatchMarker is the error text a script returns when the stored fingerprint differs from the writer's
 	EnvMismatchMarker = "PROXY_ENV_MISMATCH"
+	// SchemaUnsupportedMarker is the error text a script returns when the stored schema is not version 1.
+	SchemaUnsupportedMarker = "PROXY_SCHEMA_UNSUPPORTED"
 	// BadArgsMarker is the error text a script returns when its argument count is inconsistent
 	BadArgsMarker = "PROXY_BAD_ARGS"
 	// LostWriteMarker is the error text a write script returns when Redis no longer has the writer's last acknowledged cursor
@@ -57,6 +59,10 @@ local function checkMeta(key)
   local ty = redis.call('TYPE', key)['ok']
   if ty ~= 'hash' and ty ~= 'none' then
     error('PROXY_META_WRONGTYPE')
+  end
+  local schema = redis.call('HGET', key, 'schema')
+  if schema ~= false and schema ~= '1' then
+    error('PROXY_SCHEMA_UNSUPPORTED')
   end
 end
 local function checkFence(leaseKey, metaKey, owner, token)
@@ -442,8 +448,8 @@ return 1
 //   - 'del' DELs KEYS[3..]. The optional ARGV[4..] are meta field names (segment cursors) that are HDELed from KEYS[2]
 //     after the DEL, in the same call. Refused with PROXY_BAD_ARGS, before any write, when KEYS[3..] contains the lease
 //     or meta key.
-//   - 'fingerprint' sets the meta fingerprint to ARGV[4], which must be non-empty and the only argument. It takes over a
-//     foreign fingerprint after the data has been cleared; it returns 1.
+//   - 'fingerprint' sets the meta fingerprint to ARGV[4] and schema to 1. The fingerprint must be non-empty and the
+//     only argument. It takes over a foreign fingerprint after the data has been cleared; it returns 1.
 //
 // 'fence' and 'fingerprint' are refused as field names in 'meta' and 'del' with PROXY_BAD_ARGS. An unknown mode returns
 // PROXY_BAD_ARGS. Modes 'meta' and 'del' return the number of keys and fields removed.
@@ -482,7 +488,7 @@ elseif mode == 'fingerprint' then
   if #ARGV ~= 4 or ARGV[4] == '' or #KEYS ~= 2 then
     return redis.error_reply('PROXY_BAD_ARGS')
   end
-  redis.call('HSET', KEYS[2], 'fingerprint', ARGV[4])
+  redis.call('HSET', KEYS[2], 'fingerprint', ARGV[4], 'schema', '1')
   removed = 1
 else
   return redis.error_reply('PROXY_BAD_ARGS')

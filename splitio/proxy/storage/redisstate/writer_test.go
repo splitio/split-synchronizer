@@ -5296,7 +5296,8 @@ func TestResetKeepsFenceAndFingerprintAndRemovesCursorsFirst(t *testing.T) {
 	for field := range meta {
 		metaFields = append(metaFields, field)
 	}
-	assert.ElementsMatch(t, []string{"fence", "fingerprint"}, metaFields)
+	assert.ElementsMatch(t, []string{"fence", "fingerprint", SchemaField}, metaFields)
+	assert.Equal(t, SchemaVersion, meta[SchemaField])
 	assert.Equal(t, strconv.FormatInt(testToken, 10), meta["fence"])
 	assert.Equal(t, wtFingerprint, meta["fingerprint"])
 

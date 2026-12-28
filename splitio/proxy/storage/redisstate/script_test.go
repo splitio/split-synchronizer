@@ -1254,6 +1254,40 @@ func resetCall(e *scriptEnv, data []string, owner, token interface{}, argv ...in
 	return e.client.Eval(ResetScript, keys, args)
 }
 
+func TestScriptsRefuseUnsupportedSchema(t *testing.T) {
+	e := newScriptEnv(t)
+	seedWriterState(e)
+	require.NoError(t, e.client.Eval("return redis.call('HSET', KEYS[1], 'schema', '2')", []string{e.keys.Meta()}))
+	before := e.dumpAll()
+
+	for _, call := range fencedWriteCalls(e) {
+		if call.script == ResetScript {
+			continue
+		}
+		err := callFenced(e, call, testOwner, testToken)
+		require.Error(t, err, call.name)
+		assert.True(t, ErrorHasMarker(err, SchemaUnsupportedMarker), "%s: %v", call.name, err)
+		assert.Equal(t, before, e.dumpAll(), "%s wrote with an unsupported schema", call.name)
+	}
+
+	err := e.client.Eval(SegmentCheckScript, e.keys.SegmentKeys("s"), 1, "s", 0)
+	require.Error(t, err)
+	assert.True(t, ErrorHasMarker(err, SchemaUnsupportedMarker), "segment check: %v", err)
+	assert.Equal(t, before, e.dumpAll(), "segment check wrote with an unsupported schema")
+}
+
+func TestResetKeepsSchema(t *testing.T) {
+	e := newScriptEnv(t)
+	seedWriterState(e)
+	require.NoError(t, e.client.Eval("return redis.call('HSET', KEYS[1], 'schema', '2')", []string{e.keys.Meta()}))
+
+	require.NoError(t, resetCall(e, nil, testOwner, testToken, "fingerprint", testFp))
+
+	meta := e.dumpAll()[e.keys.Meta()]
+	assert.Equal(t, SchemaVersion, meta.Fields[SchemaField])
+	assert.Equal(t, testFp, meta.Fields[FingerprintField])
+}
+
 func TestFencedScriptsRefuseStaleFence(t *testing.T) {
 	cases := []struct {
 		name  string

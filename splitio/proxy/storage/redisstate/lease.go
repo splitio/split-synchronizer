@@ -25,12 +25,15 @@ var (
 	// ErrLeaseReadOnly is returned by Acquire when Redis answers READONLY: the configured endpoint is a read only
 	// replica. It is a configuration error, so the caller should retry slowly and show it in Status.
 	ErrLeaseReadOnly = errors.New("redis state writer lease cannot be taken, the configured Redis endpoint is a read only replica (READONLY)")
+	// ErrSchemaUnsupported is returned when the stored state schema is not version 1.
+	ErrSchemaUnsupported = errors.New("redis state schema is unsupported")
 )
 
 // AcquireScript takes the writer lease and returns {token, 1, owner} when acquired or {0, 0, holder} when another owner holds it.
 // KEYS: 1 lease, 2 meta. ARGV: 1 owner, 2 fingerprint, 3 ttlMs, 4 newTerm (0|1), 5 forceFresh (0|1).
-// Order: checkMeta, foreign fingerprint refusal (unless forceFresh), lease check (held returns {0, 0} and writes
-// nothing), then write an absent fingerprint, fence bump or same-term reuse, SET lease PX. A refused call writes nothing.
+// Order: checkMeta (including schema), foreign fingerprint refusal (unless forceFresh), lease check (held returns
+// {0, 0} and writes nothing), then write an absent fingerprint and schema=1, fence bump or same-term reuse, SET lease PX.
+// A refused call writes nothing, including when forceFresh is set.
 const AcquireScript = luaPrelude + `if ARGV[1] == nil or ARGV[1] == '' or ARGV[2] == nil or ARGV[2] == '' or not isint(ARGV[3]) or tonumber(ARGV[3]) <= 0 or (ARGV[4] ~= '0' and ARGV[4] ~= '1') or (ARGV[5] ~= '0' and ARGV[5] ~= '1') then
   error('PROXY_BAD_ARGS')
 end
@@ -45,6 +48,9 @@ if cur ~= false and cur ~= ARGV[1] then
 end
 if stored == false then
   redis.call('HSET', KEYS[2], 'fingerprint', ARGV[2])
+end
+if redis.call('HGET', KEYS[2], 'schema') == false then
+  redis.call('HSET', KEYS[2], 'schema', '1')
 end
 local token = false
 if cur ~= false and ARGV[4] == '0' then
@@ -175,6 +181,8 @@ func acquireError(err error) error {
 	switch {
 	case ErrorHasMarker(err, EnvMismatchMarker):
 		return ErrEnvironmentMismatch
+	case ErrorHasMarker(err, SchemaUnsupportedMarker):
+		return ErrSchemaUnsupported
 	case classify(err) == errConfig:
 		return fmt.Errorf("%w: %w", ErrLeaseReadOnly, err)
 	}

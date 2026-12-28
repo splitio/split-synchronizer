@@ -194,7 +194,8 @@ func TestResetFTakesOverForeignFingerprint(t *testing.T) {
 	meta := env.meta(t)
 	assert.Equal(t, wtFingerprint, meta["fingerprint"])
 	assert.Equal(t, strconv.FormatInt(testToken, 10), meta["fence"])
-	assert.ElementsMatch(t, []string{"fence", "fingerprint"}, env.metaFields(meta))
+	assert.Equal(t, SchemaVersion, meta[SchemaField])
+	assert.ElementsMatch(t, []string{"fence", "fingerprint", SchemaField}, env.metaFields(meta))
 	assert.Zero(t, env.existing(t, data...))
 	assert.False(t, w.Status().EnvironmentMismatch)
 
@@ -354,7 +355,8 @@ func TestResetFAbortedResetRerunRemovesAllSegments(t *testing.T) {
 	require.NoError(t, healthy.Reset())
 
 	assert.ElementsMatch(t, []string{env.keys.Lease(), env.keys.Meta()}, env.allKeys(t))
-	assert.ElementsMatch(t, []string{"fence", "fingerprint"}, env.metaFields(env.meta(t)))
+	assert.Equal(t, SchemaVersion, env.meta(t)[SchemaField])
+	assert.ElementsMatch(t, []string{"fence", "fingerprint", SchemaField}, env.metaFields(env.meta(t)))
 }
 
 // F-2 batching: no batch exceeds resetBatch keys, every segment's keys and cursor leave in the same call, and no
@@ -405,7 +407,8 @@ func TestResetFBatchesKeepSegmentWithItsCursor(t *testing.T) {
 	assert.Len(t, seen, len(names))
 
 	assert.ElementsMatch(t, []string{env.keys.Lease(), env.keys.Meta()}, env.allKeys(t))
-	assert.ElementsMatch(t, []string{"fence", "fingerprint"}, env.metaFields(env.meta(t)))
+	assert.Equal(t, SchemaVersion, env.meta(t)[SchemaField])
+	assert.ElementsMatch(t, []string{"fence", "fingerprint", SchemaField}, env.metaFields(env.meta(t)))
 }
 
 func TestFailoverResetFenceStaleOwnerRejected(t *testing.T) {
