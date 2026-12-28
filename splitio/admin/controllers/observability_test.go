@@ -470,6 +470,49 @@ func TestProxyObservabilityUsesFixedRedisErrors(t *testing.T) {
 	}
 }
 
+func TestProxyObservabilityErrorClass(t *testing.T) {
+	const rawHost = "192.0.2.10"
+	const rawError = "OOM command not allowed when used memory > 'maxmemory'; replica " + rawHost + ":6379"
+	reporter := &wireRedisStateReporter{snapshot: redisstate.StateSnapshot{
+		Status: redisstate.Status{
+			Healthy:              false,
+			PendingChanges:       7,
+			LagMs:                42,
+			LastSuccessUnixMs:    1700000000000,
+			LastError:            rawError,
+			ErrorClass:           "oom",
+			FailedRounds:         3,
+			DroppedChanges:       2,
+			MaxmemoryPolicy:      "noeviction",
+			MaxmemoryPolicyState: redisstate.MaxmemoryStateObserved,
+		},
+		Role:      "writer",
+		ErrorCode: "writer-unhealthy",
+	}}
+
+	result := proxyObservabilityBody(t, reporter)
+	state, ok := result["redisState"].(map[string]interface{})
+	require.True(t, ok, "redisState should be an object")
+	raw, err := json.Marshal(state)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"errorClass":"oom"`)
+	assert.NotContains(t, string(raw), rawHost, "the injected host must never reach the response")
+	assert.NotContains(t, string(raw), rawError, "the raw Redis error must never reach the response")
+
+	assert.Equal(t, false, state["healthy"])
+	assert.Equal(t, float64(7), state["pendingChanges"])
+	assert.Equal(t, float64(42), state["lagMs"])
+	assert.Equal(t, float64(1700000000000), state["lastSuccessUnixMs"])
+	assert.Equal(t, float64(3), state["failedRounds"])
+	assert.Equal(t, float64(2), state["droppedChanges"])
+	assert.Equal(t, "noeviction", state["maxmemoryPolicy"])
+	assert.Equal(t, redisstate.MaxmemoryStateObserved, state["maxmemoryPolicyState"])
+	assert.Equal(t, "Redis writes are degraded", state["lastError"])
+	assert.Equal(t, "writer-unhealthy", state["errorCode"])
+	assert.Equal(t, "writer", state["role"])
+	assert.Contains(t, result, "proxyEndpointStats")
+}
+
 func TestProxyObservabilityUnknownErrorCodeStillHasText(t *testing.T) {
 	state := proxyObservabilityBody(t, &fixedErrorReporter{code: "a_future_code"})["redisState"].(map[string]interface{})
 	assert.Equal(t, redisErrorUnknownText, state["lastError"])

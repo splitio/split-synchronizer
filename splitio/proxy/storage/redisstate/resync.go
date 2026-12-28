@@ -169,6 +169,7 @@ func (w *Writer) clearOverflowIfUnchanged(epoch uint64) {
 		w.overflow = false
 		w.degraded = false
 		w.degradedReason = ""
+		w.degradedClass = ""
 	}
 }
 

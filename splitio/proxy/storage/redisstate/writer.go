@@ -243,6 +243,7 @@ type Status struct {
 	LagMs               int64  `json:"lagMs"`
 	LastSuccessUnixMs   int64  `json:"lastSuccessUnixMs"`
 	LastError           string `json:"lastError"`
+	ErrorClass          string `json:"errorClass"`
 	FailedRounds        int64  `json:"failedRounds"`
 	Resyncs             int64  `json:"resyncs"`
 	RefusedChanges      int64  `json:"refusedChanges"`
@@ -409,6 +410,7 @@ type Writer struct {
 	// (clearOverflowIfUnchanged) or Reset; a later successful write does not, so Status stays unhealthy while data is missing.
 	degraded       bool
 	degradedReason string
+	degradedClass  string
 	// stopRefusedLogged is guarded by mtx; woken is owned by the worker goroutine (see sleep)
 	stopRefusedLogged bool
 	woken             bool
@@ -712,8 +714,10 @@ func (w *Writer) Reset() error {
 	w.refusedLogged = false
 	w.degraded = false
 	w.degradedReason = ""
+	w.degradedClass = ""
 	w.stats.Healthy = true
 	w.stats.LastError = ""
+	w.stats.ErrorClass = ""
 	w.stats.FailedRounds = 0
 	w.mtx.Unlock()
 	return nil
@@ -939,10 +943,14 @@ func (w *Writer) Status() Status {
 		if s.LastError == "" {
 			s.LastError = w.degradedReason
 		}
+		if s.ErrorClass == "" && !w.mismatch {
+			s.ErrorClass = w.degradedClass
+		}
 	}
 	if w.readOnlyMsg != "" && !w.mismatch {
 		s.Healthy = false
 		s.LastError = w.readOnlyMsg
+		s.ErrorClass = "readonly"
 	}
 	s.EnvironmentMismatch = w.mismatch
 	s.PendingChanges = len(w.queue)
@@ -1083,7 +1091,7 @@ func (w *Writer) enqueue(c *change) {
 			outcome = "no resync is scheduled because no source is configured"
 		}
 		overflowMsg = fmt.Sprintf("redis state: more than %d changes pending, %d queued changes dropped and %s", w.opts.MaxPendingChanges, dropped, outcome)
-		w.markDegradedLocked(fmt.Sprintf("more than %d changes pending, %d queued changes dropped", w.opts.MaxPendingChanges, dropped))
+		w.markDegradedLocked(fmt.Sprintf("more than %d changes pending, %d queued changes dropped", w.opts.MaxPendingChanges, dropped), "unknown")
 	}
 	if target := w.groupIdx[groupOf(c)]; target != nil {
 		w.mergeLocked(target, c)
@@ -1344,10 +1352,11 @@ func (w *Writer) wake() {
 }
 
 // markDegradedLocked records why Redis is behind the source. The first reason is kept. The caller holds mtx.
-func (w *Writer) markDegradedLocked(reason string) {
+func (w *Writer) markDegradedLocked(reason, class string) {
 	if !w.degraded {
 		w.degraded = true
 		w.degradedReason = reason
+		w.degradedClass = class
 	}
 }
 
@@ -1528,6 +1537,7 @@ func (w *Writer) recoverWorker() {
 	w.mtx.Lock()
 	w.stats.Healthy = false
 	w.stats.LastError = fmt.Sprintf("redis state writer stopped after a panic (%T)", r)
+	w.stats.ErrorClass = "unknown"
 	w.dead = true
 	dropped := len(w.queue)
 	if w.inflight != nil {
@@ -1538,7 +1548,7 @@ func (w *Writer) recoverWorker() {
 	w.inflight = nil
 	w.needResync = false
 	w.resyncSince = time.Time{}
-	w.markDegradedLocked(w.stats.LastError)
+	w.markDegradedLocked(w.stats.LastError, "unknown")
 	w.mtx.Unlock()
 	w.logger.Error(fmt.Sprintf("redis state: writer worker panicked, the mirror stops and the proxy keeps running: %T\n%s", r, debug.Stack()))
 }
@@ -1658,6 +1668,7 @@ func (w *Writer) enterFenced(last error) {
 	w.resyncSince = time.Time{}
 	w.stats.Healthy = false
 	w.stats.LastError = last.Error()
+	w.stats.ErrorClass = errorClassOf(last)
 	// terminal: a stale READONLY message must not hide the fencing error in Status
 	w.readOnlyMsg = ""
 	w.mtx.Unlock()
@@ -1682,6 +1693,7 @@ func (w *Writer) enterMismatch() {
 	w.resyncSince = time.Time{}
 	w.stats.Healthy = false
 	w.stats.LastError = ErrEnvironmentMismatch.Error()
+	w.stats.ErrorClass = ""
 	w.mtx.Unlock()
 	if first {
 		w.logger.Error(fmt.Sprintf("redis state: the state in Redis belongs to a different environment or configuration (environment %s); nothing will be written, %d queued changes dropped. Use a different namespace or start with a forced fresh startup", w.keys.Env(), dropped))
@@ -1703,7 +1715,8 @@ func (w *Writer) enterReadOnly(what string, last error) error {
 		w.scheduleResyncLocked()
 	}
 	w.stats.FailedRounds++
-	w.markDegradedLocked(w.readOnlyMsg)
+	w.stats.ErrorClass = "readonly"
+	w.markDegradedLocked(w.readOnlyMsg, "readonly")
 	w.mtx.Unlock()
 	if first {
 		w.logger.Error(fmt.Sprintf("redis state: %s refused with READONLY, the configured Redis endpoint is a read only replica; the writer stops sending changes and probes again every %s: %s", what, slowResyncInterval, last.Error()))
@@ -1741,6 +1754,7 @@ func (w *Writer) recordMetaWrongType(last error) {
 	w.stats.Healthy = false
 	w.stats.FailedRounds++
 	w.stats.LastError = msg
+	w.stats.ErrorClass = errorClassOf(last)
 	// a stale READONLY message must not hide this definitive meta failure in Status
 	w.readOnlyMsg = ""
 	w.mtx.Unlock()
@@ -1750,6 +1764,7 @@ func (w *Writer) recordSuccess() {
 	w.mtx.Lock()
 	w.stats.Healthy = true
 	w.stats.LastError = ""
+	w.stats.ErrorClass = ""
 	w.stats.FailedRounds = 0
 	w.stats.LastSuccessUnixMs = w.now().UnixMilli()
 	w.mtx.Unlock()
@@ -1761,7 +1776,9 @@ func (w *Writer) recordDrop(what string, attempts int, last error) {
 	w.stats.Healthy = false
 	w.stats.FailedRounds++
 	w.stats.LastError = last.Error()
-	w.markDegradedLocked(fmt.Sprintf("%s dropped: %s", what, last.Error()))
+	class := errorClassOf(last)
+	w.stats.ErrorClass = class
+	w.markDegradedLocked(fmt.Sprintf("%s dropped: %s", what, last.Error()), class)
 	w.mtx.Unlock()
 	w.logger.Error(fmt.Sprintf("redis state: %s dropped after %d attempts, Redis is behind the source until the next resync: %s", what, attempts, last.Error()))
 }
@@ -1771,7 +1788,12 @@ func (w *Writer) recordRefused(last error) {
 	w.mtx.Lock()
 	w.stats.Healthy = false
 	w.stats.LastError = last.Error()
-	w.markDegradedLocked("a write was refused by Redis: " + last.Error())
+	class := errorClassOf(last)
+	if class != "permission" && class != "oom" {
+		class = "refused-entity"
+	}
+	w.stats.ErrorClass = class
+	w.markDegradedLocked("a write was refused by Redis: "+last.Error(), class)
 	w.mtx.Unlock()
 }
 

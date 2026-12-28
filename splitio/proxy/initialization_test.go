@@ -1669,7 +1669,7 @@ func TestStartAdminAnswersDuringSlowBootRead(t *testing.T) {
 func TestStartSDKPortInUseFailsAndReleasesAdmin(t *testing.T) {
 	startRequireRedis(t)
 	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
-	occupied, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port))
+	occupied, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.Server.Port))
 	require.NoError(t, err)
 	logger := &startTestLogger{}
 	done := make(chan error, 1)

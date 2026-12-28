@@ -4224,6 +4224,128 @@ func TestRestoreGroupMergesNamesAfterFailedWrite(t *testing.T) {
 	assert.False(t, g.whole)
 }
 
+func TestStatusErrorClassOnDrop(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.fail = func(int, wtCall) error {
+		return errors.New("OOM command not allowed when used memory > 'maxmemory'.")
+	}
+
+	require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errDropped)
+	st := e.w.Status()
+	assert.False(t, st.Healthy)
+	assert.Equal(t, "oom", st.ErrorClass)
+}
+
+func TestStatusErrorClassOnRefusal(t *testing.T) {
+	tests := []struct {
+		name  string
+		reply string
+		want  string
+	}{
+		{name: "refused entity", reply: "PROXY_BAD_ARGS", want: "refused-entity"},
+		{name: "permission", reply: "NOPERM this user has no permissions to run the 'eval' command", want: "permission"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newWtEnv(t, wtOptions())
+			e.client.fail = func(int, wtCall) error { return errors.New(tt.reply) }
+
+			require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errChunkRejected)
+			st := e.w.Status()
+			assert.False(t, st.Healthy)
+			assert.Equal(t, tt.want, st.ErrorClass)
+		})
+	}
+}
+
+func TestStatusErrorClassReadOnly(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.fail = func(n int, _ wtCall) error {
+		if n <= e.opts.MaxAttempts {
+			return errors.New("OOM command not allowed when used memory > 'maxmemory'.")
+		}
+		return errors.New("READONLY You can't write against a read only replica.")
+	}
+
+	require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errDropped)
+	require.Equal(t, "oom", e.w.Status().ErrorClass)
+	require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errDropped)
+	assert.Equal(t, "readonly", e.w.Status().ErrorClass, "READONLY overrides the earlier dropped-write class")
+}
+
+func TestStatusErrorClassStickyWhileDegraded(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.fail = func(n int, _ wtCall) error {
+		if n <= e.opts.MaxAttempts {
+			return errors.New("OOM command not allowed when used memory > 'maxmemory'.")
+		}
+		return nil
+	}
+
+	require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errDropped)
+	require.Equal(t, "oom", e.w.Status().ErrorClass)
+	require.NoError(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil))
+	st := e.w.Status()
+	assert.False(t, st.Healthy, "a successful write does not repair the dropped change")
+	assert.Equal(t, "oom", st.ErrorClass)
+}
+
+func TestStatusErrorClassClearedByCleanResync(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.fail = func(n int, _ wtCall) error {
+		if n <= e.opts.MaxAttempts {
+			return errors.New("OOM command not allowed when used memory > 'maxmemory'.")
+		}
+		return nil
+	}
+
+	require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errDropped)
+	require.Equal(t, "oom", e.w.Status().ErrorClass)
+	require.NoError(t, e.w.resync(&wtSource{flags: wtFlags("a"), flagsCn: 1}))
+	st := e.w.Status()
+	assert.True(t, st.Healthy)
+	assert.Empty(t, st.LastError)
+	assert.Empty(t, st.ErrorClass)
+}
+
+func TestClearOverflowErrorClassOnlyWhenFreezeEnds(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.client.fail = func(n int, _ wtCall) error {
+		if n <= e.opts.MaxAttempts {
+			return errors.New("OOM command not allowed when used memory > 'maxmemory'.")
+		}
+		return nil
+	}
+	require.ErrorIs(t, e.w.eval("flag write", "flag-script", []string{e.w.keys.FlagData()}, nil), errDropped)
+
+	e.w.mtx.Lock()
+	e.w.overflow = true
+	e.w.overflowEpoch = 42
+	e.w.mtx.Unlock()
+	e.w.recordSuccess()
+	require.Equal(t, "oom", e.w.Status().ErrorClass)
+	overflow := func() bool {
+		e.w.mtx.Lock()
+		defer e.w.mtx.Unlock()
+		return e.w.overflow
+	}
+
+	e.w.clearOverflowIfUnchanged(41)
+	assert.True(t, overflow(), "a newer overflow keeps the freeze active")
+	assert.Equal(t, "oom", e.w.Status().ErrorClass)
+
+	e.w.skipsSeen = true
+	e.w.clearOverflowIfUnchanged(42)
+	assert.True(t, overflow(), "a skipped resync keeps the freeze active")
+	assert.Equal(t, "oom", e.w.Status().ErrorClass)
+
+	e.w.skipsSeen = false
+	e.w.clearOverflowIfUnchanged(42)
+	assert.False(t, overflow())
+	assert.Empty(t, e.w.Status().ErrorClass)
+}
+
 // restoreGroup keeps a whole-group freeze: the names are dropped and the group stays frozen
 func TestRestoreGroupKeepsWholeFreeze(t *testing.T) {
 	e, _ := wtResetFixture(t, &wtClient{})
