@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 
@@ -99,7 +100,7 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 	key := ctx.Param("key")
 	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		scoped.logger.Error(fmt.Sprintf("error fetching segments for user: %s", err.Error()))
+		scoped.logger.Error("error fetching segments for user (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -157,7 +158,7 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 
 	rules, upstream, err := scoped.fetchRulesSince(since, rbsince, sets)
 	if err != nil {
-		scoped.logger.Error("error fetching splitChanges payload from storage: ", err)
+		scoped.logger.Error("error fetching splitChanges payload (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -206,12 +207,12 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 	payload, err := scoped.proxySegmentStorage.ChangesSince(segmentName, since)
 	if err != nil {
 		if errors.Is(err, storage.ErrSegmentNotFound) {
-			scoped.logger.Error("the following segment was requested and is not present: ", segmentName)
+			scoped.logger.Error("the following segment was requested and is not present (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", segmentName)
 			ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 			return
 		}
 
-		scoped.logger.Error("error fetching segmentChanges payload from storage: ", err)
+		scoped.logger.Error("error fetching segmentChanges payload (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
 		ctx.JSON(http.StatusInternalServerError, nil)
 		return
 	}
@@ -230,7 +231,7 @@ func (c *SdkServerController) MySegments(ctx *gin.Context) {
 	key := ctx.Param("key")
 	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		scoped.logger.Error(fmt.Sprintf("error fetching segments for user: %s", err.Error()))
+		scoped.logger.Error("error fetching segments for user (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
