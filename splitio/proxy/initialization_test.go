@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2577,6 +2578,7 @@ func TestStartRejectsRedisClusterForRedisState(t *testing.T) {
 }
 
 func TestStartRejectsInvalidOuterPreAuthConfig(t *testing.T) {
+	maxWriteMs := int64(math.MaxInt64) / int64(time.Millisecond)
 	tests := []struct {
 		name      string
 		configure func(*pconf.Main)
@@ -2586,6 +2588,7 @@ func TestStartRejectsInvalidOuterPreAuthConfig(t *testing.T) {
 		{name: "negative connections", configure: func(cfg *pconf.Main) { cfg.Server.MaxConnections = -1 }, wantErr: "server.maxConnections"},
 		{name: "zero write timeout", configure: func(cfg *pconf.Main) { cfg.Server.WriteTimeoutMs = 0 }, wantErr: "server.writeTimeoutMs"},
 		{name: "negative write timeout", configure: func(cfg *pconf.Main) { cfg.Server.WriteTimeoutMs = -1 }, wantErr: "server.writeTimeoutMs"},
+		{name: "overflowing write timeout", configure: func(cfg *pconf.Main) { cfg.Server.WriteTimeoutMs = maxWriteMs + 1 }, wantErr: "server.writeTimeoutMs"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3525,7 +3528,42 @@ func (l *outerPreAuthOneConnListener) Accept() (net.Conn, error) {
 	return nil, net.ErrClosed
 }
 
+type outerPreAuthConcurrentListener struct {
+	net.Listener
+	remaining atomic.Int64
+}
+
+func (l *outerPreAuthConcurrentListener) Accept() (net.Conn, error) {
+	if l.remaining.Add(-1) < 0 {
+		return nil, net.ErrClosed
+	}
+	runtime.Gosched()
+	return &outerPreAuthCloseErrorConn{}, nil
+}
+
+type outerPreAuthTrackingConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c *outerPreAuthTrackingConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+type outerPreAuthBlockingLogger struct {
+	logging.LoggerInterface
+	warningStarted chan struct{}
+	releaseWarning chan struct{}
+}
+
+func (l *outerPreAuthBlockingLogger) Warning(msg ...interface{}) {
+	close(l.warningStarted)
+	<-l.releaseWarning
+}
+
 func TestOuterPreAuthConfiguredValuesReachServer(t *testing.T) {
+	maxWriteMs := int64(math.MaxInt64) / int64(time.Millisecond)
 	tests := []struct {
 		name               string
 		configure          func(*pconf.Server)
@@ -3541,6 +3579,14 @@ func TestOuterPreAuthConfiguredValuesReachServer(t *testing.T) {
 			},
 			wantMaxConnections: 2048,
 			wantWriteTimeout:   45 * time.Second,
+		},
+		{
+			name: "largest safe write timeout",
+			configure: func(server *pconf.Server) {
+				server.WriteTimeoutMs = maxWriteMs
+			},
+			wantMaxConnections: 1024,
+			wantWriteTimeout:   time.Duration(math.MaxInt64) - 775807*time.Nanosecond,
 		},
 	}
 	for _, tt := range tests {
@@ -3625,6 +3671,111 @@ func TestOuterPreAuthTLSStartFailureReleasesListener(t *testing.T) {
 	require.NoError(t, rebound.Close())
 }
 
+func TestOuterPreAuthRejectionCloseDoesNotWaitForLogging(t *testing.T) {
+	conn := &outerPreAuthTrackingConn{closed: make(chan struct{})}
+	logger := &outerPreAuthBlockingLogger{
+		warningStarted: make(chan struct{}),
+		releaseWarning: make(chan struct{}),
+	}
+	bounded := &connectionBoundListener{
+		Listener: &outerPreAuthOneConnListener{conn: conn},
+		slots:    make(chan struct{}, 1),
+		logger:   logger,
+	}
+	bounded.slots <- struct{}{}
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := bounded.Accept()
+		acceptErr <- err
+	}()
+
+	select {
+	case <-logger.warningStarted:
+	case <-time.After(outerPreAuthTestWait):
+		close(logger.releaseWarning)
+		select {
+		case <-acceptErr:
+		case <-time.After(outerPreAuthTestWait):
+		}
+		t.Fatal("Accept did not reach the rejection warning")
+	}
+
+	closedBeforeLoggingReturned := false
+	select {
+	case <-conn.closed:
+		closedBeforeLoggingReturned = true
+	default:
+	}
+	close(logger.releaseWarning)
+	select {
+	case err := <-acceptErr:
+		require.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("Accept did not exit after the warning was released")
+	}
+	if !closedBeforeLoggingReturned {
+		t.Fatal("rejected connection was still open while the warning was blocked")
+	}
+}
+
+func TestOuterPreAuthConcurrentRejectionsAreRaceSafe(t *testing.T) {
+	logs := &syncBuffer{}
+	listener := &outerPreAuthConcurrentListener{}
+	listener.remaining.Store(201)
+	bounded := &connectionBoundListener{
+		Listener: listener,
+		slots:    make(chan struct{}, 1),
+		logger: logging.NewLogger(&logging.LoggerOptions{
+			LogLevel:      logging.LevelInfo,
+			WarningWriter: logs,
+		}),
+	}
+	bounded.slots <- struct{}{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := bounded.Accept()
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("Accept error = %v, want terminal listener close", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Equal(t, 3, len(warnings))
+	require.Contains(t, warnings[1], "suppressed=100")
+	require.Contains(t, warnings[2], "suppressed=200")
+}
+
+func TestOuterPreAuthRepeatedRejectionWarningsAreSummarized(t *testing.T) {
+	logs := &syncBuffer{}
+	bounded := &connectionBoundListener{
+		slots: make(chan struct{}, 1),
+		logger: logging.NewLogger(&logging.LoggerOptions{
+			LogLevel:      logging.LevelInfo,
+			WarningWriter: logs,
+		}),
+	}
+	bounded.slots <- struct{}{}
+	for i := 0; i < 201; i++ {
+		bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
+		_, err := bounded.Accept()
+		require.ErrorIs(t, err, net.ErrClosed)
+	}
+
+	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Equal(t, 3, len(warnings))
+	require.NotContains(t, warnings[0], "suppressed=")
+	require.Contains(t, warnings[1], "suppressed=100")
+	require.Contains(t, warnings[2], "suppressed=200")
+}
+
 func TestOuterPreAuthLogsRejectedExcessConnection(t *testing.T) {
 	logs := &syncBuffer{}
 	s := newOuterPreAuthTestServerConfigured(t, func(opts *Options) {
@@ -3659,11 +3810,19 @@ func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen for accept retry test: %v", err)
 	}
+	logs := &syncBuffer{}
 	listener := &outerPreAuthOneConnListener{
 		Listener: base,
 		conn:     &outerPreAuthCloseErrorConn{err: errors.New("injected excess close failure")},
 	}
-	bounded := &connectionBoundListener{Listener: listener, slots: make(chan struct{}, 1)}
+	bounded := &connectionBoundListener{
+		Listener: listener,
+		slots:    make(chan struct{}, 1),
+		logger: logging.NewLogger(&logging.LoggerOptions{
+			LogLevel:      logging.LevelInfo,
+			WarningWriter: logs,
+		}),
+	}
 	bounded.slots <- struct{}{}
 
 	server := &http.Server{Handler: http.NewServeMux()}
@@ -3674,4 +3833,5 @@ func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
 	if listener.accepts != 2 {
 		t.Fatalf("Accept calls = %d, want the close failure followed by one retry", listener.accepts)
 	}
+	require.Equal(t, 1, strings.Count(logs.String(), "outer pre-auth connection limit reached"))
 }

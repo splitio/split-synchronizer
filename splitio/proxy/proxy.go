@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
@@ -28,12 +29,13 @@ import (
 )
 
 const (
-	outerPreAuthReadHeaderTimeout = 10 * time.Second
-	outerPreAuthReadTimeout       = 30 * time.Second
-	outerPreAuthWriteTimeout      = 30 * time.Second
-	outerPreAuthIdleTimeout       = 60 * time.Second
-	outerPreAuthMaxHeaderBytes    = 1 << 20
-	outerPreAuthMaxConnections    = 1024
+	outerPreAuthReadHeaderTimeout        = 10 * time.Second
+	outerPreAuthReadTimeout              = 30 * time.Second
+	outerPreAuthWriteTimeout             = 30 * time.Second
+	outerPreAuthIdleTimeout              = 60 * time.Second
+	outerPreAuthMaxHeaderBytes           = 1 << 20
+	outerPreAuthMaxConnections           = 1024
+	outerPreAuthRejectionSummaryInterval = 100
 )
 
 // Options struct to set options for Proxy mode.
@@ -173,8 +175,9 @@ func (e *outerPreAuthAcceptError) Temporary() bool {
 
 type connectionBoundListener struct {
 	net.Listener
-	slots  chan struct{}
-	logger logging.LoggerInterface
+	slots      chan struct{}
+	logger     logging.LoggerInterface
+	rejections atomic.Uint64
 }
 
 func (l *connectionBoundListener) Accept() (net.Conn, error) {
@@ -187,11 +190,17 @@ func (l *connectionBoundListener) Accept() (net.Conn, error) {
 		case l.slots <- struct{}{}:
 			return &connectionBoundConn{Conn: conn, slots: l.slots}, nil
 		default:
-			if l.logger != nil {
-				l.logger.Warning("outer pre-auth connection limit reached; rejecting excess connection")
+			closeErr := conn.Close()
+			suppressed := l.rejections.Add(1) - 1
+			if l.logger != nil && suppressed%outerPreAuthRejectionSummaryInterval == 0 {
+				message := "outer pre-auth connection limit reached; rejecting excess connection"
+				if suppressed > 0 {
+					message = fmt.Sprintf("%s; suppressed=%d", message, suppressed)
+				}
+				l.logger.Warning(message)
 			}
-			if err := conn.Close(); err != nil {
-				return nil, &outerPreAuthAcceptError{err: fmt.Errorf("closing excess connection: %w", err)}
+			if closeErr != nil {
+				return nil, &outerPreAuthAcceptError{err: fmt.Errorf("closing excess connection: %w", closeErr)}
 			}
 		}
 	}
