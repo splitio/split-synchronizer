@@ -582,5 +582,5 @@ func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
 	require.Zero(t, out.otherSkip, "a segment was skipped for a reason other than a torn read")
 	require.Zero(t, out.violations, "a delivered segment is outside the documented cursor<=data / N,N+1 contract")
 	require.Equal(t, int64(1), final.consistent, "quiescent boot must match the last committed generation exactly; violations=%d", final.violations)
-	require.Greater(t, boots.Load(), int64(0), "at least one live boot must complete")
+	require.Greater(t, boots.Load(), int64(5))
 }
