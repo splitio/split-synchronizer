@@ -121,6 +121,7 @@ func checkFullFlushState(ctx context.Context, admin *goredis.Client, keys rediss
 		keys.RuleBasedSegmentCursorField():       "20",
 		keys.SegmentCursorField("flush_segment"): "30",
 		redisstate.FingerprintField:              fingerprint,
+		redisstate.SchemaField:                   redisstate.SchemaVersion,
 	} {
 		if got := meta[field]; got != want {
 			return fmt.Errorf("meta field %q: got %q, want %q", field, got, want)
