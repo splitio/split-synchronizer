@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -238,7 +239,11 @@ func (c *EventsServerController) submitImpressionsToListener(raw []byte, metadat
 	}
 
 	if err := c.listener.Submit(forListener, metadata); err != nil {
-		c.logger.Error("error pushing impressions to listener: ", err.Error())
+		if errors.Is(err, impressionlistener.ErrQueueFull) || errors.Is(err, impressionlistener.ErrNotRunning) {
+			c.logger.Debug("error pushing impressions to listener: ", err.Error())
+		} else {
+			c.logger.Error("error pushing impressions to listener: ", err.Error())
+		}
 	}
 }
 
