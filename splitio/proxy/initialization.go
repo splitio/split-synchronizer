@@ -735,10 +735,17 @@ func coldStartBackoff(attempt int) time.Duration {
 }
 
 func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) (*initialSyncRetry, error) {
-	launch := func() { go m.Start() }
+	launch := func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.Start()
+		}()
+		return done
+	}
 	// await waits for the manager's verdict. A nil cancel waits for it alone. The warm retry passes its cancel channel so
 	// a shutdown during an in-flight attempt does not leave this goroutine parked on mstatus.
-	await := func(cancel <-chan struct{}) bool {
+	await := func(cancel <-chan struct{}, done <-chan struct{}) bool {
 		var status int
 		select {
 		case status = <-mstatus:
@@ -750,13 +757,17 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 			onReady()
 			return true
 		case synchronizer.Error:
+			select {
+			case <-done:
+			case <-cancel:
+			}
 			return false
 		}
 		return false // should not reach here TODO:LOG!
 	}
 	attemptInit := func() bool {
-		launch()
-		return await(nil)
+		done := launch()
+		return await(nil, done)
 	}
 
 	if attemptInit() { // succeeded at first try
@@ -775,7 +786,13 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 	}
 
 	retry := &initialSyncRetry{cancel: make(chan struct{})}
-	retry.attempt = func() bool { return retry.unlessStopped(launch) && await(retry.cancel) }
+	retry.attempt = func() bool {
+		var done <-chan struct{}
+		if !retry.unlessStopped(func() { done = launch() }) {
+			return false
+		}
+		return await(retry.cancel, done)
+	}
 	return retry, errRetrying
 }
 
