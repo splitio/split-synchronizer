@@ -10,10 +10,6 @@ import (
 )
 
 var (
-	// ErrMalformedCredentialSelector reports a missing or malformed single Bearer selector in beacon admission.
-	ErrMalformedCredentialSelector = errors.New("malformed credential selector")
-	// ErrConflictingCredentialSelector reports duplicate, conflicting or mismatched selectors in beacon admission.
-	ErrConflictingCredentialSelector = errors.New("conflicting credential selectors")
 	// ErrCellUninitialized reports that a beacon's exact resolved cell has no initialized runtime.
 	ErrCellUninitialized = errors.New("resolved cell is uninitialized")
 )

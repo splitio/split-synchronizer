@@ -1252,8 +1252,8 @@ func testOverloadPanicAndCancellationPromotion(t *testing.T) {
 		}
 		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
 		cancelLeader()
-		if response := <-leaderResult; response.Body.Len() != 0 {
-			t.Fatalf("cancelled leader returned a success payload of %d bytes", response.Body.Len())
+		if response := <-leaderResult; response.Code != http.StatusOK || response.Body.Len() != 0 {
+			t.Fatalf("cancelled leader response = %d, body %d, want nothing written (recorder default 200)", response.Code, response.Body.Len())
 		}
 		for i := 0; i < 2; i++ {
 			response := <-waiterResults

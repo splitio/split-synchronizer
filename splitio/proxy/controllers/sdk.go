@@ -250,10 +250,12 @@ func requestLogContext(ctx *gin.Context) string {
 	return fmt.Sprintf("(route %s, cell %s)", ctx.FullPath(), middleware.ResolvedCellReference(ctx))
 }
 
-func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets []string) (*dtos.RuleChangesDTO, bool, error) {
+// fetchRulesSince returns the changes after the given cursors. upstream reports that the cell upstream
+// served them, so the caller must not cache the response.
+func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets []string) (rules *dtos.RuleChangesDTO, upstream bool, err error) {
 	if c.overlay != nil {
-		rules, err := c.fetchOverriddenRules(since, rbsince, sets)
-		return rules, false, err
+		overridden, err := c.fetchOverriddenRules(since, rbsince, sets)
+		return overridden, false, err
 	}
 
 	splits, err := c.proxySplitStorage.ChangesSince(since, sets)

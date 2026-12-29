@@ -24,10 +24,10 @@ import (
 var errResponseEncodingMismatch = errors.New("final response encoding differs from its generation key")
 
 const (
-	generationPinContextKey      = "fme22954-" + "generation-pin"
-	generationKeyContextKey      = "fme22954-" + "generation-key"
-	generationFlagSetsContextKey = "fme22954-" + "generation-flag-sets"
-	generationSkipCacheKey       = "fme22954-" + "generation-skip-cache"
+	generationPinContextKey      = "proxy.generation-pin"
+	generationKeyContextKey      = "proxy.generation-key"
+	generationFlagSetsContextKey = "proxy.generation-flag-sets"
+	generationSkipCacheKey       = "proxy.generation-skip-cache"
 )
 
 // SDKDependencies is the complete SDK serving view supplied by one pinned generation.

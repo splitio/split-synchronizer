@@ -247,6 +247,9 @@ func assertMountedCacheRoutes(t *testing.T, maxBytes int64) {
 	if requests, bytes := fixture.admission.Usage("cell-a"); requests != 0 || bytes != 0 {
 		t.Fatalf("failed or negative routes leaked admission: %d/%d", requests, bytes)
 	}
+	if pins, releases := fixture.runtime.pins.Load(), fixture.runtime.releases.Load(); pins != releases {
+		t.Fatalf("generation pins = %d, releases = %d, want every pin released", pins, releases)
+	}
 }
 
 func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
@@ -769,4 +772,32 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 	t.Run("mounted ME routes preserve aliases encodings and bounds", func(t *testing.T) {
 		assertMountedCacheRoutes(t, 32768)
 	})
+}
+
+func TestCoalescerSharesLeaderDeadlineErrorWithHealthyContext(t *testing.T) {
+	coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 2})
+	require.NoError(t, err)
+	key := testGenerationKey(t)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	fn := func(context.Context) (GenerationResponse, error) {
+		calls.Add(1)
+		<-release
+		return GenerationResponse{}, context.DeadlineExceeded
+	}
+	results := make(chan error, 3)
+	serve := func() {
+		_, err := coalescer.Do(context.Background(), key, fn)
+		results <- err
+	}
+	go serve()
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, 2*time.Second, time.Millisecond)
+	go serve()
+	go serve()
+	require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
+	close(release)
+	for i := 0; i < 3; i++ {
+		require.ErrorIs(t, <-results, context.DeadlineExceeded)
+	}
+	require.Equal(t, int32(1), calls.Load())
 }
