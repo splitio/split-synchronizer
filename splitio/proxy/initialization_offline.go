@@ -116,7 +116,7 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 
 	dbpath, err := snapshot.WritePayloadToTmpFile(payload)
 	if err != nil {
-		return nil, fmt.Errorf("error writing temporary snapshot file: %w", err)
+		return nil, common.NewInitError(fmt.Errorf("error writing temporary snapshot file: %w", err), common.ExitErrorDB)
 	}
 	logger.Debug("Database created from snapshot at", dbpath)
 

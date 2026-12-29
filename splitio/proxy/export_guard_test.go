@@ -61,6 +61,55 @@ func TestOnlineSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
 	assert.Equal(t, 1, snapshotter.calls)
 }
 
+func TestOnlineSnapshotExportGuardChecksEveryStorage(t *testing.T) {
+	tests := []struct {
+		name     string
+		activate func(*storage.ProxySplitStorageImpl, *storage.ProxyRuleBasedSegmentsStorageImpl, *storage.ProxySegmentStorageImpl)
+		lift     func(*storage.ProxySplitStorageImpl, *storage.ProxyRuleBasedSegmentsStorageImpl, *storage.ProxySegmentStorageImpl)
+	}{
+		{
+			name: "flag",
+			activate: func(splits *storage.ProxySplitStorageImpl, _ *storage.ProxyRuleBasedSegmentsStorageImpl, _ *storage.ProxySegmentStorageImpl) {
+				splits.CapServedTill(10)
+			},
+			lift: func(splits *storage.ProxySplitStorageImpl, _ *storage.ProxyRuleBasedSegmentsStorageImpl, _ *storage.ProxySegmentStorageImpl) {
+				splits.LiftServedTillCap()
+			},
+		},
+		{
+			name: "rbs",
+			activate: func(_ *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, _ *storage.ProxySegmentStorageImpl) {
+				rbs.CapServedTill(20)
+			},
+			lift: func(_ *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, _ *storage.ProxySegmentStorageImpl) {
+				rbs.LiftServedTillCap()
+			},
+		},
+		{
+			name: "segment",
+			activate: func(_ *storage.ProxySplitStorageImpl, _ *storage.ProxyRuleBasedSegmentsStorageImpl, segments *storage.ProxySegmentStorageImpl) {
+				segments.CapServedTill("segment-a", 30)
+			},
+			lift: func(_ *storage.ProxySplitStorageImpl, _ *storage.ProxyRuleBasedSegmentsStorageImpl, segments *storage.ProxySegmentStorageImpl) {
+				segments.LiftServedTillCaps()
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			splits := &storage.ProxySplitStorageImpl{}
+			rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
+			segments := &storage.ProxySegmentStorageImpl{}
+			guard := onlineSnapshotExportGuard(splits, rbs, segments)
+			test.activate(splits, rbs, segments)
+			require.True(t, guard(), "an independently active cap must refuse export")
+			test.lift(splits, rbs, segments)
+			assert.False(t, guard(), "lifting the only active cap must allow export")
+		})
+	}
+}
+
 func TestWarmBootRefusesExportUntilFirstSync(t *testing.T) {
 	startRequireRedis(t)
 	if !isolatedStartTest(t) {
@@ -74,7 +123,9 @@ func TestWarmBootRefusesExportUntilFirstSync(t *testing.T) {
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
-			_, _ = w.Write([]byte(`{}`))
+			if _, err := w.Write([]byte(`{}`)); err != nil {
+				t.Errorf("write non-split response: %v", err)
+			}
 			return
 		}
 		switch splitRequests.Add(1) {
@@ -90,7 +141,9 @@ func TestWarmBootRefusesExportUntilFirstSync(t *testing.T) {
 			}
 		}
 		since := r.URL.Query().Get("since")
-		_, _ = fmt.Fprintf(w, `{"splits":[],"since":%s,"till":%s}`, since, since)
+		if _, err := fmt.Fprintf(w, `{"splits":[],"since":%s,"till":%s}`, since, since); err != nil {
+			t.Errorf("write splitChanges response: %v", err)
+		}
 	}))
 	defer cloud.Close()
 	defer releaseOnce()

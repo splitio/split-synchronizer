@@ -8,8 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/splitio/go-toolkit/v5/logging"
 
@@ -19,6 +22,7 @@ import (
 // BoltInMemoryMode used to store ramdom db into temporal folder
 const BoltInMemoryMode = ":memory:"
 const inMemoryDBName = "splitio_"
+const persistentDBOpenTimeout = time.Second
 
 // ErrorBucketNotFound error type for bucket not found
 var ErrorBucketNotFound = errors.New("Bucket not found")
@@ -59,10 +63,39 @@ func (b *BoltDBWrapper) Discard() error {
 	return closeErr
 }
 
+type moveToError struct {
+	err error
+}
+
+func (e *moveToError) Error() string {
+	text := e.err.Error()
+	var escaped strings.Builder
+	escaped.Grow(len(text))
+	for _, r := range text {
+		if !unicode.IsControl(r) {
+			escaped.WriteRune(r)
+			continue
+		}
+		quoted := strconv.QuoteRune(r)
+		escaped.WriteString(quoted[1 : len(quoted)-1])
+	}
+	return escaped.String()
+}
+
+func (e *moveToError) Unwrap() error {
+	return e.err
+}
+
 // MoveTo atomically replaces path with the current database and reopens it there.
 // It must be called before concurrent use. A zero-length existing file is an empty placeholder, so it is replaced
 // without Bolt validation. Discard closes the moved file without removing it.
-func (b *BoltDBWrapper) MoveTo(path string) error {
+func (b *BoltDBWrapper) MoveTo(path string) (err error) {
+	defer func() {
+		if err != nil {
+			err = &moveToError{err: err}
+		}
+	}()
+
 	info, err := os.Stat(path)
 	switch {
 	case err == nil:
@@ -70,7 +103,7 @@ func (b *BoltDBWrapper) MoveTo(path string) error {
 			return fmt.Errorf("persistent database destination %q is a directory", path)
 		}
 		if info.Size() > 0 {
-			existing, openErr := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+			existing, openErr := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: persistentDBOpenTimeout})
 			if openErr != nil {
 				return fmt.Errorf("validating persistent database destination %q: %w; if this file is the proxy's own persistent file, delete it, the contents are rebuilt at start", path, openErr)
 			}
@@ -98,16 +131,17 @@ func (b *BoltDBWrapper) MoveTo(path string) error {
 		return fmt.Errorf("replacing persistent database destination %q: %w", path, err)
 	}
 
-	reopened, err := bolt.Open(path, 0o600, &bolt.Options{NoSync: true})
+	reopened, err := bolt.Open(path, 0o600, &bolt.Options{NoSync: true, Timeout: persistentDBOpenTimeout})
 	if err != nil {
 		return fmt.Errorf("reopening persistent database %q: %w", path, err)
+	}
+	if err := os.Remove(sourcePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		closeErr := reopened.Close()
+		return errors.Join(fmt.Errorf("removing temporary boot database %q: %w", sourcePath, err), closeErr)
 	}
 	b.wrapped = reopened
 	b.path = path
 	b.temp = false
-	if err := os.Remove(sourcePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("removing temporary boot database %q: %w", sourcePath, err)
-	}
 	return nil
 }
 

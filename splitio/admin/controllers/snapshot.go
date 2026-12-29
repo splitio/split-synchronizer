@@ -30,10 +30,20 @@ type SnapshotController struct {
 // NewSnapshotController constructs a new snapshot controller.
 // flagSpecVersion is written into snapshot metadata as the spec the exported data was fetched with.
 // flagSets is the flag sets filter used to compute the content id when db supports it.
+// Multiple export guards are OR-composed in argument order, skipping nil guards.
 func NewSnapshotController(logger logging.LoggerInterface, db storage.Snapshotter, hash string, flagSpecVersion string, flagSets []string, guards ...SnapshotExportGuard) *SnapshotController {
 	var guard SnapshotExportGuard
-	if len(guards) > 0 {
+	if len(guards) == 1 {
 		guard = guards[0]
+	} else if len(guards) > 1 {
+		guard = func() bool {
+			for _, candidate := range guards {
+				if candidate != nil && candidate() {
+					return true
+				}
+			}
+			return false
+		}
 	}
 	return &SnapshotController{logger: logger, db: db, hash: hash, flagSpecVersion: flagSpecVersion, flagSets: flagSets, exportGuard: guard}
 }

@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
@@ -251,6 +253,52 @@ func TestDownloadSnapshotEmptyContentIDOmitsHeader(t *testing.T) {
 	assert.Equal(t, "123456", snapRes.Meta().Hash)
 }
 
+func TestSnapshotExportComposesAllGuards(t *testing.T) {
+	t.Run("false_then_true", func(t *testing.T) {
+		snapshotter := &plainSnapshotter{data: []byte("payload")}
+		resp := serveSnapshot(t, snapshotter,
+			func() bool { return false },
+			func() bool { return true },
+		)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		assert.Zero(t, snapshotter.calls, "a later refusing guard must prevent the snapshot read")
+	})
+
+	t.Run("true_then_false", func(t *testing.T) {
+		laterCalls := 0
+		snapshotter := &plainSnapshotter{data: []byte("payload")}
+		resp := serveSnapshot(t, snapshotter,
+			func() bool { return true },
+			func() bool {
+				laterCalls++
+				return false
+			},
+		)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		assert.Zero(t, laterCalls, "refusal must short-circuit later guards")
+		assert.Zero(t, snapshotter.calls)
+	})
+
+	t.Run("all_false_with_nil", func(t *testing.T) {
+		snapshotter := &plainSnapshotter{data: []byte("payload")}
+		resp := serveSnapshot(t, snapshotter,
+			nil,
+			func() bool { return false },
+			nil,
+			func() bool { return false },
+		)
+		assert.Equal(t, http.StatusOK, resp.Code)
+		assert.Equal(t, 1, snapshotter.calls)
+	})
+
+	t.Run("nil_then_true", func(t *testing.T) {
+		snapshotter := &plainSnapshotter{data: []byte("payload")}
+		resp := serveSnapshot(t, snapshotter, nil, func() bool { return true })
+		assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+		assert.Zero(t, snapshotter.calls)
+	})
+}
+
 func restoreCapGuard(splits *proxyStorage.ProxySplitStorageImpl, rbs *proxyStorage.ProxyRuleBasedSegmentsStorageImpl, segments *proxyStorage.ProxySegmentStorageImpl) SnapshotExportGuard {
 	return func() bool {
 		return splits.RestoreCapActive() || rbs.RestoreCapActive() || segments.RestoreCapActive()
@@ -295,6 +343,8 @@ func TestSnapshotExportRefusedForEveryActiveRestoreCap(t *testing.T) {
 		baseGuard := restoreCapGuard(splits, rbs, segments)
 		observed := make(chan struct{})
 		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		defer releaseOnce()
 		guard := func() bool {
 			active := baseGuard()
 			if active {
@@ -314,12 +364,18 @@ func TestSnapshotExportRefusedForEveryActiveRestoreCap(t *testing.T) {
 		case <-observed:
 		case <-done:
 			t.Fatal("export returned without observing the active guard")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting to observe the active export guard")
 		}
 		splits.LiftServedTillCap()
 		rbs.LiftServedTillCap()
 		segments.LiftServedTillCaps()
-		close(release)
-		<-done
+		releaseOnce()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for snapshot export to return")
+		}
 		assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
 		assert.Zero(t, snapshotter.calls)
 	})

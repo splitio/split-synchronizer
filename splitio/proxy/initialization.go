@@ -258,6 +258,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 	if cfg.Storage.Persistent.Filename != "" {
 		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
+			peek.keep = false
+			discardBootDB()
 			return common.NewInitError(fmt.Errorf("moving boot database to configured persistent file %q: %w", cfg.Storage.Persistent.Filename, err), common.ExitErrorDB)
 		}
 	}
@@ -632,6 +634,8 @@ type snapshotPeek struct {
 	err     error // why the snapshot file cannot be opened, nil otherwise
 }
 
+var removeSnapshotFile = os.Remove
+
 // changeNumber writes the payload to a temporary file and returns the snapshot's highest flag change number. A write
 // failure is an init error (exit ErrorDB); a file that cannot be opened is remembered in err and returned.
 func (p *snapshotPeek) changeNumber() (int64, error) {
@@ -654,7 +658,7 @@ func (p *snapshotPeek) remove() {
 	if p.path == "" || p.keep {
 		return
 	}
-	if rerr := os.Remove(p.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+	if rerr := removeSnapshotFile(p.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		p.logger.Warning(fmt.Sprintf("error removing the temporary snapshot file %s: %v", p.path, rerr))
 	}
 	p.path = ""

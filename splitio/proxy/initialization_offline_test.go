@@ -240,6 +240,23 @@ func writeOfflineBoltSnapshot(t *testing.T, flagSpec string) string {
 	}, payload)
 }
 
+func TestStartOfflineTempFailureUsesDBInitError(t *testing.T) {
+	cfg := &pconf.Main{Offline: true, FlagSpecVersion: "1.3"}
+	cfg.Admin.Host = "127.0.0.1"
+	cfg.Admin.Port = 0
+	cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+	invalidTmpDir := filepath.Join(t.TempDir(), "missing", "tmp")
+	t.Setenv("TMPDIR", invalidTmpDir)
+
+	err := Start(&mockLogger{}, cfg)
+	initErr, ok := err.(*common.InitializationError)
+	require.True(t, ok, "expected an initialization error, got %T: %v", err, err)
+	assert.Equal(t, common.ExitErrorDB, initErr.ExitCode())
+	assert.Contains(t, err.Error(), "initialization error: error writing temporary snapshot file:")
+	assert.Contains(t, err.Error(), invalidTmpDir, "the underlying filesystem cause should remain visible")
+	assert.Equal(t, 1, strings.Count(err.Error(), "error writing temporary snapshot file:"))
+}
+
 func TestOfflineRedisBootReadOnly(t *testing.T) {
 	logger := logging.NewLogger(nil)
 

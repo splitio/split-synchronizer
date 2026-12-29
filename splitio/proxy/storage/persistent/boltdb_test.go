@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -299,5 +300,203 @@ func TestDiscardKeepsMovedFile(t *testing.T) {
 	}
 	if _, err := os.Stat(destination); err != nil {
 		t.Errorf("moved file was discarded: %v", err)
+	}
+}
+
+func requireMoveDestinationCandidate(t *testing.T, destination string) {
+	t.Helper()
+	if _, err := os.Stat(destination); err != nil {
+		t.Errorf("destination is missing after MoveTo failure: %v", err)
+		return
+	}
+	reopened, err := bolt.Open(destination, 0o600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	if err != nil {
+		t.Errorf("reopen destination after cleanup: %v", err)
+		return
+	}
+	if err := reopened.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(moveTestBucket)
+		if bucket == nil {
+			t.Error("destination candidate bucket is missing")
+			return nil
+		}
+		if value := bucket.Get([]byte("key")); string(value) != "candidate" {
+			t.Errorf("destination value = %q, want candidate", value)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("read destination candidate: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Errorf("close destination verification handle: %v", err)
+	}
+}
+
+func moveToWithReopenLock(t *testing.T) (db *BoltDBWrapper, source, destination string, moveErr error) {
+	t.Helper()
+	db = newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	source = db.path
+	destination = filepath.Join(t.TempDir(), "proxy.db")
+
+	var locked *bolt.DB
+	lockReady := make(chan *bolt.DB, 1)
+	originalRename := renameBoltFile
+	renameBoltFile = func(oldPath, newPath string) error {
+		if err := os.Rename(oldPath, newPath); err != nil {
+			return err
+		}
+		competitor, err := bolt.Open(newPath, 0o600, nil)
+		if err == nil {
+			lockReady <- competitor
+		}
+		return err
+	}
+	t.Cleanup(func() {
+		renameBoltFile = originalRename
+		if locked != nil {
+			_ = locked.Close()
+		}
+	})
+
+	result := make(chan error, 1)
+	go func() { result <- db.MoveTo(destination) }()
+	select {
+	case locked = <-lockReady:
+	case moveErr = <-result:
+		t.Errorf("MoveTo returned before the replacement lock was ready: %v", moveErr)
+		return db, source, destination, moveErr
+	case <-time.After(4 * time.Second):
+		t.Error("MoveTo did not acquire the replacement lock")
+		return db, source, destination, moveErr
+	}
+
+	select {
+	case moveErr = <-result:
+	case <-time.After(4 * time.Second):
+		t.Error("MoveTo did not return while the replacement was locked")
+		if err := locked.Close(); err != nil {
+			t.Errorf("release replacement lock after timeout: %v", err)
+		}
+		locked = nil
+		select {
+		case moveErr = <-result:
+		case <-time.After(4 * time.Second):
+			t.Error("MoveTo did not return after releasing the replacement lock")
+		}
+	}
+	if locked != nil {
+		if err := locked.Close(); err != nil {
+			t.Errorf("release replacement lock: %v", err)
+		}
+		locked = nil
+	}
+	return db, source, destination, moveErr
+}
+
+func TestMoveToSourceRemovalFailureRetainsCleanupOwner(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	source := db.path
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+
+	originalRename := renameBoltFile
+	renameBoltFile = func(oldPath, newPath string) error {
+		if err := os.Rename(oldPath, newPath); err != nil {
+			return err
+		}
+		if err := os.Remove(source); err != nil {
+			return err
+		}
+		if err := os.Mkdir(source, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(source, "blocker"), []byte("block removal"), 0o600)
+	}
+	t.Cleanup(func() { renameBoltFile = originalRename })
+
+	err := db.MoveTo(destination)
+	if err == nil {
+		t.Fatal("MoveTo succeeded despite the source removal obstruction")
+	}
+	if !strings.Contains(err.Error(), "removing temporary boot database") {
+		t.Fatalf("fault did not reach source cleanup: %v", err)
+	}
+	if err := os.Remove(filepath.Join(source, "blocker")); err != nil {
+		t.Fatalf("clear source removal obstruction: %v", err)
+	}
+	if err := db.Discard(); err != nil {
+		t.Errorf("Discard after clearing source removal obstruction: %v", err)
+	}
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("wrapper no longer owns source cleanup; source remains: %v", err)
+	}
+	requireMoveDestinationCandidate(t, destination)
+}
+
+func TestMoveToReopenFailureCleansBootSourceWithoutDestinationRollback(t *testing.T) {
+	db, source, destination, moveErr := moveToWithReopenLock(t)
+	if moveErr == nil {
+		t.Error("MoveTo succeeded despite the reopen lock")
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Errorf("boot source cleanup owner was lost after reopen failure: %v", err)
+	}
+	if err := db.Discard(); err != nil {
+		t.Errorf("Discard boot source after reopen failure: %v", err)
+	}
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("boot source remains after cleanup: %v", err)
+	}
+	requireMoveDestinationCandidate(t, destination)
+}
+
+func TestMoveToReopenLockTimesOut(t *testing.T) {
+	_, _, _, moveErr := moveToWithReopenLock(t)
+	if !errors.Is(moveErr, bolt.ErrTimeout) {
+		t.Errorf("MoveTo error = %v, want bolt.ErrTimeout", moveErr)
+	}
+}
+
+func TestMoveToErrorEscapesNestedPathAndPreservesCause(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	cause := errors.New("injected rename failure")
+	originalRename := renameBoltFile
+	renameBoltFile = func(string, string) error {
+		return &os.PathError{Op: "rename", Path: "bad\r\npath", Err: cause}
+	}
+	t.Cleanup(func() { renameBoltFile = originalRename })
+
+	err := db.MoveTo(destination)
+	if !errors.Is(err, cause) {
+		t.Errorf("MoveTo error = %v, want original cause", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Errorf("MoveTo error = %v, want nested os.PathError", err)
+	}
+	if strings.ContainsAny(err.Error(), "\r\n") {
+		t.Errorf("MoveTo error contains raw control characters: %q", err)
+	}
+	if !strings.Contains(err.Error(), `bad\r\npath`) {
+		t.Errorf("MoveTo error = %q, want literal escaped path %q", err, `bad\r\npath`)
+	}
+}
+
+func TestMoveToErrorDoesNotBackslashQuoteDirectoryPath(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	if err := os.Mkdir(destination, 0o700); err != nil {
+		t.Fatalf("create destination directory: %v", err)
+	}
+
+	err := db.MoveTo(destination)
+	if err == nil {
+		t.Fatal("MoveTo accepted a directory destination")
+	}
+	if strings.Contains(err.Error(), `\"`) {
+		t.Errorf("MoveTo error backslash-quotes the directory path: %s", err)
 	}
 }

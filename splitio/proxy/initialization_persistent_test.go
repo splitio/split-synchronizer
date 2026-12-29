@@ -17,6 +17,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	bolt "go.etcd.io/bbolt"
 )
 
 const (
@@ -41,14 +42,20 @@ func startPersistentCloudURL(t *testing.T, flagName string) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
-			_, _ = w.Write([]byte(`{}`))
+			if _, err := w.Write([]byte(`{}`)); err != nil {
+				t.Errorf("write non-split response: %v", err)
+			}
 			return
 		}
 		if r.URL.Query().Get("since") == "-1" {
-			_, _ = fmt.Fprintf(w, `{"splits":[{"name":%q,"status":"ACTIVE","changeNumber":3,"trafficTypeName":"user","defaultTreatment":"off","conditions":[]}],"since":-1,"till":3}`, flagName)
+			if _, err := fmt.Fprintf(w, `{"splits":[{"name":%q,"status":"ACTIVE","changeNumber":3,"trafficTypeName":"user","defaultTreatment":"off","conditions":[]}],"since":-1,"till":3}`, flagName); err != nil {
+				t.Errorf("write initial splitChanges response: %v", err)
+			}
 			return
 		}
-		_, _ = w.Write([]byte(`{"splits":[],"since":3,"till":3}`))
+		if _, err := w.Write([]byte(`{"splits":[],"since":3,"till":3}`)); err != nil {
+			t.Errorf("write subsequent splitChanges response: %v", err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
@@ -179,6 +186,62 @@ func TestStartPersistentMoveFailureUsesDBExit(t *testing.T) {
 	}
 	if sha256.Sum256(after) != before {
 		t.Error("foreign destination bytes changed")
+	}
+}
+
+func TestStartSnapshotMoveFailureRemovesTemporaryPayload(t *testing.T) {
+	cfg := startTestConfig(t, closedCloudURL(t), "")
+	snapshotPath := writeStartSnapshotCN(t, cfg, "", 5)
+	before, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatalf("read snapshot before start: %v", err)
+	}
+	beforeHash := sha256.Sum256(before)
+
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	if err := os.WriteFile(destination, []byte("foreign non-empty database"), 0o600); err != nil {
+		t.Fatalf("write foreign destination: %v", err)
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg.Storage.Redis.Enabled = false
+	cfg.Initialization.Snapshot = snapshotPath
+	cfg.Storage.Persistent.Filename = destination
+	logger := &startTestLogger{}
+	removalChecks := 0
+	var removalOpenErr error
+	originalRemoveSnapshotFile := removeSnapshotFile
+	removeSnapshotFile = func(path string) error {
+		removalChecks++
+		var db *bolt.DB
+		db, removalOpenErr = bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+		if removalOpenErr == nil {
+			removalOpenErr = db.Close()
+		}
+		return originalRemoveSnapshotFile(path)
+	}
+	t.Cleanup(func() { removeSnapshotFile = originalRemoveSnapshotFile })
+
+	assertStartExit(t, start(logger, cfg), common.ExitErrorDB, logger)
+	if removalChecks != 1 {
+		t.Fatalf("temporary payload removal checks = %d, want 1", removalChecks)
+	}
+	if removalOpenErr != nil {
+		t.Errorf("boot DB was not closed before temporary payload removal: %v", removalOpenErr)
+	}
+	left, err := filepath.Glob(filepath.Join(tmpDir, "split.proxy.*.data"))
+	if err != nil {
+		t.Fatalf("glob temporary snapshot payloads: %v", err)
+	}
+	if len(left) != 0 {
+		t.Errorf("temporary snapshot payloads left behind: %v", left)
+	}
+	after, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatalf("read snapshot after start: %v", err)
+	}
+	if sha256.Sum256(after) != beforeHash {
+		t.Error("snapshot input bytes changed")
 	}
 }
 
