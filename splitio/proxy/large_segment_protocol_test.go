@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 )
 
 type largeSegmentResolverFunc func(context.Context, string) ([]net.IPAddr, error)
@@ -438,9 +439,20 @@ func TestLargeSegmentProtocolBoundsAndHostileDestinations(t *testing.T) {
 			t.Fatal(err)
 		}
 		limits := LargeSegmentProtocolLimits{MaxCompressedBytes: int64(len(plain)), MaxDecodedBytes: int64(len(plain)), MaxKeys: 64}
-		segment, err := DownloadCellLargeSegment(context.Background(), client, largeSegmentDefinitionForTest(server.URL, int64(len(plain)), 64), limits)
+		definition := largeSegmentDefinitionForTest(server.URL, int64(len(plain)), 64)
+		segment, err := DownloadCellLargeSegment(context.Background(), client, definition, limits)
 		if err != nil || len(segment.Keys) != 1 || segment.Keys[0] != "a" {
 			t.Fatalf("exact-envelope duplicate download = %+v, %v", segment, err)
+		}
+		entity, err := persistent.NewLargeSegmentEntity(*definition, *segment)
+		if err != nil {
+			t.Fatalf("constructing entity from duplicate-bearing download: %v", err)
+		}
+		if got := entity.RFDResponse.RFD.Data.TotalKeys; got != 1 {
+			t.Fatalf("canonical entity key count = %d, want 1", got)
+		}
+		if definition.RFD.Data.TotalKeys != 64 {
+			t.Fatalf("source definition key count mutated to %d", definition.RFD.Data.TotalKeys)
 		}
 
 		overflow := LargeSegmentProtocolLimits{MaxCompressedBytes: 100, MaxDecodedBytes: 100, MaxKeys: math.MaxInt64}

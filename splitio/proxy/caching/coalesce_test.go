@@ -43,6 +43,7 @@ func (c *cancellationOnCompletionContext) Err() error {
 type mountedCellRuntime struct {
 	identity      GenerationIdentity
 	responses     *ResponseMap
+	liveResponses bool
 	deps          controllers.SDKDependencies
 	reads         atomic.Int32
 	failedReads   atomic.Int32
@@ -64,7 +65,12 @@ func (p *mountedGenerationPin) UpperCursors() CursorBounds {
 	return CursorBounds{"flags": 1, "rules": 1}
 }
 
-func (p *mountedGenerationPin) Responses() *ResponseMap                      { return p.responses }
+func (p *mountedGenerationPin) Responses() *ResponseMap {
+	if p.runtime.liveResponses {
+		return p.runtime.responses
+	}
+	return p.responses
+}
 func (p *mountedGenerationPin) SDKDependencies() controllers.SDKDependencies { return p.runtime.deps }
 func (p *mountedGenerationPin) Release() error {
 	p.once.Do(func() { p.runtime.releases.Add(1) })

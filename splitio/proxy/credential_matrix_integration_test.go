@@ -96,7 +96,7 @@ func TestCredentialFailureMatrixAcrossAllRoutes(t *testing.T) {
 		pconf.CredentialBinding{Credential: "cell-b-sdk", CellReference: "cell-b", Scopes: []string{pconf.ScopeSDK}},
 	)
 	require.NoError(t, pconf.ValidateMultiEnvironment(cfg))
-	runtime, reference, err := newMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell)
+	runtime, reference, err := newMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
 	require.NoError(t, err, reference)
 	t.Cleanup(func() { require.NoError(t, runtime.Close()) })
 	for _, reference := range runtime.order {

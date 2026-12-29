@@ -212,11 +212,7 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 				if err != nil {
 					return caching.GenerationResponse{}, err
 				}
-				current := true
-				if pinned, ok := pin.(interface{ GenerationCurrent() bool }); ok {
-					current = pinned.GenerationCurrent()
-				}
-				if current && candidate.Successful && !ctx.GetBool(generationSkipCacheKey) {
+				if candidate.Successful && !ctx.GetBool(generationSkipCacheKey) {
 					retainedCharge := caching.RetainedGenerationResponseSize(candidate)
 					if err := permit.Charge(retainedCharge); err != nil {
 						return caching.GenerationResponse{}, err

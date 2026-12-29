@@ -364,7 +364,8 @@ func (c *cellRuntime) cloneSnapshotPayload(payload []byte) (*persistent.BoltDBWr
 }
 
 // publishImport commits the imported candidate as manifest plus one and publishes it.
-func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWrapper, cell *snapshot.CellSnapshotMetadata) error {
+func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWrapper, cell *snapshot.CellSnapshotMetadata) (err error) {
+	defer func() { c.health.record(err, c.now()) }()
 	state, err := c.readDurable()
 	if err != nil {
 		return errors.Join(c.refreshFailure("durable state", err), db.Discard())
@@ -389,16 +390,21 @@ func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWr
 		EnvironmentHash: storage.EnvironmentHash(c.entry.EnvironmentID()),
 		SpecVersion:     c.specVersion,
 		FlagSets:        append([]string(nil), c.flagSets...),
-		Generation:      uint64(state.next), //nolint:gosec // checked positive above
+		Generation:      uint64(state.next),
 		HistoryFloor:    cell.HistoryFloor,
 		Cursors:         cursors,
 		Complete:        true,
 	}
 	spec := c.generationSpec(state.next, manifest, c.newCandidateStores(db), db, cursors)
-	if err := c.commit(ctx, persistence, c.entry.BoltPath(), manifest); err != nil {
+	if err := validateGenerationScope(spec); err != nil {
 		candidate.Abort()
-		if errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
-			return persistence.Discard()
+		return errors.Join(c.refreshFailure("generation scope", err), persistence.Discard())
+	}
+	if err := c.commit(ctx, persistence, c.entry.BoltPath(), manifest); err != nil && !errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
+		candidate.Abort()
+		if errors.Is(err, storage.ErrCandidatePersistenceStale) {
+			c.pending = &cellPendingCommit{spec: spec, manifest: manifest, persistence: persistence}
+			return c.refreshFailure("durable commit", err)
 		}
 		return errors.Join(c.refreshFailure("durable commit", err), persistence.Discard())
 	}

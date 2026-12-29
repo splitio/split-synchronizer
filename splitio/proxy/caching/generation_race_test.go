@@ -20,7 +20,18 @@ func (p *mountedGenerationPin) GenerationCurrent() bool {
 }
 
 func TestInFlightG1CannotReinsertAfterG2Publishes(t *testing.T) {
+	t.Run("generation private maps", func(t *testing.T) {
+		testLateGenerationCacheIsolation(t, false)
+	})
+	t.Run("mutation using the live runtime map is detected", func(t *testing.T) {
+		testLateGenerationCacheIsolation(t, true)
+	})
+}
+
+func testLateGenerationCacheIsolation(t *testing.T, liveResponses bool) {
+	t.Helper()
 	fixture := newMountedCacheFixture(t, 1<<20)
+	fixture.runtime.liveResponses = liveResponses
 	g1Identity := fixture.runtime.identity
 	g1Responses := fixture.runtime.responses
 	started := make(chan struct{})
@@ -49,7 +60,12 @@ func TestInFlightG1CannotReinsertAfterG2Publishes(t *testing.T) {
 	}
 
 	fixture.runtime.identity = GenerationIdentity{Cell: "cell-a", Generation: 2, Revision: 2, Spec: specs.FLAG_V1_3}
-	fixture.runtime.responses = NewResponseMap(8, 1<<20)
+	if liveResponses {
+		fixture.runtime.responses = g1Responses
+	} else {
+		fixture.runtime.responses = NewResponseMap(8, 1<<20)
+	}
+	g2Responses := fixture.runtime.responses
 	second := httptest.NewRecorder()
 	fixture.router.ServeHTTP(second, mountedRequest("/api/splitChanges?since=-1"))
 	require.Equal(t, http.StatusOK, second.Code)
@@ -62,7 +78,7 @@ func TestInFlightG1CannotReinsertAfterG2Publishes(t *testing.T) {
 		t.Fatal("G1 request did not finish")
 	}
 	require.Equal(t, http.StatusOK, first.Code)
-	require.Contains(t, first.Body.String(), `"till":1`)
+	require.Contains(t, first.Body.String(), `"till":1`, "the G1 caller still receives G1 bytes")
 
 	key, err := NewGenerationKey(g1Identity, RequestIdentity{
 		Route:          "/api/splitChanges",
@@ -72,8 +88,14 @@ func TestInFlightG1CannotReinsertAfterG2Publishes(t *testing.T) {
 		Encoding:       "identity",
 	})
 	require.NoError(t, err)
+	_, g2ContainsG1 := g2Responses.Get(key)
+	if liveResponses {
+		require.True(t, g2ContainsG1, "the mutation proves the isolation assertion fails with a live runtime map")
+		return
+	}
 	_, inserted := g1Responses.Get(key)
-	require.False(t, inserted, "late G1 completion reinserted a stale response after G2 published")
+	require.True(t, inserted, "late G1 completion may insert into its own bounded generation-private map")
+	require.False(t, g2ContainsG1, "late G1 completion cannot insert its key into G2")
 
 	third := httptest.NewRecorder()
 	fixture.router.ServeHTTP(third, mountedRequest("/api/splitChanges?since=-1"))

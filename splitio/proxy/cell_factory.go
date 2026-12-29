@@ -75,13 +75,15 @@ type MultiEnvironmentRuntime struct {
 	fetchAdmission *FetchAdmission
 	cells          map[string]*cellRuntime
 	order          []string
+	ctx            context.Context
 
-	lifecycleMu sync.Mutex
-	closed      bool
-	started     bool
-	cancel      context.CancelFunc
-	workers     sync.WaitGroup
-	workerCount int
+	lifecycleMu  sync.Mutex
+	closed       bool
+	started      bool
+	cancel       context.CancelFunc
+	workerCancel context.CancelFunc
+	workers      sync.WaitGroup
+	workerCount  int
 }
 
 // NewMultiEnvironmentRuntime constructs all cell dependencies atomically. Any
@@ -91,9 +93,14 @@ func NewMultiEnvironmentRuntime(
 	ctx context.Context,
 	cfg *pconf.Main,
 	advancedByCell map[string]conf.AdvancedConfig,
+	loggerOptions ...*logging.LoggerOptions,
 ) (*MultiEnvironmentRuntime, []CellInitializationStatus) {
 	statuses := initialCellStatuses(cfg)
-	runtime, reference, err := newMultiEnvironmentRuntime(ctx, cfg, advancedByCell)
+	var options *logging.LoggerOptions
+	if len(loggerOptions) > 0 {
+		options = loggerOptions[0]
+	}
+	runtime, reference, err := newMultiEnvironmentRuntime(ctx, cfg, advancedByCell, options)
 	if err == nil {
 		return runtime, statuses
 	}
@@ -131,6 +138,7 @@ func newMultiEnvironmentRuntime(
 	ctx context.Context,
 	cfg *pconf.Main,
 	advancedByCell map[string]conf.AdvancedConfig,
+	loggerOptions *logging.LoggerOptions,
 ) (*MultiEnvironmentRuntime, string, error) {
 	if ctx == nil {
 		return nil, "", errors.New("multi-environment runtime requires a context")
@@ -172,12 +180,15 @@ func newMultiEnvironmentRuntime(
 	if !ok {
 		return nil, "", errors.New("multi-environment runtime requires fetch admission with serial flights")
 	}
+	runtimeCtx, cancel := context.WithCancel(ctx)
 	runtime := &MultiEnvironmentRuntime{
 		registry:       registry,
 		credentials:    credentials,
 		fetchAdmission: fetchAdmission,
 		cells:          make(map[string]*cellRuntime, len(cells)),
 		order:          make([]string, 0, len(cells)),
+		ctx:            runtimeCtx,
+		cancel:         cancel,
 	}
 	fail := func(reference string, err error) (*MultiEnvironmentRuntime, string, error) {
 		if closeErr := runtime.Close(); closeErr != nil {
@@ -186,14 +197,7 @@ func newMultiEnvironmentRuntime(
 		return nil, reference, err
 	}
 
-	logWriter := &urlUserinfoMaskingWriter{delegate: os.Stdout}
-	logger := logging.NewLogger(&logging.LoggerOptions{
-		ErrorWriter:   logWriter,
-		WarningWriter: logWriter,
-		InfoWriter:    logWriter,
-		DebugWriter:   logWriter,
-		VerboseWriter: logWriter,
-	})
+	logger := newCellLogger(loggerOptions)
 	metadata := util.GetMetadata(cfg.IPAddressEnabled, true)
 	for i := range cells {
 		cellConfig := &cells[i]
@@ -238,6 +242,26 @@ func newMultiEnvironmentRuntime(
 }
 
 var urlUserinfoPattern = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
+
+func newCellLogger(options *logging.LoggerOptions) logging.LoggerInterface {
+	configured := &logging.LoggerOptions{}
+	if options != nil {
+		*configured = *options
+	}
+	configured.ErrorWriter = maskedCellLogWriter(configured.ErrorWriter)
+	configured.WarningWriter = maskedCellLogWriter(configured.WarningWriter)
+	configured.InfoWriter = maskedCellLogWriter(configured.InfoWriter)
+	configured.DebugWriter = maskedCellLogWriter(configured.DebugWriter)
+	configured.VerboseWriter = maskedCellLogWriter(configured.VerboseWriter)
+	return logging.NewLogger(configured)
+}
+
+func maskedCellLogWriter(delegate io.Writer) io.Writer {
+	if delegate == nil {
+		delegate = os.Stdout
+	}
+	return &urlUserinfoMaskingWriter{delegate: delegate}
+}
 
 type urlUserinfoMaskingWriter struct {
 	delegate io.Writer
@@ -285,7 +309,11 @@ func (r *MultiEnvironmentRuntime) Close() error {
 	}
 	r.closed = true
 	cancel := r.cancel
+	workerCancel := r.workerCancel
 	r.lifecycleMu.Unlock()
+	if workerCancel != nil {
+		workerCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -297,6 +325,9 @@ func (r *MultiEnvironmentRuntime) Close() error {
 		cell := r.cells[reference]
 		if cell == nil {
 			continue
+		}
+		if err := cell.dropPending(); err != nil {
+			errs = append(errs, fmt.Errorf("cell %q pending discard failed: %w", reference, err))
 		}
 		if cell.generations != nil {
 			if err := cell.generations.Close(); err != nil {

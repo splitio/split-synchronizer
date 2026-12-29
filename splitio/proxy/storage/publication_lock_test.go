@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -396,8 +397,11 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Discard() })
-			storage := NewProxySplitStorage(db, logging.NewLogger(nil), flagsets.NewFlagSetFilter(nil), false)
+			var logs bytes.Buffer
+			logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &logs, LogLevel: logging.LevelError})
+			storage := NewProxySplitStorage(db, logger, flagsets.NewFlagSetFilter(nil), false)
 			require.NoError(t, storage.ReplaceAll([]dtos.SplitDTO{{Name: "old", ChangeNumber: 10, Status: "ACTIVE"}}, 10))
+			logs.Reset()
 			if target == "history" {
 				storage.newHistory = func() optimized.HistoricChanges { return panicReplaceHistory{} }
 			} else {
@@ -408,6 +412,9 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 
 			err = storage.ReplaceAll([]dtos.SplitDTO{{Name: "new", ChangeNumber: 20, Status: "ACTIVE"}}, 20)
 			require.ErrorContains(t, err, "panic")
+			assert.Contains(t, logs.String(), "replacing feature flag snapshot, history and cursor panicked")
+			assert.Contains(t, logs.String(), "goroutine ")
+			assert.NotContains(t, logs.String(), "injected")
 			snapshot, readErr := storage.ChangesSince(-1, nil)
 			require.NoError(t, readErr)
 			assert.Equal(t, int64(10), snapshot.Till)
@@ -425,8 +432,11 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 			db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Discard() })
-			storage := NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+			var logs bytes.Buffer
+			logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &logs, LogLevel: logging.LevelError})
+			storage := NewProxyRuleBasedSegmentsStorage(db, logger, false)
 			require.NoError(t, storage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "old", ChangeNumber: 10, Status: "ACTIVE"}}, 10))
+			logs.Reset()
 			if target == "history" {
 				storage.newHistory = func() optimized.HistoricChangesRB { return panicReplaceRBHistory{} }
 			} else {
@@ -437,6 +447,9 @@ func TestStorageUpdatesDoNotHoldServingLockDuringDisk(t *testing.T) {
 
 			err = storage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "new", ChangeNumber: 20, Status: "ACTIVE"}}, 20)
 			require.ErrorContains(t, err, "panic")
+			assert.Contains(t, logs.String(), "replacing rule-based segment snapshot, history and cursor panicked")
+			assert.Contains(t, logs.String(), "goroutine ")
+			assert.NotContains(t, logs.String(), "injected")
 			snapshot, readErr := storage.ChangesSince(-1)
 			require.NoError(t, readErr)
 			assert.Equal(t, int64(10), snapshot.Till)

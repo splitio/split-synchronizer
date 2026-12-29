@@ -35,9 +35,9 @@ func TestOfflineCancellationReleasesAdmittedWaitsExactlyOnce(t *testing.T) {
 				cell.fetchAdmission = admission
 			}
 
-			holderStarted := make(chan context.Context, 1)
+			holderStarted := make(chan struct{}, 1)
 			runtime.cells["cell-a"].commit = func(ctx context.Context, _ *storage.CandidatePersistence, _ string, _ storage.GenerationManifest) error {
-				holderStarted <- ctx
+				holderStarted <- struct{}{}
 				<-ctx.Done()
 				return ctx.Err()
 			}
@@ -50,20 +50,17 @@ func TestOfflineCancellationReleasesAdmittedWaitsExactlyOnce(t *testing.T) {
 			startCtx, stopStart := context.WithCancel(context.Background())
 			defer stopStart()
 			startResult := make(chan error, 1)
-			go func() { startResult <- runtime.Start(startCtx, fastSchedule(make(chan time.Duration, 8))) }()
-			var flightCtx context.Context
+			go func() { startResult <- runtime.runCellFlight(startCtx, runtime.cells["cell-a"]) }()
 			select {
-			case flightCtx = <-holderStarted:
+			case <-holderStarted:
 			case <-time.After(time.Second):
 				t.Fatal("admitted initial flight did not start")
 			}
 
 			upstreams["cell-b"].take()
 			triggerCtx := context.Background()
-			var cancelTrigger context.CancelFunc
-			if test.shutdown {
-				triggerCtx, cancelTrigger = context.WithCancel(flightCtx)
-			} else {
+			cancelTrigger := func() {}
+			if !test.shutdown {
 				triggerCtx, cancelTrigger = context.WithCancel(context.Background())
 			}
 			defer cancelTrigger()
@@ -76,7 +73,7 @@ func TestOfflineCancellationReleasesAdmittedWaitsExactlyOnce(t *testing.T) {
 			}
 
 			if test.shutdown {
-				require.NoError(t, runtime.Close())
+				require.NoError(t, runtime.Close(), "Close itself cancels and joins admitted work")
 			} else {
 				cancelTrigger()
 			}
@@ -87,13 +84,8 @@ func TestOfflineCancellationReleasesAdmittedWaitsExactlyOnce(t *testing.T) {
 				t.Fatal("queued waiter did not leave admission after cancellation")
 			}
 			stopStart()
-			select {
-			case err := <-startResult:
-				require.True(t, errors.Is(err, context.Canceled), "initial flight error = %v", err)
-			case <-time.After(time.Second):
-				t.Fatal("admitted holder did not finish after cancellation")
-			}
 			require.NoError(t, runtime.Close())
+			require.ErrorIs(t, <-startResult, context.Canceled, "the admitted initial flight is canceled and joined")
 			require.Zero(t, queuedCommits.Load(), "a canceled queued waiter reached candidate commit")
 			require.Empty(t, upstreams["cell-b"].take(), "a canceled queued waiter fetched upstream data")
 			runtime.lifecycleMu.Lock()

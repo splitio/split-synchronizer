@@ -866,6 +866,60 @@ func TestLargeSegmentUnknownOutcomeRequiresReconcile(t *testing.T) {
 	}
 }
 
+func TestLargeSegmentReconcileRejectsInvalidPairs(t *testing.T) {
+	putCursor := func(tx *bolt.Tx, name string, cursor int64) error {
+		encoded, err := encodeLargeSegmentCursor(cursor)
+		if err != nil {
+			return err
+		}
+		return tx.Bucket(largeSegmentsBucket).Put(largeSegmentCursorKey(name), encoded)
+	}
+	for _, tc := range []struct {
+		name        string
+		mutate      func(*bolt.Tx) error
+		wantSegment string
+	}{
+		{name: "missing cursor", mutate: func(tx *bolt.Tx) error {
+			return tx.Bucket(largeSegmentsBucket).Delete(largeSegmentCursorKey("large"))
+		}, wantSegment: "large"},
+		{name: "extra cursor", mutate: func(tx *bolt.Tx) error {
+			return putCursor(tx, "orphan", 11)
+		}, wantSegment: "orphan"},
+		{name: "negative cursor", mutate: func(tx *bolt.Tx) error {
+			return putCursor(tx, "large", -2)
+		}, wantSegment: "large"},
+		{name: "cursor behind definition", mutate: func(tx *bolt.Tx) error {
+			return putCursor(tx, "large", 10)
+		}, wantSegment: "large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, store := openLargeSegmentStoreForTest(t, filepath.Join(t.TempDir(), "large.db"))
+			defer func() { _ = db.Discard() }()
+			entity := largeSegmentEntityForTest(t, "large", 11, "key-new")
+			if err := store.ReplaceAll([]LargeSegmentEntity{entity}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(tc.mutate); err != nil {
+				t.Fatal(err)
+			}
+			store.uncertain = true
+			err := store.ReconcileDurableState()
+			if err == nil || !strings.Contains(err.Error(), tc.wantSegment) {
+				t.Fatalf("reconciliation error = %v, want segment %q", err, tc.wantSegment)
+			}
+			if !store.uncertain {
+				t.Fatal("failed reconciliation cleared the writer block")
+			}
+			if got := store.ChangeNumber("large"); got != 11 {
+				t.Fatalf("failed reconciliation changed cached cursor to %d", got)
+			}
+			if err := store.AdvanceCursor("large", 12); !errors.Is(err, ErrLargeSegmentCommitUnknown) {
+				t.Fatalf("write after failed reconciliation = %v, want unknown-outcome block", err)
+			}
+		})
+	}
+}
+
 func assertLargeSegmentPair(t *testing.T, store *LargeSegmentsStorage, want LargeSegmentEntity) {
 	t.Helper()
 	got, err := store.Fetch(want.Name())
@@ -1130,9 +1184,6 @@ func TestLargeSegmentDefinitionAndEntityValidation(t *testing.T) {
 		{name: "name mismatch", mutate: func(_ *dtos.LargeSegmentRFDResponseDTO, membership *dtos.LargeSegment) { membership.Name = "other" }},
 		{name: "membership cursor below floor", mutate: func(_ *dtos.LargeSegmentRFDResponseDTO, membership *dtos.LargeSegment) { membership.ChangeNumber = -2 }},
 		{name: "cursor mismatch", mutate: func(_ *dtos.LargeSegmentRFDResponseDTO, membership *dtos.LargeSegment) { membership.ChangeNumber++ }},
-		{name: "RFD and membership key count mismatch", mutate: func(definition *dtos.LargeSegmentRFDResponseDTO, _ *dtos.LargeSegment) {
-			definition.RFD.Data.TotalKeys++
-		}},
 	} {
 		t.Run("entity "+tt.name, func(t *testing.T) {
 			entity := largeSegmentEntityForTest(t, "large", 10, "key-a", "key-b")

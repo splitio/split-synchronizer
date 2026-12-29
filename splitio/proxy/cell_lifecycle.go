@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-split-commons/v10/service"
+	cmnStorage "github.com/splitio/go-split-commons/v10/storage"
 	commonsinmemory "github.com/splitio/go-split-commons/v10/storage/inmemory"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 )
@@ -50,7 +52,7 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 	for {
 		err := refresh(ctx)
 		c.mutex.Lock()
-		if err != nil || ctx.Err() != nil || !c.runAgain {
+		if ctx.Err() != nil || !c.runAgain {
 			c.running = false
 			c.runAgain = false
 			c.mutex.Unlock()
@@ -129,7 +131,7 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 		return c.refreshFailure("restart required", errCellRestartRequired)
 	}
 	if c.pending != nil {
-		if done, err := c.reconcilePending(); done {
+		if done, err := c.reconcilePending(ctx); done {
 			return err
 		}
 	}
@@ -137,8 +139,9 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 	if err != nil {
 		return c.refreshFailure("durable state", err)
 	}
-	if state.present && !c.hasServingGeneration() {
-		if err := c.restoreDurable(state.manifest); err != nil {
+	servingNumber, serving := c.servingGenerationNumber()
+	if state.present && (!serving || uint64(servingNumber) < state.manifest.Generation) {
+		if err := c.restoreDurable(ctx, state.manifest); err != nil {
 			return err
 		}
 	}
@@ -170,12 +173,21 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 }
 
 func (c *cellRuntime) hasServingGeneration() bool {
+	_, serving := c.servingGenerationNumber()
+	return serving
+}
+
+func (c *cellRuntime) servingGenerationNumber() (int64, bool) {
 	pin, err := c.generations.Pin()
 	if err != nil {
-		return false
+		return 0, false
 	}
-	_ = pin.Release()
-	return true
+	defer func() { _ = pin.Release() }()
+	snapshot, err := pin.Snapshot()
+	if err != nil {
+		return 0, false
+	}
+	return snapshot.Identity.Number, true
 }
 
 func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cellObservation, error) {
@@ -188,6 +200,7 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 		ruleBasedSince: cursors.RuleBasedSegments,
 		segments:       make(map[string]*dtos.SegmentChangesDTO, len(cursors.Segments)),
 		segmentSince:   make(map[string]int64, len(cursors.Segments)),
+		segmentErrors:  make(map[string]error),
 		changed:        !state.present,
 	}
 	flagOptions := service.MakeFlagRequestParams().
@@ -217,6 +230,13 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 			return c.upstream.SegmentFetcher.Fetch(name, segmentOptions)
 		})
 		if err != nil {
+			var httpErr *dtos.HTTPError
+			if errors.As(err, &httpErr) && httpErr.Code == http.StatusNotFound {
+				observation.segmentErrors[name] = err
+				observation.segmentSince[name] = since
+				observation.changed = true
+				continue
+			}
 			return nil, err
 		}
 		if err := validateSegmentObservation(name, since, changes); err != nil {
@@ -236,7 +256,7 @@ type cellCandidateStores struct {
 	flags         *storage.ProxySplitStorageImpl
 	ruleBased     *storage.ProxyRuleBasedSegmentsStorageImpl
 	segments      *storage.ProxySegmentStorageImpl
-	largeSegments *inmemory.LargeSegmentsStorageImpl
+	largeSegments cmnStorage.LargeSegmentsStorage
 }
 
 // cloneServing starts a candidate as a complete private copy of the serving generation, or empty before the first.
@@ -272,6 +292,11 @@ func (c *cellRuntime) buildAndCommit(ctx context.Context, state cellDurableState
 	if err != nil {
 		return GenerationSpec{}, errors.Join(err, db.Discard())
 	}
+	segments := persistent.NewSegmentChangesCollection(db, c.logger)
+	if err := segments.PruneUnreferenced(referencedSegmentNames(stores)); err != nil {
+		return GenerationSpec{}, errors.Join(c.refreshFailure("segment prune", err), db.Discard())
+	}
+	stores = c.newCandidateStores(db)
 	persistence, err := storage.NewCandidatePersistence(db)
 	if err != nil {
 		return GenerationSpec{}, errors.Join(c.refreshFailure("candidate ownership", err), db.Discard())
@@ -286,15 +311,17 @@ func (c *cellRuntime) buildAndCommit(ctx context.Context, state cellDurableState
 		EnvironmentHash: storage.EnvironmentHash(c.entry.EnvironmentID()),
 		SpecVersion:     c.specVersion,
 		FlagSets:        append([]string(nil), c.flagSets...),
-		Generation:      uint64(state.next), //nolint:gosec // checked positive above
+		Generation:      uint64(state.next),
 		HistoryFloor:    -1,
 		Cursors:         cursors,
 		Complete:        true,
 	}
 	spec := c.generationSpec(state.next, manifest, stores, db, cursors)
+	if err := validateGenerationScope(spec); err != nil {
+		return GenerationSpec{}, errors.Join(c.refreshFailure("generation scope", err), persistence.Discard())
+	}
 	if err := c.commit(ctx, persistence, c.entry.BoltPath(), manifest); err != nil {
 		if errors.Is(err, storage.ErrCandidatePersistenceStale) {
-			// The durable outcome is unknown. Keep the complete candidate so the next flight can verify and publish it.
 			c.pending = &cellPendingCommit{spec: spec, manifest: manifest, persistence: persistence}
 			return GenerationSpec{}, c.refreshFailure("durable commit", err)
 		}
@@ -310,7 +337,21 @@ const cellSegmentCursorPrefix = "segment:"
 
 func (c *cellRuntime) newCandidateStores(db *persistent.BoltDBWrapper) cellCandidateStores {
 	flags, ruleBased, segments := newProxyStorages(db, c.logger, &pconf.Main{FlagSetsFilter: c.flagSets}, true)
-	return cellCandidateStores{db: db, flags: flags, ruleBased: ruleBased, segments: segments, largeSegments: inmemory.NewLargeSegmentsStorage()}
+	return cellCandidateStores{db: db, flags: flags, ruleBased: ruleBased, segments: segments, largeSegments: newOrderedLargeSegmentsStorage(inmemory.NewLargeSegmentsStorage())}
+}
+
+type orderedLargeSegmentsStorage struct {
+	cmnStorage.LargeSegmentsStorage
+}
+
+func newOrderedLargeSegmentsStorage(delegate cmnStorage.LargeSegmentsStorage) cmnStorage.LargeSegmentsStorage {
+	return &orderedLargeSegmentsStorage{LargeSegmentsStorage: delegate}
+}
+
+func (s *orderedLargeSegmentsStorage) LargeSegmentsForUser(user string) []string {
+	names := slices.Clone(s.LargeSegmentsStorage.LargeSegmentsForUser(user))
+	slices.Sort(names)
+	return names
 }
 
 // populateCandidate applies upstream changes to the private stores and returns the complete committed cursors. A
@@ -451,6 +492,10 @@ func (c *cellRuntime) generationSpec(number int64, manifest storage.GenerationMa
 	for name, cursor := range cursors.Segments {
 		serving[cellSegmentCursorPrefix+name] = cursor
 	}
+	expectedCursors := []string{cellFlagsStore, cellRuleBasedStore}
+	for _, name := range referencedSegmentNames(stores) {
+		expectedCursors = append(expectedCursors, cellSegmentCursorPrefix+name)
+	}
 	return GenerationSpec{
 		Identity: GenerationIdentity{CellReference: c.entry.Reference(), EnvironmentID: c.entry.EnvironmentID(), Number: number},
 		Stores: map[string]*GenerationStore{
@@ -460,7 +505,15 @@ func (c *cellRuntime) generationSpec(number int64, manifest storage.GenerationMa
 			cellLargeSegmentsStore: NewGenerationStore(stores.largeSegments, nil),
 			cellDatabaseStore:      NewGenerationStore(db, db.Discard),
 		},
+		ExpectedStores: []string{
+			cellFlagsStore,
+			cellRuleBasedStore,
+			cellSegmentsStore,
+			cellLargeSegmentsStore,
+			cellDatabaseStore,
+		},
 		Cursors:         serving,
+		ExpectedCursors: expectedCursors,
 		HistoryFloor:    manifest.HistoryFloor,
 		FlagSpecVersion: c.specVersion,
 		FlagSets:        append([]string(nil), c.flagSets...),
@@ -490,39 +543,49 @@ func (c *cellRuntime) runFlight(ctx context.Context) error {
 	return c.fetchAdmission.RunSerial(ctx, &c.flight, 1, c.maxFlight, c.refresh)
 }
 
-func (c *cellRuntime) dropPending() {
-	if c.pending != nil {
-		_ = c.pending.persistence.Discard()
-		c.pending = nil
+func (c *cellRuntime) dropPending() error {
+	if c.pending == nil {
+		return nil
 	}
+	persistence := c.pending.persistence
+	c.pending = nil
+	return persistence.Discard()
 }
 
 // reconcilePending re-reads the durable manifest after an unknown commit outcome and runs before any later write.
 // It reports whether the flight is complete; false means the old outcome was verified as not applied.
-func (c *cellRuntime) reconcilePending() (bool, error) {
+func (c *cellRuntime) reconcilePending(ctx context.Context) (bool, error) {
 	pending := c.pending
 	state, err := c.readDurable()
 	if err != nil {
-		c.dropPending()
 		c.health.markRestartRequired()
 		return true, c.refreshFailure("reconcile", err)
 	}
 	switch {
 	case state.present && sameCommittedState(state.manifest, pending.manifest):
+		err := c.commit(ctx, pending.persistence, c.entry.BoltPath(), pending.manifest)
+		if err != nil && !errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
+			if !errors.Is(err, storage.ErrCandidatePersistenceStale) {
+				c.health.markRestartRequired()
+			}
+			return true, c.refreshFailure("durable reconcile", err)
+		}
 		candidate, err := c.generations.TryStartCandidate()
 		if err != nil {
 			return true, c.refreshFailure("candidate", err)
 		}
-		c.pending = nil
 		if err := candidate.Publish(pending.spec); err != nil {
+			c.health.markRestartRequired()
 			return true, c.refreshFailure("publish", err)
 		}
+		c.pending = nil
 		return true, nil
 	case !state.present || state.manifest.Generation < pending.manifest.Generation:
-		c.dropPending()
+		if err := c.dropPending(); err != nil {
+			return true, c.refreshFailure("pending discard", err)
+		}
 		return false, nil
 	default:
-		c.dropPending()
 		c.health.markRestartRequired()
 		return true, c.refreshFailure("reconcile", errors.New("durable generation diverges from the candidate"))
 	}
@@ -536,7 +599,7 @@ func sameCommittedState(left, right storage.GenerationManifest) bool {
 
 // restoreDurable publishes the committed durable generation as the serving generation without any upstream call.
 // The manifest identity must match the configured cell exactly, otherwise nothing is published.
-func (c *cellRuntime) restoreDurable(manifest storage.GenerationManifest) error {
+func (c *cellRuntime) restoreDurable(ctx context.Context, manifest storage.GenerationManifest) error {
 	environment := c.entry.EnvironmentID()
 	if err := storage.ValidateGenerationManifestIdentity(manifest, c.entry.Reference(), environment, environment, c.specVersion, c.flagSets); err != nil {
 		return c.refreshFailure("restore identity", err)
@@ -561,7 +624,24 @@ func (c *cellRuntime) restoreDurable(manifest storage.GenerationManifest) error 
 		return errors.Join(c.refreshFailure("restore generation", errors.New("generation exceeds int64")), db.Discard())
 	}
 	stores := c.newCandidateStores(db)
-	spec := c.generationSpec(int64(manifest.Generation), manifest, stores, db, manifest.Cursors) //nolint:gosec // bounded above
+	spec := c.generationSpec(int64(manifest.Generation), manifest, stores, db, manifest.Cursors)
+	if err := validateGenerationScope(spec); err != nil {
+		candidate.Abort()
+		return errors.Join(c.refreshFailure("restore scope", err), db.Discard())
+	}
+	persistence, err := storage.NewCandidatePersistence(db)
+	if err != nil {
+		candidate.Abort()
+		return errors.Join(c.refreshFailure("restore ownership", err), db.Discard())
+	}
+	if err := c.commit(ctx, persistence, c.entry.BoltPath(), manifest); err != nil && !errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
+		candidate.Abort()
+		if errors.Is(err, storage.ErrCandidatePersistenceStale) {
+			c.pending = &cellPendingCommit{spec: spec, manifest: manifest, persistence: persistence}
+			return c.refreshFailure("restore sync", err)
+		}
+		return errors.Join(c.refreshFailure("restore sync", err), persistence.Discard())
+	}
 	if err := candidate.Publish(spec); err != nil {
 		return c.refreshFailure("restore publish", err)
 	}
@@ -631,53 +711,61 @@ func (r *MultiEnvironmentRuntime) Start(ctx context.Context, schedule CellSchedu
 	if err := schedule.validate(); err != nil {
 		return err
 	}
+	workerCtx, workerCancel := mergeCellContexts(r.ctx, ctx)
 	r.lifecycleMu.Lock()
 	if r.closed || r.started {
 		r.lifecycleMu.Unlock()
+		workerCancel()
 		return errors.New("multi-environment runtime cannot be started")
 	}
+	if err := workerCtx.Err(); err != nil {
+		r.lifecycleMu.Unlock()
+		workerCancel()
+		return err
+	}
 	r.started = true
-	workerCtx, cancel := context.WithCancel(ctx)
-	r.cancel = cancel
-	r.lifecycleMu.Unlock()
-
-	failures := make(map[string]int, len(r.order))
-	for _, reference := range r.order {
-		if workerCtx.Err() != nil {
-			return workerCtx.Err()
-		}
-		if err := r.cells[reference].coordinator.do(workerCtx, r.cells[reference].runFlight); err != nil && workerCtx.Err() == nil {
-			failures[reference] = 1
-		}
-	}
-
-	r.lifecycleMu.Lock()
-	defer r.lifecycleMu.Unlock()
-	if r.closed {
-		return nil
-	}
+	r.workerCancel = workerCancel
 	for _, reference := range r.order {
 		r.workerCount++
 		r.workers.Add(1)
-		go r.cellWorker(workerCtx, r.cells[reference], schedule, failures[reference])
+		go r.cellWorker(workerCtx, r.cells[reference], schedule)
 	}
+	r.lifecycleMu.Unlock()
 	return nil
 }
 
-func (r *MultiEnvironmentRuntime) cellWorker(ctx context.Context, cell *cellRuntime, schedule CellSchedule, failures int) {
-	defer r.workers.Done()
+func (r *MultiEnvironmentRuntime) cellWorker(ctx context.Context, cell *cellRuntime, schedule CellSchedule) {
+	defer func() {
+		r.lifecycleMu.Lock()
+		r.workerCount--
+		r.lifecycleMu.Unlock()
+		r.workers.Done()
+	}()
+	failures := 0
+	failed := false
 	for {
+		err := r.runCellFlight(ctx, cell)
+		if ctx.Err() == nil {
+			if err != nil {
+				failures++
+				if !failed {
+					cell.logger.Error(err.Error())
+				}
+				failed = true
+			} else {
+				if failed {
+					cell.logger.Info(fmt.Sprintf("cell %q refresh recovered", cell.entry.Reference()))
+				}
+				failed = false
+				failures = 0
+			}
+		}
 		timer := schedule.NewTimer(schedule.delay(failures))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C():
-		}
-		if err := cell.coordinator.do(ctx, cell.runFlight); err != nil && ctx.Err() == nil {
-			failures++
-		} else {
-			failures = 0
 		}
 	}
 }
@@ -689,11 +777,38 @@ func (r *MultiEnvironmentRuntime) Trigger(ctx context.Context, reference string)
 	if err != nil {
 		return err
 	}
-	r.lifecycleMu.Lock()
-	closed := r.closed
-	r.lifecycleMu.Unlock()
-	if closed {
-		return fmt.Errorf("cell %q: runtime is closed", reference)
+	return r.runCellFlight(ctx, cell)
+}
+
+func mergeCellContexts(runtimeCtx, callerCtx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(callerCtx)
+	stop := context.AfterFunc(runtimeCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
 	}
-	return cell.coordinator.do(ctx, cell.runFlight)
+}
+
+func (r *MultiEnvironmentRuntime) runCellFlight(ctx context.Context, cell *cellRuntime) error {
+	if ctx == nil {
+		return errors.New("cell refresh requires a context")
+	}
+	flightCtx, cancel := mergeCellContexts(r.ctx, ctx)
+	r.lifecycleMu.Lock()
+	if r.closed {
+		r.lifecycleMu.Unlock()
+		cancel()
+		return fmt.Errorf("cell %q: runtime is closed", cell.entry.Reference())
+	}
+	r.workers.Add(1)
+	r.workerCount++
+	r.lifecycleMu.Unlock()
+	defer func() {
+		cancel()
+		r.lifecycleMu.Lock()
+		r.workerCount--
+		r.lifecycleMu.Unlock()
+		r.workers.Done()
+	}()
+	return cell.coordinator.do(flightCtx, cell.runFlight)
 }

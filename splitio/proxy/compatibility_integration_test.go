@@ -98,10 +98,39 @@ func TestRestoreCallsValidateCellIdentityBeforeServing(t *testing.T) {
 			require.Empty(t, payloads, "no payload temp file was written")
 		})
 	}
+
+	t.Run("unreferenced segment rejected before durable commit", func(t *testing.T) {
+		source := servingBefore.Stores[cellDatabaseStore].(*persistent.BoltDBWrapper)
+		db, err := cloneCellDatabase(source)
+		require.NoError(t, err)
+		segments := persistent.NewSegmentChangesCollection(db, cell.logger)
+		require.NoError(t, segments.Restore(persistent.SegmentChangesItem{
+			Name: "orphan", ChangeNumber: 99,
+			Keys: map[string]persistent.SegmentKey{"unexpected": {Name: "unexpected", ChangeNumber: 99}},
+		}))
+		cursors := snapshot.CellSnapshotCursors{
+			Splits: durableBefore.Cursors.Splits, RuleBasedSegments: durableBefore.Cursors.RuleBasedSegments,
+			Segments: map[string]int64{"startSeg": 10, "orphan": 99},
+		}
+		commitCalls := 0
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			commitCalls++
+			return persistence.CommitIncremental(ctx, path, manifest)
+		}
+		err = cell.publishImport(ctx, db, &snapshot.CellSnapshotMetadata{HistoryFloor: durableBefore.HistoryFloor, Cursors: cursors})
+		require.Error(t, err)
+		require.Zero(t, commitCalls, "scope rejection precedes durable mutation")
+		require.Equal(t, servingBefore.Identity, servingGeneration(t, runtime, "cell-a").Identity)
+		durableAfter, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, durableBefore, durableAfter)
+		require.NotEmpty(t, cellHealth(t, runtime, "cell-a").LastError)
+	})
 }
 
 func TestRestoreImportPublishesNextGenerationAndCleansTempFiles(t *testing.T) {
-	runtime, upstreams := newRefreshRuntime(t)
+	cfg, advancedByCell, upstreams := newRefreshConfig(t)
+	runtime := newRefreshRuntimeFrom(t, cfg, advancedByCell)
 	ctx := context.Background()
 	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
 	path := cellSnapshotFile(t, runtime, "cell-a", nil)
@@ -123,6 +152,12 @@ func TestRestoreImportPublishesNextGenerationAndCleansTempFiles(t *testing.T) {
 	payloads, err := filepath.Glob(filepath.Join(tmp, "split.proxy.*.data"))
 	require.NoError(t, err)
 	require.Empty(t, payloads, "the decoded payload temp file is removed")
+
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = false })
+	restarted := newRefreshRuntimeFromAfterClose(t, runtime, cfg, advancedByCell)
+	require.NoError(t, restarted.refreshCell(ctx, "cell-a"))
+	require.Equal(t, int64(3), servingGeneration(t, restarted, "cell-a").Identity.Number, "a valid import survives restart")
+	require.True(t, cellHealth(t, restarted, "cell-a").Ready)
 }
 
 func TestLegacyAndCellCompatibilityReplay(t *testing.T) {

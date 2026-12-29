@@ -78,6 +78,7 @@ type cellObservation struct {
 	ruleBasedSince int64
 	segments       map[string]*dtos.SegmentChangesDTO
 	segmentSince   map[string]int64
+	segmentErrors  map[string]error
 	changed        bool
 }
 
@@ -160,7 +161,8 @@ type replaySegmentFetcher struct {
 func (f *replaySegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
 	f.mutex.Lock()
 	observed, ok := f.observation.segments[name]
-	replay := ok && !f.used[name] && options.ChangeNumber() == f.observation.segmentSince[name]
+	observedErr, failed := f.observation.segmentErrors[name]
+	replay := !f.used[name] && options.ChangeNumber() == f.observation.segmentSince[name] && (ok || failed)
 	if replay {
 		if f.used == nil {
 			f.used = map[string]bool{}
@@ -169,6 +171,9 @@ func (f *replaySegmentFetcher) Fetch(name string, options *service.SegmentReques
 	}
 	f.mutex.Unlock()
 	if replay {
+		if failed {
+			return nil, observedErr
+		}
 		return observed, validateSegmentObservation(name, options.ChangeNumber(), observed)
 	}
 	response, err := callWithContext(f.ctx, func() (*dtos.SegmentChangesDTO, error) { return f.SegmentFetcher.Fetch(name, options) })
@@ -196,6 +201,9 @@ func callWithContext[T any](ctx context.Context, call func() (T, error)) (T, err
 		err   error
 	}
 	done := make(chan outcome, 1)
+	// The fetcher API cannot cancel an abandoned call. RunSerial releases admission on return, so these calls
+	// can transiently exceed FetchPermits until the HTTP client timeout; prompt cancellation is retained.
+	// Context-aware transport and any stronger concurrency bound remain H17/later design work.
 	go func() {
 		value, err := call()
 		done <- outcome{value: value, err: err}

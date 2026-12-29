@@ -63,6 +63,81 @@ func TestNextGenerationIsManifestPlusOneForBootRefreshImport(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+
+	t.Run("import stale retains the candidate for a synced retry", func(t *testing.T) {
+		runtime, _ := newRefreshRuntime(t)
+		ctx := context.Background()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		path := cellSnapshotFile(t, runtime, "cell-a", nil)
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: injected post-commit outcome", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, cell.restoreSnapshot(ctx, path), storage.ErrCandidatePersistenceStale)
+		require.NotNil(t, cell.pending, "an ambiguous import retains its complete candidate")
+		require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), manifest.Generation)
+		require.NotEmpty(t, cellHealth(t, runtime, "cell-a").LastError)
+
+		cell.commit = commitCellCandidate
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		require.Equal(t, int64(2), servingGeneration(t, runtime, "cell-a").Identity.Number)
+		require.Nil(t, cell.pending)
+	})
+
+	t.Run("serving behind durable requires synced restore", func(t *testing.T) {
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		first := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+		ctx := context.Background()
+		require.NoError(t, first.refreshCell(ctx, "cell-a"))
+		second := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+		require.NoError(t, second.refreshCell(ctx, "cell-a"))
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		require.NoError(t, second.refreshCell(ctx, "cell-a"))
+		require.Equal(t, int64(2), servingGeneration(t, second, "cell-a").Identity.Number)
+		require.Equal(t, int64(1), servingGeneration(t, first, "cell-a").Identity.Number)
+
+		cell, err := first.resolve("cell-a")
+		require.NoError(t, err)
+		cell.commit = func(context.Context, *storage.CandidatePersistence, string, storage.GenerationManifest) error {
+			return fmt.Errorf("%w: injected restore sync failure", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, first.refreshCell(ctx, "cell-a"), storage.ErrCandidatePersistenceStale)
+		require.Equal(t, int64(1), servingGeneration(t, first, "cell-a").Identity.Number, "a sync failure publishes nothing")
+		require.NotEmpty(t, cellHealth(t, first, "cell-a").LastError)
+		require.NotNil(t, cell.pending)
+
+		cell.commit = commitCellCandidate
+		require.NoError(t, first.refreshCell(ctx, "cell-a"))
+		require.Equal(t, int64(2), servingGeneration(t, first, "cell-a").Identity.Number)
+		require.Empty(t, cellHealth(t, first, "cell-a").LastError)
+	})
+
+	t.Run("import synced unchanged publishes the verified candidate", func(t *testing.T) {
+		runtime, _ := newRefreshRuntime(t)
+		ctx := context.Background()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		path := cellSnapshotFile(t, runtime, "cell-a", nil)
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			return storage.ErrCandidatePersistenceUnchanged
+		}
+		require.NoError(t, cell.restoreSnapshot(ctx, path))
+		require.Equal(t, int64(2), servingGeneration(t, runtime, "cell-a").Identity.Number)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), manifest.Generation)
+	})
 }
 
 type malformedCorpusBody struct {
@@ -250,7 +325,11 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 	runtime := newRefreshRuntimeFrom(t, cfg, advancedByCell)
-	require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	refresh := func(ctx context.Context) error { return cell.runFlight(ctx) }
+	require.NotPanics(t, func() { err = refresh(context.Background()) })
+	require.NoError(t, err)
 	baseline := servingGeneration(t, runtime, "cell-a")
 	assertBaseline := func() {
 		t.Helper()
@@ -262,14 +341,27 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 			require.Same(t, store, current.Stores[name], "serving store %s changed after a rejected candidate", name)
 		}
 	}
+	capacityRestoredEvents := 0
+	assertCapacityRestored := func() {
+		t.Helper()
+		release, err := runtime.fetchAdmission.Acquire(context.Background(), cfg.MultiEnvironment.Resources.FetchPermits)
+		require.NoError(t, err, "capacity is restored exactly once")
+		capacityRestoredEvents++
+		extraCtx, cancelExtra := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelExtra()
+		_, err = runtime.fetchAdmission.Acquire(extraCtx, 1)
+		require.ErrorIs(t, err, context.DeadlineExceeded, "a duplicate release must not create extra capacity")
+		release()
+	}
 	assertReleased := func() {
 		t.Helper()
-		assertFullCapacity(t, runtime.fetchAdmission, cfg.MultiEnvironment.Resources.FetchPermits)
+		assertCapacityRestored()
 		transport.assertBodiesClosed(t)
 	}
 	assertReleased()
+	require.Equal(t, 1, capacityRestoredEvents)
 
-	for _, tc := range []struct {
+	for testIndex, tc := range []struct {
 		name    string
 		mode    string
 		wantErr bool
@@ -289,7 +381,7 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			transport.setMode(tc.mode)
 			var err error
-			require.NotPanics(t, func() { err = runtime.refreshCell(context.Background(), "cell-a") })
+			require.NotPanics(t, func() { err = refresh(context.Background()) })
 			if tc.wantErr {
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), "refresh-secret")
@@ -298,6 +390,7 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 				require.NoError(t, err)
 			}
 			assertReleased()
+			require.Equal(t, testIndex+2, capacityRestoredEvents, "each response path restores capacity exactly once")
 			assertBaseline()
 		})
 	}
@@ -306,7 +399,7 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 		started, release := transport.setMode("stalled-gzip")
 		ctx, cancel := context.WithCancel(context.Background())
 		returned := make(chan error, 1)
-		go func() { returned <- runtime.refreshCell(ctx, "cell-a") }()
+		go func() { returned <- refresh(ctx) }()
 		select {
 		case <-started:
 		case <-time.After(2 * time.Second):
@@ -320,15 +413,17 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("cancelled refresh did not return")
 		}
-		assertFullCapacity(t, runtime.fetchAdmission, cfg.MultiEnvironment.Resources.FetchPermits)
+		assertCapacityRestored()
 		assertBaseline()
 		close(release)
 		transport.assertBodiesClosed(t)
 		assertBaseline()
 
 		transport.setMode("changed")
-		require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+		require.NoError(t, refresh(context.Background()))
+		restoredBefore := capacityRestoredEvents
 		assertReleased()
+		require.Equal(t, restoredBefore+1, capacityRestoredEvents)
 		current := servingGeneration(t, runtime, "cell-a")
 		require.Equal(t, baseline.Identity.Number+1, current.Identity.Number)
 		flags, ok := current.Stores[cellFlagsStore].(*storage.ProxySplitStorageImpl)

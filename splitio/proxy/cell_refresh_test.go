@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/conf"
 	cmnStorage "github.com/splitio/go-split-commons/v10/storage"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
+	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
@@ -76,34 +78,154 @@ func TestRefreshCoalescesConcurrentTicksPerCell(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load(), "repeated signals produce exactly one follow-up")
 	require.Equal(t, int32(1), maximum.Load(), "cell flights never overlap")
 	coordinator.mutex.Lock()
-	defer coordinator.mutex.Unlock()
 	require.False(t, coordinator.running)
 	require.False(t, coordinator.runAgain)
+	coordinator.mutex.Unlock()
+
+	t.Run("failing flight preserves exactly one run again", func(t *testing.T) {
+		coordinator := &cellRefreshCoordinator{}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		var active atomic.Int32
+		var maximum atomic.Int32
+		refresh := func(ctx context.Context) error {
+			current := active.Add(1)
+			defer active.Add(-1)
+			for observed := maximum.Load(); current > observed && !maximum.CompareAndSwap(observed, current); observed = maximum.Load() {
+			}
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+				return errors.New("injected flight failure")
+			}
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() { done <- coordinator.do(context.Background(), refresh) }()
+		<-started
+		require.NoError(t, coordinator.do(context.Background(), refresh))
+		require.NoError(t, coordinator.do(context.Background(), refresh))
+		close(release)
+		require.NoError(t, <-done)
+		require.Equal(t, int32(2), calls.Load(), "a signal during a failing flight causes one later flight")
+		require.Equal(t, int32(1), maximum.Load(), "the later flight never overlaps")
+	})
+
+	t.Run("independent background trigger is canceled and joined by close", func(t *testing.T) {
+		assertCloseCancelsAndJoinsFlight(t, false)
+	})
+	t.Run("initial flight is canceled and joined by close", func(t *testing.T) {
+		assertCloseCancelsAndJoinsFlight(t, true)
+	})
+}
+
+func assertCloseCancelsAndJoinsFlight(t *testing.T, initial bool) {
+	t.Helper()
+	runtime, _ := newRefreshRuntime(t)
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	started := make(chan context.Context, 1)
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseCommit)
+	cell.commit = func(ctx context.Context, _ *storage.CandidatePersistence, _ string, _ storage.GenerationManifest) error {
+		started <- ctx
+		select {
+		case <-ctx.Done():
+			close(canceled)
+		case <-release:
+			return errors.New("commit exited without runtime cancellation")
+		}
+		<-release
+		return ctx.Err()
+	}
+	flightResult := make(chan error, 1)
+	startResult := make(chan error, 1)
+	if initial {
+		go func() { startResult <- runtime.Start(context.Background(), fastSchedule(make(chan time.Duration, 8))) }()
+	} else {
+		go func() { flightResult <- runtime.Trigger(context.Background(), "cell-a") }()
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("flight did not reach commit")
+	}
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- runtime.Close() }()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		releaseCommit()
+		t.Fatal("Close did not cancel the independent flight")
+	}
+	select {
+	case err := <-closeResult:
+		releaseCommit()
+		t.Fatalf("Close returned before the flight exited: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseCommit()
+	require.NoError(t, <-closeResult)
+	if initial {
+		require.NoError(t, <-startResult)
+	} else {
+		require.ErrorIs(t, <-flightResult, context.Canceled)
+	}
+	_, err = durableManifest(t, runtime, "cell-a")
+	require.ErrorIs(t, err, storage.ErrGenerationManifestMissing, "no post-Close commit publishes durable state")
+	runtime.lifecycleMu.Lock()
+	workers := runtime.workerCount
+	runtime.lifecycleMu.Unlock()
+	require.Zero(t, workers)
 }
 
 const refreshNewFlagJSON = `{"name":"newFlag","status":"ACTIVE","changeNumber":6,"trafficTypeName":"user","defaultTreatment":"off","conditions":[` +
 	`{"conditionType":"ROLLOUT","label":"in new segment","matcherGroup":{"combiner":"AND","matchers":[{"matcherType":"IN_SEGMENT","negate":false,"userDefinedSegmentMatcherData":{"segmentName":"newSeg"}}]},"partitions":[{"treatment":"on","size":100}]}]}`
 
 // refreshUpstream is a per-cell upstream that records every request and rejects any credential but its own.
+const refreshDroppedFlagJSON = `{"name":"startFlag","status":"ACTIVE","changeNumber":7,"trafficTypeName":"user","defaultTreatment":"off","sets":["set_a"],"conditions":[]}`
+
+const refreshRuleSegmentConditionJSON = `{"conditionType":"ROLLOUT","label":"segment rule","matcherGroup":{"combiner":"AND","matchers":[{"matcherType":"IN_SEGMENT","negate":false,"userDefinedSegmentMatcherData":{"segmentName":"startSeg"}}]},"partitions":[{"treatment":"on","size":100}]}`
+
 type refreshUpstream struct {
 	key string
 
-	mu         sync.Mutex
-	requests   []string
-	foreignKey bool
-	addNewFlag bool
-	failNewSeg bool
-	repeatKeys bool
-	block      chan struct{}
-	failAll    bool
-	legacySpec bool
+	attempts              atomic.Int32
+	mu                    sync.Mutex
+	requests              []string
+	foreignKey            bool
+	addNewFlag            bool
+	failNewSeg            bool
+	repeatKeys            bool
+	multiKey              bool
+	ruleBasedSegmentDelta bool
+	dropSegmentReferences bool
+	dropSegment404        bool
+	block                 chan struct{}
+	blockStarted          chan struct{}
+	failAll               bool
+	legacySpec            bool
 }
 
 func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
+	u.attempts.Add(1)
 	u.mu.Lock()
 	block := u.block
 	u.mu.Unlock()
 	if block != nil {
+		u.mu.Lock()
+		started := u.blockStarted
+		u.mu.Unlock()
+		if started != nil {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
 		select {
 		case <-block:
 		case <-r.Context().Done():
@@ -130,11 +252,25 @@ func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
 		ffD, ffT, rbD, rbT := "", since, "", rbSince
 		if since == "-1" {
 			ffD, ffT = parityFlagJSON, "3"
-		} else if since == "3" && u.addNewFlag {
-			ffD, ffT = refreshNewFlagJSON, "6"
+		} else if since == "3" && u.dropSegmentReferences {
+			ffD, ffT = refreshDroppedFlagJSON, "7"
+		} else if (since == "3" || since == "7") && u.addNewFlag {
+			ffD = refreshNewFlagJSON
+			if since == "3" {
+				ffT = "6"
+			} else {
+				ffT = "8"
+			}
 		}
 		if rbSince == "-1" {
 			rbD, rbT = parityRbsJSON, "4"
+		} else if (rbSince == "4" || rbSince == "5") && u.dropSegmentReferences {
+			rbD = strings.Replace(parityRbsJSON, `"changeNumber":4`, `"changeNumber":7`, 1)
+			rbT = "7"
+		} else if rbSince == "4" && u.ruleBasedSegmentDelta {
+			rbD = strings.Replace(parityRbsJSON, `"conditions":[`, `"conditions":[`+refreshRuleSegmentConditionJSON+`,`, 1)
+			rbD = strings.Replace(rbD, `"changeNumber":4`, `"changeNumber":5`, 1)
+			rbT = "5"
 		}
 		if u.legacySpec {
 			_, _ = fmt.Fprintf(w, `{"splits":[%s],"since":%s,"till":%s}`, ffD, since, ffT)
@@ -143,11 +279,23 @@ func (u *refreshUpstream) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"ff":{"s":%s,"t":%s,"d":[%s]},"rbs":{"s":%s,"t":%s,"d":[%s]}}`, since, ffT, ffD, rbSince, rbT, rbD)
 	case strings.Contains(r.URL.Path, "/segmentChanges/startSeg"):
 		since := q.Get("since")
+		if u.dropSegmentReferences && u.dropSegment404 {
+			http.Error(w, "dropped segment", http.StatusNotFound)
+			return
+		}
 		if since == "-1" {
+			if u.multiKey {
+				_, _ = fmt.Fprint(w, `{"name":"startSeg","added":["alice","bob"],"removed":[],"since":-1,"till":10}`)
+				return
+			}
 			_, _ = fmt.Fprint(w, `{"name":"startSeg","added":["alice"],"removed":[],"since":-1,"till":10}`)
 			return
 		}
 		if u.repeatKeys {
+			if u.multiKey {
+				_, _ = fmt.Fprintf(w, `{"name":"startSeg","added":["alice","bob"],"removed":[],"since":%s,"till":%s}`, since, since)
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"name":"startSeg","added":["alice"],"removed":[],"since":%s,"till":%s}`, since, since)
 			return
 		}
@@ -313,23 +461,43 @@ func TestUnchangedRefreshCreatesNoGeneration(t *testing.T) {
 	require.Equal(t, before, after, "an unchanged observation writes nothing durable")
 	require.Equal(t, opensAfterBoot, privateOpens.Load(), "an unchanged observation allocates no candidate database")
 	require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number)
+	require.True(t, cellHealth(t, runtime, "cell-a").Ready, "unchanged observation preserves serving and Ready")
 	require.Len(t, upstreams["cell-a"].take(), 4, "each unchanged refresh only observes both classes once")
 }
 
-func TestRefreshIdenticalToDurableStatePublishesNothing(t *testing.T) {
-	runtime, upstreams := newRefreshRuntime(t)
+func TestRedundantPayloadPublishesOneDurableGeneration(t *testing.T) {
+	cfg, advancedByCell, upstreams := newRefreshConfig(t)
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].multiKey = true })
+	runtime := newRefreshRuntimeFrom(t, cfg, advancedByCell)
 	ctx := context.Background()
 	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	before := servingGeneration(t, runtime, "cell-a")
+	beforeSegments := before.Stores[cellSegmentsStore].(*storage.ProxySegmentStorageImpl)
+	beforeChanges, err := beforeSegments.ChangesSince("startSeg", -1)
+	require.NoError(t, err)
 	upstreams["cell-a"].update(func() { upstreams["cell-a"].repeatKeys = true })
 
-	require.NoError(t, runtime.refreshCell(ctx, "cell-a"), "a candidate equal to the durable generation is success")
-	require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number)
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	after := servingGeneration(t, runtime, "cell-a")
+	require.Equal(t, int64(2), after.Identity.Number)
+	require.Equal(t, before.Cursors, after.Cursors, "redundant content and cursors remain equal")
 	manifest, err := durableManifest(t, runtime, "cell-a")
 	require.NoError(t, err)
-	require.Equal(t, uint64(1), manifest.Generation)
-	pin, err := runtime.cells["cell-a"].generations.TryStartCandidate()
+	require.Equal(t, uint64(2), manifest.Generation)
+	afterSegments := after.Stores[cellSegmentsStore].(*storage.ProxySegmentStorageImpl)
+	afterChanges, err := afterSegments.ChangesSince("startSeg", -1)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"alice", "bob"}, beforeChanges.Added)
+	require.ElementsMatch(t, beforeChanges.Added, afterChanges.Added)
+	candidate, err := runtime.cells["cell-a"].generations.TryStartCandidate()
 	require.NoError(t, err, "the candidate slot is released")
-	pin.Abort()
+	candidate.Abort()
+
+	upstreams["cell-a"].update(func() { upstreams["cell-a"].repeatKeys = false })
+	restarted := newRefreshRuntimeFromAfterClose(t, runtime, cfg, advancedByCell)
+	require.NoError(t, restarted.refreshCell(ctx, "cell-a"))
+	require.Equal(t, int64(2), servingGeneration(t, restarted, "cell-a").Identity.Number, "restart restores the redundant generation")
+	require.True(t, cellHealth(t, restarted, "cell-a").Ready)
 }
 
 func (r *MultiEnvironmentRuntime) refreshCell(ctx context.Context, reference string) error {
@@ -401,7 +569,73 @@ func TestCellHealthStaleReadyAndGlobalTelemetryTransitions(t *testing.T) {
 	require.NotEmpty(t, stale.LastError)
 	require.Equal(t, siblingBefore, cellHealth(t, runtime, "cell-b"), "sibling cells stay isolated")
 	require.Equal(t, []string{"cell-a", "cell-b"}, []string{runtime.Health()[0].CellReference, runtime.Health()[1].CellReference}, "health follows configuration order")
+
+	t.Run("bounded labels and one global telemetry destination", func(t *testing.T) {
+		destination := &countingSelfTelemetry{}
+		metrics, err := NewCellMetrics(destination, CellMetricsConfig{MaxCells: 2, MaxStatusCodes: 4})
+		require.NoError(t, err)
+		require.True(t, metrics.RecordRefreshTransition("cell-a", nil))
+		require.True(t, metrics.RecordRefreshTransition("cell-b", nil))
+		require.False(t, metrics.RecordRefreshTransition("raw-credential", nil), "metric labels stay bounded")
+		require.Equal(t, []string{"cell-a", "cell-b"}, metrics.CellReferences())
+		metrics.IncrEndpointStatus(0, http.StatusOK)
+		require.Equal(t, int64(1), destination.statuses.Load(), "self telemetry uses only the explicit global destination")
+	})
+
+	t.Run("masked failure and recovery transitions use configured logging", func(t *testing.T) {
+		var logs synchronizedLogBuffer
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		options := &logging.LoggerOptions{
+			LogLevel: logging.LevelInfo, ErrorWriter: &logs, WarningWriter: &logs,
+			InfoWriter: &logs, DebugWriter: &logs, VerboseWriter: &logs,
+		}
+		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
+		require.NotNil(t, runtime, "%+v", statuses)
+		t.Cleanup(func() { require.NoError(t, runtime.Close()) })
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].failAll = true })
+		require.NoError(t, runtime.Start(context.Background(), fastSchedule(make(chan time.Duration, 32))))
+		require.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), `cell "cell-a" refresh failed`)
+		}, 5*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return upstreams["cell-a"].attempts.Load() >= 3 }, 5*time.Second, 5*time.Millisecond)
+		require.Equal(t, 1, strings.Count(logs.String(), `cell "cell-a" refresh failed`), "repeated polls log one failure transition")
+
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].failAll = false })
+		require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-a").LastError == "" }, 5*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), `cell "cell-a" refresh recovered`)
+		}, 5*time.Second, 5*time.Millisecond)
+		require.Equal(t, 1, strings.Count(logs.String(), `cell "cell-a" refresh recovered`))
+		require.NotContains(t, logs.String(), "refresh-secret")
+		require.NotContains(t, logs.String(), "outage", "response payloads never enter logs")
+	})
 }
+
+type synchronizedLogBuffer struct {
+	mutex sync.Mutex
+	bytes.Buffer
+}
+
+func (b *synchronizedLogBuffer) Write(p []byte) (int, error) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	return b.Buffer.Write(p)
+}
+
+func (b *synchronizedLogBuffer) String() string {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	return b.Buffer.String()
+}
+
+type countingSelfTelemetry struct {
+	statuses atomic.Int64
+}
+
+func (c *countingSelfTelemetry) RecordEndpointLatency(int, time.Duration) {}
+func (c *countingSelfTelemetry) IncrEndpointStatus(int, int)              { c.statuses.Add(1) }
+func (c *countingSelfTelemetry) PeekEndpointLatency(int) []int64          { return nil }
+func (c *countingSelfTelemetry) PeekEndpointStatus(int) map[int]int64     { return nil }
 
 func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
 	ctx := context.Background()
@@ -435,22 +669,63 @@ func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
 		release()
 	})
 
-	t.Run("successful durable mutation is reconciled before a later write", func(t *testing.T) {
+	t.Run("deadline during commit cancels work and releases admission", func(t *testing.T) {
+		runtime, _ := newRefreshRuntime(t)
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		cell.maxFlight = 50 * time.Millisecond
+		commitStarted := make(chan struct{})
+		cell.commit = func(ctx context.Context, _ *storage.CandidatePersistence, _ string, _ storage.GenerationManifest) error {
+			close(commitStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		require.ErrorIs(t, cell.runFlight(ctx), context.DeadlineExceeded)
+		<-commitStarted
+		require.Nil(t, cell.pending)
+		_, pinErr := cell.generations.Pin()
+		require.ErrorIs(t, pinErr, ErrGenerationUnavailable)
+		_, err = durableManifest(t, runtime, "cell-a")
+		require.ErrorIs(t, err, storage.ErrGenerationManifestMissing)
+		assertFullCapacity(t, runtime.fetchAdmission, 1)
+	})
+
+	t.Run("same candidate retries through the synced storage commit", func(t *testing.T) {
 		runtime, upstreams := newRefreshRuntime(t)
 		cell, err := runtime.resolve("cell-a")
 		require.NoError(t, err)
 		cell.commit = staleAfterCommit
 		require.Error(t, cell.runFlight(ctx))
+		pending := cell.pending
+		require.NotNil(t, pending)
 		_, pinErr := cell.generations.Pin()
 		require.ErrorIs(t, pinErr, ErrGenerationUnavailable)
 		requestsBefore := len(upstreams["cell-a"].take())
 
-		cell.commit = func(context.Context, *storage.CandidatePersistence, string, storage.GenerationManifest) error {
-			t.Fatal("no later write may run before the unknown outcome is reconciled")
-			return nil
+		retryCalls := 0
+		cell.commit = func(_ context.Context, persistence *storage.CandidatePersistence, _ string, manifest storage.GenerationManifest) error {
+			retryCalls++
+			require.Same(t, pending.persistence, persistence, "only the retained candidate retries")
+			require.Equal(t, pending.manifest.Generation, manifest.Generation, "only the retained generation retries")
+			return fmt.Errorf("%w: injected retry sync failure", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, cell.runFlight(ctx), storage.ErrCandidatePersistenceStale)
+		require.Equal(t, 1, retryCalls)
+		require.Same(t, pending, cell.pending, "a failed synced retry retains the candidate")
+		_, pinErr = cell.generations.Pin()
+		require.ErrorIs(t, pinErr, ErrGenerationUnavailable, "a manifest match never publishes without synced verification")
+		require.Empty(t, upstreams["cell-a"].take(), "reconciliation builds and fetches nothing")
+
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			retryCalls++
+			require.Same(t, pending.persistence, persistence)
+			require.Equal(t, pending.manifest.Generation, manifest.Generation)
+			return persistence.CommitIncremental(ctx, path, manifest)
 		}
 		require.NoError(t, cell.runFlight(ctx))
-		require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number, "the verified candidate publishes")
+		require.Equal(t, 2, retryCalls)
+		require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number, "the synced candidate publishes once")
+		require.Nil(t, cell.pending)
 		require.Empty(t, upstreams["cell-a"].take(), "reconciliation builds and fetches nothing")
 		require.Positive(t, requestsBefore)
 		require.True(t, cellHealth(t, runtime, "cell-a").Ready)
@@ -504,6 +779,36 @@ func TestRestartRecoversOneCompleteGenerationAndRemovesTempCandidates(t *testing
 	require.True(t, ok)
 	require.NotNil(t, flags.Split("startFlag"), "the restored generation serves the committed flag")
 	require.True(t, cellHealth(t, restarted, "cell-a").Ready)
+
+	t.Run("unknown commit outcome restart recovers the complete durable generation", func(t *testing.T) {
+		cfg, advancedByCell, _ := newRefreshConfig(t)
+		first, statuses := NewMultiEnvironmentRuntime(ctx, cfg, advancedByCell)
+		require.NotNil(t, first, "%+v", statuses)
+		t.Cleanup(func() { require.NoError(t, first.Close()) })
+		cell, err := first.resolve("cell-a")
+		require.NoError(t, err)
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: injected crash-like outcome", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, first.refreshCell(ctx, "cell-a"), storage.ErrCandidatePersistenceStale)
+		_, pinErr := cell.generations.Pin()
+		require.ErrorIs(t, pinErr, ErrGenerationUnavailable)
+		manifest, err := durableManifest(t, first, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), manifest.Generation)
+
+		restarted := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+		require.NoError(t, restarted.refreshCell(ctx, "cell-a"))
+		require.Equal(t, int64(1), servingGeneration(t, restarted, "cell-a").Identity.Number)
+		require.True(t, cellHealth(t, restarted, "cell-a").Ready)
+		flags := servingGeneration(t, restarted, "cell-a").Stores[cellFlagsStore].(*storage.ProxySplitStorageImpl)
+		require.NotNil(t, flags.Split("startFlag"))
+		require.NoError(t, first.Close(), "abandoned pending state is discarded after the replacement restores")
+		require.True(t, cellHealth(t, restarted, "cell-a").Ready)
+	})
 
 	t.Run("a manifest of another environment is refused", func(t *testing.T) {
 		other, otherAdvanced, _ := newRefreshConfig(t)
@@ -573,10 +878,10 @@ func TestCellInitializationAndOutageIsolation(t *testing.T) {
 	defer cancel()
 	require.NoError(t, runtime.Start(ctx, fastSchedule(delays)), "a cell-local initial failure does not stop siblings")
 
-	require.True(t, cellHealth(t, runtime, "cell-a").Ready)
+	require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-a").Ready }, 5*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-b").LastError != "" }, 5*time.Second, 5*time.Millisecond)
 	failed := cellHealth(t, runtime, "cell-b")
-	require.False(t, failed.Ready, "incomplete data never serves")
-	require.NotEmpty(t, failed.LastError)
+	require.False(t, failed.Ready, "a cell is unready until its own first flight completes")
 	_, err := runtime.cells["cell-b"].generations.Pin()
 	require.ErrorIs(t, err, ErrGenerationUnavailable)
 
@@ -596,29 +901,127 @@ func TestCellInitializationAndOutageIsolation(t *testing.T) {
 	require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-b").Ready }, 5*time.Second, 5*time.Millisecond, "recovery restores serving")
 	require.Empty(t, cellHealth(t, runtime, "cell-b").LastError)
 	require.True(t, cellHealth(t, runtime, "cell-a").Ready, "the sibling stayed ready throughout")
+
+	upstreams["cell-b"].update(func() { upstreams["cell-b"].failAll = true })
+	require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-b").LastError != "" }, 5*time.Second, 5*time.Millisecond, "a later outage is visible")
+	require.True(t, cellHealth(t, runtime, "cell-b").Ready, "complete stale state stays ready")
+	require.True(t, cellHealth(t, runtime, "cell-a").Ready, "a later outage does not affect the sibling")
+
+	t.Run("stalled first cell does not delay sibling readiness", func(t *testing.T) {
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		cfg.MultiEnvironment.Resources.FetchPermits = 2
+		runtime := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+		block := make(chan struct{})
+		blockStarted := make(chan struct{}, 1)
+		upstreams["cell-a"].update(func() {
+			upstreams["cell-a"].block = block
+			upstreams["cell-a"].blockStarted = blockStarted
+		})
+		startResult := make(chan error, 1)
+		go func() { startResult <- runtime.Start(context.Background(), fastSchedule(make(chan time.Duration, 16))) }()
+		select {
+		case err := <-startResult:
+			require.NoError(t, err)
+		case <-time.After(100 * time.Millisecond):
+			close(block)
+			<-startResult
+			t.Fatal("Start serialized the initial flights")
+		}
+		select {
+		case <-blockStarted:
+		case <-time.After(time.Second):
+			t.Fatal("cell-a did not start its first flight")
+		}
+		require.False(t, cellHealth(t, runtime, "cell-a").Ready, "the stalled cell is unready")
+		require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-b").Ready }, 5*time.Second, 5*time.Millisecond, "cell-b becomes ready independently")
+		upstreams["cell-b"].take()
+		require.Eventually(t, func() bool { return len(upstreams["cell-b"].take()) > 0 }, 5*time.Second, 5*time.Millisecond, "cell-b keeps refreshing while cell-a is stalled")
+		close(block)
+		require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-a").Ready }, 5*time.Second, 5*time.Millisecond)
+	})
 }
 
 func TestCellStartAdmissionPrecedesGoroutines(t *testing.T) {
 	runtime, upstreams := newRefreshRuntime(t)
+	require.Error(t, runtime.Start(context.Background(), CellSchedule{Interval: -1, MaxBackoff: -1}))
+	runtime.lifecycleMu.Lock()
+	workers := runtime.workerCount
+	runtime.lifecycleMu.Unlock()
+	require.Zero(t, workers, "static validation precedes workers")
+	require.Empty(t, upstreams["cell-a"].take())
+
 	block := make(chan struct{})
-	upstreams["cell-a"].update(func() { upstreams["cell-a"].block = block })
+	blockStarted := make(chan struct{}, 1)
+	upstreams["cell-a"].update(func() {
+		upstreams["cell-a"].block = block
+		upstreams["cell-a"].blockStarted = blockStarted
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	started := make(chan error, 1)
 	go func() { started <- runtime.Start(ctx, fastSchedule(make(chan time.Duration, 8))) }()
-
 	select {
 	case err := <-started:
-		t.Fatalf("Start returned before the admitted initial flight finished: %v", err)
+		require.NoError(t, err)
 	case <-time.After(100 * time.Millisecond):
+		close(block)
+		<-started
+		t.Fatal("Start waited for the initial flight instead of returning after validation")
 	}
+	<-blockStarted
 	runtime.lifecycleMu.Lock()
-	workersBefore := runtime.workerCount
+	workers = runtime.workerCount
 	runtime.lifecycleMu.Unlock()
-	require.Zero(t, workersBefore, "no cell worker goroutine starts before every initial flight is admitted and finished")
+	require.Positive(t, workers, "each cell worker starts before its first flight completes")
+	require.False(t, cellHealth(t, runtime, "cell-a").Ready)
 	close(block)
-	require.NoError(t, <-started)
+	require.Eventually(t, func() bool { return cellHealth(t, runtime, "cell-a").Ready }, 5*time.Second, 5*time.Millisecond)
 	require.NoError(t, runtime.Close(), "Close cancels and joins every worker")
+
+	t.Run("denied admission creates no fetch or partial runtime", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		queued := make(chan struct{}, 1)
+		admission, err := newFetchAdmissionWithWaiterQueued(pconf.ResourceConfig{FetchPermits: 1}, func() {
+			select {
+			case queued <- struct{}{}:
+			default:
+			}
+		})
+		require.NoError(t, err)
+		runtime.fetchAdmission = admission
+		for _, cell := range runtime.cells {
+			cell.fetchAdmission = admission
+		}
+		release, err := admission.Acquire(context.Background(), 1)
+		require.NoError(t, err)
+		released := false
+		defer func() {
+			if !released {
+				release()
+			}
+		}()
+		startCtx, stopStart := context.WithCancel(context.Background())
+		startResult := make(chan error, 1)
+		go func() { startResult <- runtime.Start(startCtx, fastSchedule(make(chan time.Duration, 8))) }()
+		select {
+		case <-queued:
+		case <-time.After(time.Second):
+			t.Fatal("initial flight was not queued at admission")
+		}
+		require.Empty(t, upstreams["cell-a"].take(), "denied admission starts no upstream fetch")
+		require.Empty(t, upstreams["cell-b"].take(), "denied admission starts no sibling fetch")
+		require.False(t, cellHealth(t, runtime, "cell-a").Ready)
+		stopStart()
+		require.NoError(t, runtime.Close())
+		require.NoError(t, <-startResult)
+		runtime.lifecycleMu.Lock()
+		workers = runtime.workerCount
+		runtime.lifecycleMu.Unlock()
+		require.Zero(t, workers, "denied startup leaves no partial worker runtime")
+		release()
+		released = true
+		assertFullCapacity(t, admission, 1)
+	})
 }
 
 func TestPushTriggerSharesTheRunAgainFlag(t *testing.T) {
@@ -681,6 +1084,29 @@ func TestRetiredGenerationCapAndDrain(t *testing.T) {
 	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
 	require.NotEmpty(t, upstreams["cell-a"].take(), "the next refresh runs normally")
 	require.NoError(t, pin2.Release())
+
+	t.Run("close after stale discards pending and removes temporary databases", func(t *testing.T) {
+		scratch := t.TempDir()
+		t.Setenv("TMPDIR", scratch)
+		runtime, upstreams := newRefreshRuntime(t)
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: injected unknown outcome", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, runtime.refreshCell(ctx, "cell-a"), storage.ErrCandidatePersistenceStale)
+		require.NotNil(t, cell.pending)
+		require.NoError(t, runtime.Close())
+		require.Nil(t, cell.pending)
+		files, err := filepath.Glob(filepath.Join(scratch, "*.db"))
+		require.NoError(t, err)
+		require.Empty(t, files, "Close joins flights and removes serving and pending private databases")
+	})
 }
 
 func TestChangedRefreshConstructsAffectedClassesAndReusesDelta(t *testing.T) {
@@ -718,6 +1144,48 @@ func TestChangedRefreshConstructsAffectedClassesAndReusesDelta(t *testing.T) {
 	require.Equal(t, int64(1), old.Identity.Number, "a reader pinned before the refresh keeps its complete generation")
 	require.Equal(t, int64(3), old.Cursors[cellFlagsStore])
 	require.NotContains(t, old.Cursors, cellSegmentCursorPrefix+"newSeg")
+
+	t.Run("last_segment_reference_removed", func(t *testing.T) {
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		runtime := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].ruleBasedSegmentDelta = true })
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"), "a rule-based segment delta is applied")
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, int64(5), manifest.Cursors.RuleBasedSegments)
+		require.Contains(t, manifest.Cursors.Segments, "startSeg")
+
+		upstreams["cell-a"].update(func() {
+			upstreams["cell-a"].dropSegmentReferences = true
+			upstreams["cell-a"].dropSegment404 = true
+		})
+		upstreams["cell-a"].take()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"), "a dropped segment 404 cannot block the delta that removes its last reference")
+		require.Equal(t, int64(3), servingGeneration(t, runtime, "cell-a").Identity.Number)
+		manifest, err = durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.NotContains(t, manifest.Cursors.Segments, "startSeg")
+		segments := servingGeneration(t, runtime, "cell-a").Stores[cellSegmentsStore].(*storage.ProxySegmentStorageImpl)
+		require.NotContains(t, segments.NamesAndCount(), "startSeg", "the unreferenced segment record is pruned")
+		require.Contains(t, upstreams["cell-a"].take(), "/segmentChanges/startSeg?10|")
+
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"), "a later flag update still commits")
+		manifest, err = durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(4), manifest.Generation)
+		require.NotContains(t, manifest.Cursors.Segments, "startSeg")
+		require.Contains(t, manifest.Cursors.Segments, "newSeg")
+
+		restarted := newRefreshRuntimeFromAfterClose(t, runtime, cfg, advancedByCell)
+		require.NoError(t, restarted.refreshCell(ctx, "cell-a"))
+		require.Equal(t, int64(4), servingGeneration(t, restarted, "cell-a").Identity.Number)
+		require.True(t, cellHealth(t, restarted, "cell-a").Ready)
+		manifest, err = durableManifest(t, restarted, "cell-a")
+		require.NoError(t, err)
+		require.NotContains(t, manifest.Cursors.Segments, "startSeg")
+	})
 }
 
 type cellLargeSegmentsServingStore struct {
@@ -754,6 +1222,15 @@ func (s *countingLargeSegmentStore) LargeSegmentsForUser(user string) []string {
 	return s.LargeSegmentsStorage.LargeSegmentsForUser(user)
 }
 
+type unsortedLargeSegmentsStore struct {
+	cmnStorage.LargeSegmentsStorage
+	names []string
+}
+
+func (s *unsortedLargeSegmentsStore) LargeSegmentsForUser(string) []string {
+	return s.names
+}
+
 func publishMembershipGeneration(t *testing.T, generations *GenerationSet, base GenerationSnapshot, number int64, large cmnStorage.LargeSegmentsStorage) {
 	t.Helper()
 	candidate, err := generations.TryStartCandidate()
@@ -766,7 +1243,12 @@ func publishMembershipGeneration(t *testing.T, generations *GenerationSet, base 
 			cellSegmentsStore:      NewGenerationStore(base.Stores[cellSegmentsStore], nil),
 			cellLargeSegmentsStore: NewGenerationStore(large, nil),
 		},
-		Cursors: maps.Clone(base.Cursors), HistoryFloor: base.HistoryFloor, FlagSpecVersion: base.FlagSpecVersion, FlagSets: base.FlagSets,
+		ExpectedStores:  []string{cellFlagsStore, cellRuleBasedStore, cellSegmentsStore, cellLargeSegmentsStore},
+		Cursors:         maps.Clone(base.Cursors),
+		ExpectedCursors: slices.Sorted(maps.Keys(base.Cursors)),
+		HistoryFloor:    base.HistoryFloor,
+		FlagSpecVersion: base.FlagSpecVersion,
+		FlagSets:        base.FlagSets,
 	})
 	require.NoError(t, err)
 }
@@ -775,9 +1257,11 @@ func TestLargeSegmentMembershipDeterministicWithinGeneration(t *testing.T) {
 	runtime, _ := newRefreshRuntime(t)
 	require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
 	base := servingGeneration(t, runtime, "cell-a")
-	large, err := NewCellLargeSegments([]persistent.LargeSegmentEntity{cellLargeSegmentEntityForTest(t, "shared-large", 1, true, "alice", "bob")})
-	require.NoError(t, err)
-	counted := &countingLargeSegmentStore{LargeSegmentsStorage: newCellLargeSegmentsServingStore(large)}
+	large := &unsortedLargeSegmentsStore{
+		LargeSegmentsStorage: inmemory.NewLargeSegmentsStorage(),
+		names:                []string{"z-shared", "a-shared"},
+	}
+	counted := &countingLargeSegmentStore{LargeSegmentsStorage: newOrderedLargeSegmentsStorage(large)}
 	generations := NewGenerationSet()
 	publishMembershipGeneration(t, generations, base, 1, counted)
 	source := &cellGenerationSource{generations: generations, fetcher: runtime.cells["cell-a"].upstream.SplitFetcher}
@@ -799,7 +1283,10 @@ func TestLargeSegmentMembershipDeterministicWithinGeneration(t *testing.T) {
 	direct := httptest.NewRecorder()
 	mount.handler.ServeHTTP(direct, request())
 	require.Equal(t, http.StatusOK, direct.Code, direct.Body.String())
-	require.Contains(t, direct.Body.String(), "shared-large")
+	require.Contains(t, direct.Body.String(), "a-shared")
+	require.Contains(t, direct.Body.String(), "z-shared")
+	require.Less(t, strings.Index(direct.Body.String(), "a-shared"), strings.Index(direct.Body.String(), "z-shared"), "production sorts both membership names")
+	require.Equal(t, []string{"z-shared", "a-shared"}, large.names, "ordering never mutates the store-owned slice")
 	want := direct.Body.String()
 	require.Equal(t, int32(1), counted.reads.Load())
 
@@ -867,7 +1354,8 @@ func TestLargeSegmentMembershipDeterministicWithinGeneration(t *testing.T) {
 	mount.handler.ServeHTTP(next, request())
 	require.Equal(t, http.StatusOK, next.Code, next.Body.String())
 	require.Contains(t, next.Body.String(), "next-large")
-	require.NotContains(t, next.Body.String(), "shared-large")
+	require.NotContains(t, next.Body.String(), "a-shared")
+	require.NotContains(t, next.Body.String(), "z-shared")
 	require.Equal(t, want, direct.Body.String(), "publishing G2 must not mutate retained G1 bytes")
 	require.Equal(t, int32(1), nextCounted.reads.Load())
 	nextCached := httptest.NewRecorder()
