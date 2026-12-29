@@ -148,11 +148,18 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 
 	t.Run("terminal accounting keeps unknown receiver outcomes undrained", func(t *testing.T) {
 		terminalErr := errors.New("definitive receiver rejection")
+		var forwarded, rejected atomic.Int32
 		queue, err := NewAttributedQueue(context.Background(), AttributedQueueConfig{
 			Limits: AttributedQueueLimits{Items: 1, Bytes: 1024},
 			Recorders: map[string]AttributedRecorder{
-				"forwarded": AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return nil }),
-				"rejected":  AttributedRecorderFunc(func(context.Context, AttributedPayload) error { return terminalErr }),
+				"forwarded": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					forwarded.Add(1)
+					return nil
+				}),
+				"rejected": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
+					rejected.Add(1)
+					return terminalErr
+				}),
 				"unknown": AttributedRecorderFunc(func(context.Context, AttributedPayload) error {
 					return fmt.Errorf("receiver acknowledgement: %w", ErrReceiverOutcomeUnknown)
 				}),
@@ -167,6 +174,8 @@ func TestAttributedQueueDeliveryAndBounds(t *testing.T) {
 		require.ErrorIs(t, queue.Stage(context.Background(), attributedTestPayload(t, "unregistered", AttributedEvents, []byte("xy"), nil)), ErrUnknownAttributedCell)
 		assert.Zero(t, queue.Accounting("unregistered"), "an unregistered cell has no fallback ledger or recorder")
 		drainAttributedQueue(t, queue)
+		assert.Equal(t, int32(1), forwarded.Load())
+		assert.Equal(t, int32(1), rejected.Load())
 		assert.Zero(t, queue.Accounting("forwarded"))
 		assert.Zero(t, queue.Accounting("rejected"))
 		assert.Equal(t, AttributedAccounting{Undrained: 1}, queue.Accounting("unknown"))

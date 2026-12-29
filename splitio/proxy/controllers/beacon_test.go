@@ -3,6 +3,7 @@ package controllers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -149,6 +150,17 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 		strict := newBeaconFixture(t, limits, false)
 		strictResponse := strict.post(body, "Bearer secret")
 		assert.Equal(t, http.StatusBadRequest, strictResponse.Code)
+	})
+
+	t.Run("legacy nesting stops at the json.Unmarshal limit", func(t *testing.T) {
+		for depth, want := range map[int]int{9999: http.StatusNoContent, 10000: http.StatusBadRequest} {
+			deep := strings.Repeat("[", depth) + "null" + strings.Repeat("]", depth)
+			body := `{"token":"[redacted]]","entries":[1],"unknown":` + deep + `}`
+			legacy := newBeaconFixture(t, BeaconLimits{MaxBodyBytes: int64(len(body)), MaxItems: 8, MaxExpandedBytes: int64(len(body))}, false)
+			legacy.controller.beacon.Store(nil)
+			assert.Equal(t, want, legacy.post(body, "").Code, "depth %d", depth)
+			assert.Equal(t, want != http.StatusBadRequest, json.Valid([]byte(body)), "depth %d differs from encoding/json", depth)
+		}
 	})
 
 	t.Run("process decode bound rejects without resolution", func(t *testing.T) {
