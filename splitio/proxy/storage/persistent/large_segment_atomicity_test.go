@@ -37,6 +37,29 @@ func (d *postCommitLargeSegmentDB) View(fn func(*bolt.Tx) error) error {
 	return d.DBWrapper.View(fn)
 }
 
+type commitFailureLargeSegmentDB struct {
+	*BoltDBWrapper
+	callbackRan bool
+}
+
+func (d *commitFailureLargeSegmentDB) Update(fn func(*bolt.Tx) error) error {
+	tx, err := d.wrapped.Begin(true)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+		return err
+	}
+	d.callbackRan = true
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type unknownOutcomeLargeSegmentDB struct {
 	DBWrapper
 	err error
@@ -125,6 +148,37 @@ func TestLargeSegmentEntityAndCursorCommitOrRollbackAtomically(t *testing.T) {
 			assertLargeSegmentPair(t, store, previous)
 		})
 	}
+
+	t.Run("commit rollback", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "large.db")
+		db, store := openLargeSegmentStoreForTest(t, path)
+		previous := largeSegmentEntityForTest(t, "large", 10, "key-a", "key-b")
+		if err := store.Commit(previous); err != nil {
+			t.Fatalf("committing previous entity: %v", err)
+		}
+
+		commitDB := &commitFailureLargeSegmentDB{BoltDBWrapper: db}
+		store.db = commitDB
+		candidate := largeSegmentEntityForTest(t, "large", 11, "key-new")
+		err := store.Commit(candidate)
+		if !errors.Is(err, bolt.ErrTxClosed) {
+			t.Fatalf("commit error = %v, want real Bolt commit failure", err)
+		}
+		if !commitDB.callbackRan {
+			t.Fatal("commit failure occurred before the write callback completed")
+		}
+		if errors.Is(err, ErrLargeSegmentCommitCommitted) || errors.Is(err, ErrLargeSegmentCommitUnknown) {
+			t.Fatalf("rolled back commit was misclassified: %v", err)
+		}
+		if store.uncertain {
+			t.Fatal("unchanged durable read-back left the store uncertain")
+		}
+		assertLargeSegmentPair(t, store, previous)
+
+		db, store = reopenLargeSegmentStoreForTest(t, db, path)
+		defer func() { _ = db.Discard() }()
+		assertLargeSegmentPair(t, store, previous)
+	})
 
 	t.Run("commit", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "large.db")
@@ -693,12 +747,17 @@ func TestLargeSegmentDecodeErrorsNameSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foreign, err := json.Marshal(largeSegmentEntityForTest(t, "embedded-name", 10, membershipMarker))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		encoded []byte
 	}{
 		{name: "malformed JSON", encoded: malformed},
 		{name: "validation failure", encoded: invalid},
+		{name: "foreign key", encoded: foreign},
 	} {
 		for _, reopen := range []bool{false, true} {
 			for _, operation := range []string{"Fetch", "FetchAll", "ReconcileDurableState"} {
@@ -738,6 +797,10 @@ func TestLargeSegmentDecodeErrorsNameSegment(t *testing.T) {
 						var syntaxErr *json.SyntaxError
 						if !errors.As(err, &syntaxErr) {
 							t.Fatalf("%s error = %v, want wrapped *json.SyntaxError", operation, err)
+						}
+					} else if tc.name == "foreign key" {
+						if !strings.Contains(err.Error(), "another segment's key") {
+							t.Fatalf("%s error = %v, want key mismatch cause", operation, err)
 						}
 					} else if !strings.Contains(err.Error(), "unsupported large segment spec") {
 						t.Fatalf("%s error = %v, want validation cause", operation, err)
@@ -1161,6 +1224,18 @@ func TestLargeSegmentDefinitionAndEntityValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("entity empty definition rejects members", func(t *testing.T) {
+		definition := dtos.LargeSegmentRFDResponseDTO{Name: "large", NotificationType: LargeSegmentEmpty, SpecVersion: LargeSegmentSpecV10, ChangeNumber: 10}
+		membership := dtos.LargeSegment{Name: "large", ChangeNumber: 10, Keys: []string{"key-a"}}
+		if _, err := NewLargeSegmentEntity(definition, membership); err == nil {
+			t.Fatal("empty definition with members was accepted")
+		}
+		membership.Keys = nil
+		if _, err := NewLargeSegmentEntity(definition, membership); err != nil {
+			t.Fatalf("empty definition without members rejected: %v", err)
+		}
+	})
 
 	t.Run("entity valid control", func(t *testing.T) {
 		want := largeSegmentEntityForTest(t, "large", 10, "key-a", "key-b")

@@ -57,8 +57,4 @@ func TestMakeProxyCacheWithSize(t *testing.T) {
 			t.Fatalf("size-one cache retained both entries: response = %q, calls = %d", got, calls["/first"])
 		}
 	})
-
-	t.Run("InitialCapacityAndPreInsertion", func(t *testing.T) {
-		t.Skip("OI1: approved gincache initial-capacity/pre-insertion eligibility API and version unavailable")
-	})
 }

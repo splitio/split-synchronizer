@@ -463,3 +463,22 @@ func TestRBSReplaceAllSnapshotFailureRetainsPreviousState(t *testing.T) {
 	require.Len(t, stored, 1)
 	assert.Equal(t, "old", stored[0].Name)
 }
+
+func TestRBSReplaceAllWithoutHooksUsesDefaults(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	rbsStorage := &ProxyRuleBasedSegmentsStorageImpl{
+		db:            persistent.NewRBChangesCollection(db, logger),
+		logger:        logger,
+		oldestKnownCN: -1,
+	}
+
+	require.NoError(t, rbsStorage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "rbs1", ChangeNumber: 5, Status: "ACTIVE"}}, 5))
+	assert.Equal(t, []string{"rbs1"}, rbsNames(rbsStorage.All()))
+	assert.Equal(t, int64(5), rbsStorage.OldestKnownCN())
+	history := rbsStorage.historic.GetUpdatedSince(-1)
+	require.Len(t, history, 1)
+	assert.Equal(t, "rbs1", history[0].Name)
+}

@@ -18,6 +18,12 @@ import (
 
 type admissionCtxKey struct{}
 
+// Frames that park a goroutine waiting for admission or serial flight tokens.
+const (
+	acquireFrame       = "proxy.(*FetchAdmission).Acquire("
+	serialAcquireFrame = "proxy.(*SerialFetchFlight).acquire("
+)
+
 func newTestAdmission(t *testing.T, resources conf.ResourceConfig) *FetchAdmission {
 	t.Helper()
 	admission, err := NewFetchAdmission(resources)
@@ -41,7 +47,9 @@ func captureTestGoroutineID() uint64 {
 	return id
 }
 
-func testGoroutineSelectBlocked(target uint64) bool {
+// testGoroutineSelectBlocked reports whether target is parked in a select
+// inside the function named by frame, for example "proxy.(*FetchAdmission).Acquire(".
+func testGoroutineSelectBlocked(target uint64, frame string) bool {
 	buffer := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buffer, true)
@@ -51,8 +59,8 @@ func testGoroutineSelectBlocked(target uint64) bool {
 		}
 		headerPrefix := "goroutine " + strconv.FormatUint(target, 10) + " [select]"
 		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
-			header, _, _ := strings.Cut(stack, "\n")
-			if strings.HasPrefix(header, headerPrefix) {
+			header, body, _ := strings.Cut(stack, "\n")
+			if strings.HasPrefix(header, headerPrefix) && strings.Contains(body, frame) {
 				return true
 			}
 		}
@@ -60,7 +68,7 @@ func testGoroutineSelectBlocked(target uint64) bool {
 	}
 }
 
-func requireSelectBlockedGoroutine(t *testing.T, started <-chan uint64, wait string) {
+func requireSelectBlockedGoroutine(t *testing.T, started <-chan uint64, wait, frame string) {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -77,13 +85,13 @@ func requireSelectBlockedGoroutine(t *testing.T, started <-chan uint64, wait str
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if testGoroutineSelectBlocked(target) {
+		if testGoroutineSelectBlocked(target, frame) {
 			return
 		}
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
-			t.Fatalf("%s goroutine %d did not reach select within 5 seconds", wait, target)
+			t.Fatalf("%s goroutine %d did not reach select in %s within 5 seconds", wait, target, frame)
 		}
 	}
 }
@@ -178,7 +186,7 @@ func TestWeightedAdmission(t *testing.T) {
 			_, err := admission.Acquire(ctx, 1)
 			result <- err
 		}()
-		requireSelectBlockedGoroutine(t, started, "weighted Acquire")
+		requireSelectBlockedGoroutine(t, started, "weighted Acquire", acquireFrame)
 		cancel()
 		if err := waitForAdmissionError(t, result, "waiting acquire"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("waiting acquire error = %v, want context canceled", err)
@@ -407,7 +415,7 @@ func TestFetchAdmissionAndJitter(t *testing.T) {
 			started <- captureTestGoroutineID()
 			result <- admission.Go(ctx, 1, func(context.Context) { calls.Add(1) })
 		}()
-		requireSelectBlockedGoroutine(t, started, "weighted Go acquisition")
+		requireSelectBlockedGoroutine(t, started, "weighted Go acquisition", acquireFrame)
 		cancel()
 		if err := waitForAdmissionError(t, result, "canceled acquisition"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled acquisition error = %v, want context canceled", err)
@@ -606,7 +614,7 @@ func TestFetchWholeFlightDeadlineAndSerialCancellation(t *testing.T) {
 				return nil
 			})
 		}()
-		requireSelectBlockedGoroutine(t, laterStarted, "serial flight acquisition")
+		requireSelectBlockedGoroutine(t, laterStarted, "serial flight acquisition", serialAcquireFrame)
 		cancel()
 		if err := waitForAdmissionError(t, laterDone, "cancelled serial wait"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled serial wait error = %v, want context canceled", err)
@@ -847,7 +855,7 @@ func TestFetchAdmissionWaiterQueuedHookReportsEnqueue(t *testing.T) {
 				release()
 			}
 		}()
-		requireSelectBlockedGoroutine(t, started, "nil-hook waiter")
+		requireSelectBlockedGoroutine(t, started, "nil-hook waiter", acquireFrame)
 		releaseHolder()
 		select {
 		case <-done:

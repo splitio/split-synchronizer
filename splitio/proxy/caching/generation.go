@@ -184,14 +184,6 @@ func NewGenerationKey(identity GenerationIdentity, request RequestIdentity) (Gen
 	if querySelection != "" {
 		query.Set("sets", selection)
 	}
-	for name, values := range query {
-		if name == "sets" {
-			continue
-		}
-		sort.Strings(values)
-		query[name] = values
-	}
-
 	return GenerationKey{
 		GenerationIdentity: identity,
 		Route:              request.Route,
