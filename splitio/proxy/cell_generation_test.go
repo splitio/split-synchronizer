@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,16 +115,17 @@ func validateTestSnapshot(snapshot GenerationSnapshot) error {
 	return nil
 }
 
-func generationCloseWaiterInFrame(targetFrame string, buffer []byte) ([]byte, bool) {
+func generationCloseWaiterInFrame(target uint64, targetFrame string, buffer []byte) ([]byte, bool) {
 	for {
 		n := runtime.Stack(buffer, true)
 		if n == len(buffer) {
 			buffer = make([]byte, 2*len(buffer))
 			continue
 		}
+		headerPrefix := "goroutine " + strconv.FormatUint(target, 10) + " [chan receive]"
 		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
 			header, _, _ := strings.Cut(stack, "\n")
-			if !strings.Contains(header, "[chan receive]") {
+			if !strings.HasPrefix(header, headerPrefix) {
 				continue
 			}
 			if strings.Contains(stack, "\n"+targetFrame+"(") {
@@ -134,7 +136,7 @@ func generationCloseWaiterInFrame(targetFrame string, buffer []byte) ([]byte, bo
 	}
 }
 
-func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-chan error) (error, bool) {
+func awaitGenerationCloseWaiter(t *testing.T, target uint64, targetFrame string, laterDone <-chan error) (error, bool) {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -143,7 +145,7 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 	defer poll.Stop()
 	for {
 		var found bool
-		buffer, found = generationCloseWaiterInFrame(targetFrame, buffer)
+		buffer, found = generationCloseWaiterInFrame(target, targetFrame, buffer)
 		if found {
 			return nil, false
 		}
@@ -198,8 +200,12 @@ func runGatedConcurrentClose(
 		checkImmediateState()
 	}
 
-	go func() { laterDone <- laterClose() }()
-	laterErr, laterReturned := awaitGenerationCloseWaiter(t, laterWaitFrame, laterDone)
+	laterStarted := make(chan uint64, 1)
+	go func() {
+		laterStarted <- captureTestGoroutineID()
+		laterDone <- laterClose()
+	}()
+	laterErr, laterReturned := awaitGenerationCloseWaiter(t, <-laterStarted, laterWaitFrame, laterDone)
 	finish()
 	firstErr := receive("first", firstDone)
 	if !laterReturned {
