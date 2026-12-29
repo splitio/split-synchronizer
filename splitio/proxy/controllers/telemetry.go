@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
@@ -22,6 +23,7 @@ type TelemetryServerController struct {
 	keysClientSideSink tasks.DeferredRecordingTask
 	keysServerSideSink tasks.DeferredRecordingTask
 	apikeyValidator    func(string) bool
+	beacon             atomic.Pointer[AttributedBeaconConfig]
 }
 
 // NewTelemetryServerController returns a new events server controller
@@ -41,6 +43,17 @@ func NewTelemetryServerController(
 		usageSink:          usageSync,
 		apikeyValidator:    apikeyValidator,
 	}
+}
+
+// ConfigureAttributedBeacons enables bounded exact-cell beacon submission for this controller.
+// It must be called before Register and before the server starts serving.
+// Configuration is published atomically to request handlers.
+func (c *TelemetryServerController) ConfigureAttributedBeacons(config AttributedBeaconConfig) error {
+	if err := validateAttributedBeaconConfig(config); err != nil {
+		return err
+	}
+	c.beacon.Store(&config)
+	return nil
 }
 
 // Register mounts telemetry-related endpoints onto the supplied router
@@ -106,43 +119,20 @@ func (c *TelemetryServerController) Usage(ctx *gin.Context) {
 }
 
 func (c *TelemetryServerController) UsageBeacon(ctx *gin.Context) {
-	if ctx.Request.Body == nil {
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	data, err := io.ReadAll(ctx.Request.Body)
-	if err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusInternalServerError, nil)
-		return
-	}
-
-	var body beaconMessage
-	if err := json.Unmarshal([]byte(data), &body); err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	if !c.apikeyValidator(body.Token) {
-		ctx.AbortWithStatus(401)
-		return
-	}
-
-	code := http.StatusNoContent
-
-	err = c.usageSink.Stage(internal.NewRawTelemetryUsage(dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}, body.Entries))
-	if err != nil {
-		if err == tasks.ErrQueueFull {
-			ctx.AbortWithStatusJSON(500, "Usage telemetry queue is full, please retry later.")
-		} else {
-			ctx.AbortWithStatusJSON(500, "Unknown error when trying to push usage telemetry into the staging queue")
-		}
-		return
-	}
-
-	ctx.JSON(code, nil)
+	serveBeacon(
+		ctx,
+		c.beacon.Load(),
+		c.apikeyValidator,
+		tasks.AttributedTelemetry,
+		"/metrics/usage",
+		telemetryBeaconScope(),
+		func(metadata dtos.Metadata, entries json.RawMessage) error {
+			return c.usageSink.Stage(internal.NewRawTelemetryUsage(metadata, entries))
+		},
+		"Usage telemetry queue is full, please retry later.",
+		"Unknown error when trying to push usage telemetry into the staging queue",
+		c.logger,
+	)
 }
 
 func (c *TelemetryServerController) keysClientSide(ctx *gin.Context) {
@@ -168,43 +158,20 @@ func (c *TelemetryServerController) keysClientSide(ctx *gin.Context) {
 }
 
 func (c *TelemetryServerController) keysClientSideBeacon(ctx *gin.Context) {
-	if ctx.Request.Body == nil {
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	data, err := io.ReadAll(ctx.Request.Body)
-	if err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusInternalServerError, nil)
-		return
-	}
-
-	var body beaconMessage
-	if err := json.Unmarshal([]byte(data), &body); err != nil {
-		c.logger.Error(err)
-		ctx.JSON(http.StatusBadRequest, nil)
-		return
-	}
-
-	if !c.apikeyValidator(body.Token) {
-		ctx.AbortWithStatus(401)
-		return
-	}
-
-	code := http.StatusNoContent
-
-	err = c.keysClientSideSink.Stage(internal.NewRawTelemetryKeysClientSide(dtos.Metadata{SDKVersion: body.Sdk, MachineIP: "NA", MachineName: "NA"}, body.Entries))
-	if err != nil {
-		if err == tasks.ErrQueueFull {
-			ctx.AbortWithStatusJSON(500, "Keys Client Side queue is full, please retry later.")
-		} else {
-			ctx.AbortWithStatusJSON(500, "Unknown error when trying to push keys client side into the staging queue")
-		}
-		return
-	}
-
-	ctx.JSON(code, nil)
+	serveBeacon(
+		ctx,
+		c.beacon.Load(),
+		c.apikeyValidator,
+		tasks.AttributedTelemetry,
+		"/keys/cs",
+		telemetryBeaconScope(),
+		func(metadata dtos.Metadata, entries json.RawMessage) error {
+			return c.keysClientSideSink.Stage(internal.NewRawTelemetryKeysClientSide(metadata, entries))
+		},
+		"Keys Client Side queue is full, please retry later.",
+		"Unknown error when trying to push keys client side into the staging queue",
+		c.logger,
+	)
 }
 
 func (c *TelemetryServerController) keysServerSide(ctx *gin.Context) {
