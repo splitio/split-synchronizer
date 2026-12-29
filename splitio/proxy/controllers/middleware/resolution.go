@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	// ErrMalformedCredentialSelector reports a missing or malformed single Bearer [redacted] in beacon admission.
+	// ErrMalformedCredentialSelector reports a missing or malformed single Bearer token in beacon admission.
 	ErrMalformedCredentialSelector = errors.New("malformed credential selector")
 	// ErrConflictingCredentialSelector reports duplicate, conflicting or mismatched selectors in beacon admission.
 	ErrConflictingCredentialSelector = errors.New("conflicting credential selectors")

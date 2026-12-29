@@ -155,10 +155,15 @@ func TestBeaconLimitsAndCredentialConflicts(t *testing.T) {
 	t.Run("legacy nesting stops at the json.Unmarshal limit", func(t *testing.T) {
 		for depth, want := range map[int]int{9999: http.StatusNoContent, 10000: http.StatusBadRequest} {
 			deep := strings.Repeat("[", depth) + "null" + strings.Repeat("]", depth)
-			body := `{"token":"[redacted]]","entries":[1],"unknown":` + deep + `}`
+			body := `{"token":"secret","entries":[1],"unknown":` + deep + `}`
 			legacy := newBeaconFixture(t, BeaconLimits{MaxBodyBytes: int64(len(body)), MaxItems: 8, MaxExpandedBytes: int64(len(body))}, false)
 			legacy.controller.beacon.Store(nil)
 			assert.Equal(t, want, legacy.post(body, "").Code, "depth %d", depth)
+			wantStages := int32(0)
+			if want == http.StatusNoContent {
+				wantStages = 1
+			}
+			assert.Equal(t, wantStages, legacy.legacySink.stages.Load(), "depth %d", depth)
 			assert.Equal(t, want != http.StatusBadRequest, json.Valid([]byte(body)), "depth %d differs from encoding/json", depth)
 		}
 	})
