@@ -78,16 +78,6 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
-		newHistory: func() optimized.HistoricChangesRB {
-			return optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
-		},
-		buildSnapshot: func(active, archived []dtos.RuleBasedSegmentDTO, cn int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
-			replacement := mutexmap.NewRuleBasedSegmentsStorage()
-			if err := replacement.Update(active, archived, cn); err != nil {
-				return nil, err
-			}
-			return replacement, nil
-		},
 	}
 	if restoreBackup {
 		if cn, ok := disk.ServedTillCap(); ok {
@@ -243,6 +233,26 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) LargeSegments() *set.ThreadUnsafeSet
 	return p.snapshot.LargeSegments()
 }
 
+// makeHistory returns the injected history builder, or the production one when no hook is set.
+func (p *ProxyRuleBasedSegmentsStorageImpl) makeHistory() optimized.HistoricChangesRB {
+	if p.newHistory != nil {
+		return p.newHistory()
+	}
+	return optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
+}
+
+// makeSnapshot builds the replacement snapshot through the injected hook, or the production constructor when no hook is set.
+func (p *ProxyRuleBasedSegmentsStorageImpl) makeSnapshot(active, archived []dtos.RuleBasedSegmentDTO, cn int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
+	if p.buildSnapshot != nil {
+		return p.buildSnapshot(active, archived, cn)
+	}
+	replacement := mutexmap.NewRuleBasedSegmentsStorage()
+	if err := replacement.Update(active, archived, cn); err != nil {
+		return nil, err
+	}
+	return replacement, nil
+}
+
 // ReplaceAll replaces the snapshot, the history and the rule-based segment cursor with rbs at changeNumber. Entities absent from
 // rbs are removed. The Bolt replacement commits before local state is published, so a failed write leaves the
 // previous serving snapshot intact.
@@ -256,7 +266,7 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 		}
 	}()
 
-	history := p.newHistory()
+	history := p.makeHistory()
 	history.Update(rbs, nil, cn)
 	active := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
 	archived := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
@@ -267,7 +277,7 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 			archived = append(archived, rb)
 		}
 	}
-	replacement, err := p.buildSnapshot(active, archived, cn)
+	replacement, err := p.makeSnapshot(active, archived, cn)
 	if err != nil {
 		return fmt.Errorf("building rule-based segment replacement: %w", err)
 	}
