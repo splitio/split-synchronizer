@@ -961,20 +961,19 @@ func TestWriterAndReaderSurviveNonNumericCursors(t *testing.T) {
 	assert.Equal(t, BootCorrupt, st.Status, "a non-numeric flag cursor makes the state corrupt, not a crash")
 	assert.Equal(t, int64(-1), st.FlagCursor)
 
-	// live writes over the non-numeric cursors: Lua reads them as -1, so the new cursor wins
+	// Live writes with validated expectations refuse malformed cursors and leave them for a Source-backed repair.
 	w.PutFlags([]dtos.SplitDTO{rdFlagWithSegments("f1", 6, "s1")}, nil, 6)
 	w.PutSegment("s1", []string{"c"}, nil, 6)
-	ftEventually(t, "second write", 10*time.Second, func() bool { return w.Status().PendingChanges == 0 })
+	ftEventually(t, "refused writes", 10*time.Second, func() bool { return w.Status().PendingChanges == 0 && w.Status().DroppedChanges == 2 })
 	got, err := srv.admin.HMGet(ctx, meta, flagField, segField).Result()
 	require.NoError(t, err)
-	t.Logf("cursors after live write: %v status=%+v", got, w.Status())
-	assert.Equal(t, []interface{}{"6", "6"}, got)
-	assert.True(t, w.Status().Healthy)
+	t.Logf("cursors after refused live writes: %v status=%+v", got, w.Status())
+	assert.Equal(t, []interface{}{"abc", "abc"}, got)
+	assert.False(t, w.Status().Healthy)
 	st, segs = ftBoot(t, cfg)
-	require.Equal(t, BootValid, st.Status, st.Reason)
-	assert.Empty(t, st.SkippedSegments)
-	assert.Equal(t, int64(6), st.FlagCursor)
-	require.Contains(t, segs, "s1")
+	require.Equal(t, BootCorrupt, st.Status, st.Reason)
+	assert.Equal(t, int64(-1), st.FlagCursor)
+	require.Empty(t, segs)
 
 	// resync over non-numeric cursors: a new writer with a Source must treat them as missing (-2), finish and fix them
 	w.Stop()

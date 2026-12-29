@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"reflect"
 	"runtime"
@@ -859,7 +860,7 @@ func TestWriterSuccess(t *testing.T) {
 	args := calls[0].args
 	assert.Equal(t, wtFingerprint, args[0])
 	assert.Len(t, args, 5+4+1+2, "ARGV carries no clock: the script reads Redis TIME; expected, owner and token are the last three args")
-	assert.Equal(t, noCursor, args[len(args)-3])
+	assert.Equal(t, noCursor, args[len(args)-expectedCursorFromEnd])
 	assert.Equal(t, testOwner, args[len(args)-2])
 	assert.Equal(t, testToken, args[len(args)-1])
 	assert.Equal(t, e.opts.Retention.Milliseconds(), args[1])
@@ -1296,6 +1297,7 @@ func TestResetClearsHealthAndLastError(t *testing.T) {
 	st := e.w.Status()
 	assert.True(t, st.Healthy)
 	assert.Equal(t, "", st.LastError)
+	assert.Empty(t, st.ErrorClass)
 	assert.Equal(t, int64(0), st.FailedRounds)
 }
 
@@ -1324,6 +1326,7 @@ func TestNoResyncAfterEnvironmentMismatch(t *testing.T) {
 
 	st := e.w.Status()
 	assert.Equal(t, int64(0), st.Resyncs, "a refused chunk must not schedule a resync once the environment mismatches")
+	assert.Empty(t, st.ErrorClass, "a prior entity refusal does not leak into the mismatch status")
 	assert.Equal(t, 1, src.flagsCalls, "only the startup resync reads the Source")
 }
 
@@ -4415,6 +4418,99 @@ func TestStartupPurgeDropRequestsResync(t *testing.T) {
 	}
 }
 
+type purgeCountGetClient struct {
+	*wtClient
+	get func() (string, error)
+}
+
+func (c *purgeCountGetClient) Get(string) (string, error) { return c.get() }
+
+func TestStartupPurgeInvalidCountSchedulesResync(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	e := newWtEnv(t, opts)
+	e.w.canResync = true
+	e.client.meta = map[string]string{}
+	e.w.client = &purgeCountGetClient{wtClient: e.client, get: func() (string, error) { return "invalid", nil }}
+
+	require.NoError(t, e.w.startupPurge())
+	status := e.w.Status()
+	assert.False(t, status.Healthy)
+	assert.Equal(t, "unknown", status.ErrorClass)
+	assert.Contains(t, status.LastError, "purge count")
+	e.w.mtx.Lock()
+	scheduled := e.w.needResync
+	e.w.mtx.Unlock()
+	assert.True(t, scheduled, "an invalid purge count exhausts retry as errDropped and requests repair")
+}
+
+func TestStartupPurgeInvalidCountSanitizesControlMarkers(t *testing.T) {
+	for _, raw := range []string{"x PROXY_FENCED", "x PROXY_ENV_MISMATCH", "x OOM command not allowed", "x no permissions"} {
+		t.Run(raw, func(t *testing.T) {
+			opts := wtOptions()
+			opts.MaxAttempts = 1
+			e := newWtEnv(t, opts)
+			e.w.canResync = true
+			e.client.meta = map[string]string{}
+			e.w.client = &purgeCountGetClient{wtClient: e.client, get: func() (string, error) { return raw, nil }}
+
+			require.NoError(t, e.w.startupPurge())
+			status := e.w.Status()
+			assert.False(t, e.w.Dead(), "purge-count text must not fence or stop the writer")
+			assert.Equal(t, "unknown", status.ErrorClass)
+			assert.NotContains(t, status.LastError, raw)
+			assert.NotContains(t, e.log.errorText(), raw)
+			assert.Contains(t, status.LastError, "reading the purge count")
+		})
+	}
+}
+
+func TestPurgeCountGetErrorIsRetried(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 2
+	e := newWtEnv(t, opts)
+	var calls atomic.Int64
+	e.w.client = &purgeCountGetClient{wtClient: e.client, get: func() (string, error) {
+		if calls.Add(1) == 1 {
+			return "", errors.New("temporary GET failure")
+		}
+		return "0", nil
+	}}
+
+	n, err := e.w.purgeLastCount()
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	assert.Equal(t, int64(2), calls.Load(), "only the external GET failure is retried")
+}
+
+func TestPurgeCountInvalidIsNotRetried(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 2
+	e := newWtEnv(t, opts)
+	var calls atomic.Int64
+	const raw = "corrupt-cursor"
+	client := &purgeCountGetClient{wtClient: e.client, get: func() (string, error) {
+		calls.Add(1)
+		return raw, nil
+	}}
+	e.w.client = client
+	n, err := e.w.purgeLastCount()
+	require.ErrorIs(t, err, errDropped)
+	assert.Zero(t, n)
+	assert.Equal(t, int64(1), calls.Load(), "a deterministic parse failure must not cause another GET")
+	status := e.w.Status()
+	assert.False(t, status.Healthy)
+	assert.Equal(t, errorClassUnknown, status.ErrorClass)
+	assert.Zero(t, status.FailedRounds, "a local parse refusal is not a transient failed round")
+	assert.NotContains(t, status.LastError, raw, "the corrupt value is never echoed")
+
+	client.get = func() (string, error) { calls.Add(1); return "1", nil }
+	n, err = e.w.purgeLastCount()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n, "a later successful purge uses its new count")
+	assert.Equal(t, int64(2), calls.Load())
+}
+
 func TestStartupPurgeLogsPurgeInvalidTargetAndMember(t *testing.T) {
 	e := newWtEnv(t, wtOptions())
 	e.client.meta = map[string]string{}
@@ -4428,6 +4524,103 @@ func TestStartupPurgeLogsPurgeInvalidTargetAndMember(t *testing.T) {
 	assert.Contains(t, e.log.errorText(), `member="bad \"quoted\" name"`)
 	assert.Contains(t, e.w.Status().LastError, "purging flags")
 	assert.Contains(t, e.w.Status().LastError, `member="bad \"quoted\" name"`)
+	assert.False(t, e.w.Status().Healthy, "a no-Source writer remains unhealthy after purge-invalid")
+	assert.Equal(t, e.clock.Now().Add(slowResyncInterval), e.w.slowResyncAt, "purge-invalid arms bounded slow repair")
+	assert.False(t, e.w.needResync, "purge-invalid does not request an immediate resync")
+}
+
+func TestPurgeInvalidSchedulesBoundedRepair(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var passes atomic.Int64
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() { passes.Add(1) }}
+	e.client.purgeFail = func(int, wtCall) error {
+		return fmt.Errorf("ERR user_script:12: %s member=%q", PurgeInvalidMarker, "broken")
+	}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the initial purge-invalid refusal", func() bool {
+		return passes.Load() == 1 && len(e.client.purgeEvals()) == 1 && !e.w.Status().Healthy
+	})
+	e.settleTicks(tick)
+	require.Equal(t, int64(1), passes.Load(), "purge-invalid causes no immediate Source loop")
+	require.Equal(t, e.clock.Now().Add(slowResyncInterval), e.w.slowResyncAt)
+
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the timed Source reconstruction and purge recheck", func() bool {
+		return passes.Load() == 2 && len(e.client.purgeEvals()) == 2
+	})
+	e.settleTicks(tick)
+	assert.Equal(t, int64(2), passes.Load(), "one deadline runs exactly one repair")
+	assert.Len(t, e.client.purgeEvals(), 2, "the repair rechecks purge once without a tight purge loop")
+	assert.False(t, e.w.Status().Healthy, "a persistently refused purge keeps health degraded")
+
+	e.client.purgeFail = nil
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the successful purge recheck", func() bool { return passes.Load() == 3 && e.w.Status().Healthy })
+	assert.Len(t, e.client.purgeEvals(), 4, "health clears only after both entity groups purge successfully")
+}
+
+func TestPurgeInvalidRepairRechecksOrphanBeforeClearingHealth(t *testing.T) {
+	srv := ftStartRedis(t)
+	log := &wtLogger{}
+	opts := ftOpts()
+	opts.MaxAttempts = 1
+	w, keys, _ := ftWriter(t, srv, "ftpurgeinvalidorphan", opts, log)
+	counter := &ftEvalCounter{Client: w.client}
+	w.client = counter
+	purges := func() int {
+		counter.mu.Lock()
+		defer counter.mu.Unlock()
+		return counter.evals[PurgeScript]
+	}
+	clock := newWtClock()
+	w.now = clock.Now
+	tick := make(chan time.Time)
+	w.tick = tick
+	require.NoError(t, srv.admin.ZAdd(context.Background(), keys.FlagRemoved(), goredis.Z{Score: 0, Member: "orphan"}).Err())
+	var passes atomic.Int64
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() { passes.Add(1) }}
+	require.NoError(t, w.Start(src))
+	wtWaitUntil(t, "the initial real purge-invalid refusal", func() bool {
+		return passes.Load() == 1 && purges() == 1 && !w.Status().Healthy
+	})
+
+	clock.Add(slowResyncInterval)
+	select {
+	case tick <- clock.Now():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer did not take the repair tick")
+	}
+	wtWaitUntil(t, "the real orphan repair and purge recheck", func() bool {
+		return passes.Load() == 2 && (purges() >= 2 || w.Status().Healthy)
+	})
+	for i := 0; i < 2; i++ {
+		select {
+		case tick <- clock.Now():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the writer did not settle the repair ticks")
+		}
+	}
+	assert.Equal(t, 2, purges(), "the repair must recheck the orphan instead of waiting an hour")
+	assert.False(t, w.Status().Healthy, "the still-invalid orphan must keep the writer unhealthy")
+}
+
+func TestPurgeInvalidStatusIgnoresHostileMemberText(t *testing.T) {
+	for _, text := range []string{"ACL failure", "has no permissions", "OOM command not allowed"} {
+		t.Run(text, func(t *testing.T) {
+			e := newWtEnv(t, wtOptions())
+			e.client.meta = map[string]string{}
+			e.client.purgeFail = func(int, wtCall) error {
+				return fmt.Errorf("ERR user_script:12: %s member=%q", PurgeInvalidMarker, text)
+			}
+			require.NoError(t, e.w.startupPurge())
+			assert.Equal(t, "refused-entity", e.w.Status().ErrorClass, "quoted member text cannot select an admin error class")
+		})
+	}
 }
 
 // a purge refused with READONLY is logged once by enterReadOnly, not again by the purge handler
@@ -4835,39 +5028,121 @@ func TestSecondStartDoesNotProbeRedis(t *testing.T) {
 }
 
 // The tests below run against their own redis-server on a free port (never 6379): CLIENT PAUSE, ACL and wrong-typed keys
-// change server state. They skip when redis-server is not on PATH.
+// change server state. They skip when redis-server is not on PATH unless PURGE_OOM_TEST=1 requires it.
 
 type ftServer struct {
-	port  int
-	admin *goredis.Client
+	port     int
+	admin    *goredis.Client
+	attempts int
 }
 
 func ftStartRedis(t *testing.T) *ftServer {
 	t.Helper()
+	return ftStartRedisWithFirstBind(t, nil)
+}
+
+func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *ftServer {
+	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	if err != nil {
-		t.Skip("redis-server is not on PATH")
-	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	require.NotEqual(t, 6379, port)
-	require.NotEqual(t, 6390, port)
-	cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", t.TempDir())
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	admin := goredis.NewClient(&goredis.Options{Addr: fmt.Sprintf("127.0.0.1:%d", port), MaxRetries: -1, ReadTimeout: 30 * time.Second})
-	t.Cleanup(func() { _ = admin.Close() })
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if admin.Ping(context.Background()).Err() == nil {
-			break
+		if os.Getenv("PURGE_OOM_TEST") == "1" {
+			require.NoError(t, err, "redis-server is required by the isolated test runner")
 		}
-		require.True(t, time.Now().Before(deadline), "own redis-server did not start")
-		time.Sleep(20 * time.Millisecond)
+		t.Skip("redis-server is not on PATH; skipping private Redis tests")
 	}
-	return &ftServer{port: port, admin: admin}
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := listener.Addr().(*net.TCPAddr).Port
+		require.NoError(t, listener.Close())
+		require.NotEqual(t, 6379, port)
+		require.NotEqual(t, 6390, port)
+		var releaseCollision func() error
+		if attempt == 1 && firstBind != nil {
+			releaseCollision = firstBind(port)
+		}
+
+		cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", t.TempDir())
+		if err := cmd.Start(); err != nil {
+			if releaseCollision != nil {
+				require.NoError(t, releaseCollision())
+			}
+			if attempt == maxAttempts {
+				require.NoError(t, err, "start private redis-server")
+			}
+			continue
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		reaped := false
+		t.Cleanup(func() {
+			if reaped {
+				return
+			}
+			// G-1: process cleanup is best-effort because teardown cannot recover from kill or wait failures.
+			_ = cmd.Process.Kill()
+			<-done
+		})
+		admin := goredis.NewClient(&goredis.Options{
+			Addr:         fmt.Sprintf("127.0.0.1:%d", port),
+			MaxRetries:   -1,
+			DialTimeout:  100 * time.Millisecond,
+			ReadTimeout:  30 * time.Second,
+			WriteTimeout: 30 * time.Second,
+		})
+		ready := false
+		var pingErr error
+		deadline := time.Now().Add(time.Second)
+		for !ready && !reaped && time.Now().Before(deadline) {
+			select {
+			case <-done:
+				reaped = true
+				continue
+			default:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			pingErr = admin.Ping(ctx).Err()
+			cancel()
+			ready = pingErr == nil
+			if !ready {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if releaseCollision != nil {
+			require.NoError(t, releaseCollision())
+		}
+		if ready {
+			// G-1: admin cleanup is best-effort because teardown cannot recover from a close failure.
+			t.Cleanup(func() { _ = admin.Close() })
+			return &ftServer{port: port, admin: admin, attempts: attempt}
+		}
+		// G-1: closing a failed startup client is best-effort; the startup failure remains the actionable error.
+		_ = admin.Close()
+		if !reaped {
+			// G-1: failed-attempt cleanup is best-effort because teardown cannot recover from a kill failure.
+			_ = cmd.Process.Kill()
+			<-done
+			reaped = true
+		}
+		if attempt == maxAttempts {
+			require.FailNow(t, "private redis-server did not start", "last ping error: %v", pingErr)
+		}
+	}
+	return nil
+}
+
+func TestPrivateRedisRetriesFirstBindCollision(t *testing.T) {
+	firstPort := 0
+	srv := ftStartRedisWithFirstBind(t, func(port int) func() error {
+		firstPort = port
+		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		require.NoError(t, err)
+		return listener.Close
+	})
+	assert.Equal(t, 2, srv.attempts)
+	assert.NotEqual(t, firstPort, srv.port)
+	require.NoError(t, srv.admin.Ping(context.Background()).Err())
 }
 
 func (s *ftServer) cfg(prefix string) *config.RedisConfig {

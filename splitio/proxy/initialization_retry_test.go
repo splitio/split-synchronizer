@@ -12,12 +12,15 @@ import (
 // startCompletionManager blocks its first Start after reporting Error. The second Start reports Ready.
 type startCompletionManager struct {
 	synchronizer.Manager
-	status        chan int
-	firstStatus   int
-	releaseFirst  chan struct{}
-	firstReturned chan struct{}
-	secondStarted chan struct{}
-	starts        atomic.Int64
+	status         chan int
+	firstStatus    int
+	releaseFirst   chan struct{}
+	firstReturned  chan struct{}
+	secondStarted  chan struct{}
+	releaseSecond  chan struct{}
+	secondReturned chan struct{}
+	thirdStarted   chan struct{}
+	starts         atomic.Int64
 }
 
 func (m *startCompletionManager) Start() {
@@ -28,9 +31,18 @@ func (m *startCompletionManager) Start() {
 		close(m.firstReturned)
 	case 2:
 		close(m.secondStarted)
+		if m.releaseSecond != nil {
+			m.status <- synchronizer.Error
+			<-m.releaseSecond
+			close(m.secondReturned)
+			return
+		}
 		m.status <- synchronizer.Ready
 	default:
-		m.status <- synchronizer.Error
+		if m.thirdStarted != nil {
+			close(m.thirdStarted)
+		}
+		m.status <- synchronizer.Ready
 	}
 }
 
@@ -93,6 +105,77 @@ func TestColdRetryJoinsPreviousManagerStart(t *testing.T) {
 		}
 		if got := manager.starts.Load(); got != 2 {
 			t.Errorf("Manager.Start calls = %d, want 2", got)
+		}
+	})
+}
+
+func TestWarmRetryJoinsPreviousManagerStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		releaseFirst := make(chan struct{})
+		close(releaseFirst)
+		manager := &startCompletionManager{
+			status:         make(chan int, 1),
+			firstStatus:    synchronizer.Error,
+			releaseFirst:   releaseFirst,
+			firstReturned:  make(chan struct{}),
+			secondStarted:  make(chan struct{}),
+			releaseSecond:  make(chan struct{}),
+			secondReturned: make(chan struct{}),
+			thirdStarted:   make(chan struct{}),
+		}
+		type startResult struct {
+			retry *initialSyncRetry
+			err   error
+		}
+		result := make(chan startResult, 1)
+		go func() {
+			retry, err := startBGSync(manager, manager.status, true, func() {})
+			result <- startResult{retry: retry, err: err}
+		}()
+
+		synctest.Wait()
+		var got startResult
+		select {
+		case got = <-result:
+		default:
+			t.Fatal("warm start did not return its background retry after the first Error")
+		}
+		if got.retry == nil || got.err != errRetrying {
+			t.Fatalf("warm start returned retry=%v err=%v, want the background retry", got.retry, got.err)
+		}
+		got.retry.Start()
+		synctest.Wait()
+		select {
+		case <-manager.secondStarted:
+		default:
+			t.Fatal("second Manager.Start did not begin")
+		}
+
+		// The second Start has reported Error but remains blocked. No backoff may launch a third Start yet.
+		time.Sleep(warmStartBackoffCap)
+		synctest.Wait()
+		select {
+		case <-manager.thirdStarted:
+			t.Error("third Manager.Start began before the second invocation returned")
+		default:
+		}
+
+		close(manager.releaseSecond)
+		synctest.Wait()
+		select {
+		case <-manager.secondReturned:
+		default:
+			t.Fatal("second Manager.Start did not return after it was released")
+		}
+		time.Sleep(warmStartBackoffCap)
+		synctest.Wait()
+		select {
+		case <-manager.thirdStarted:
+		default:
+			t.Fatal("third Manager.Start did not begin after the second invocation returned")
+		}
+		if starts := manager.starts.Load(); starts != 3 {
+			t.Errorf("Manager.Start calls = %d, want 3", starts)
 		}
 	})
 }

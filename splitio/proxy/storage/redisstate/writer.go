@@ -48,6 +48,8 @@ const (
 
 	// noCursor is the cursor argument that makes a script leave the stored cursor untouched
 	noCursor = int64(-1)
+	// expectedCursorFromEnd locates the expected cursor before owner and token in write-script arguments.
+	expectedCursorFromEnd = 3
 )
 
 var (
@@ -179,6 +181,26 @@ func errHead(msg string) string {
 	}
 	head, _, _ := strings.Cut(body, " ")
 	return head
+}
+
+// errorChainHasHead reports whether any individual error in a wrapping chain starts with the marker. It never searches
+// payload text, so a quoted entity or member cannot inject a structural refusal.
+func errorChainHasHead(err error, marker string) bool {
+	if err == nil {
+		return false
+	}
+	if errHead(err.Error()) == marker {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if errorChainHasHead(child, marker) {
+				return true
+			}
+		}
+		return false
+	}
+	return errorChainHasHead(errors.Unwrap(err), marker)
 }
 
 // Client is the subset of the go-toolkit prefixed Redis client used by the Writer
@@ -424,6 +446,10 @@ type Writer struct {
 	// While it is set and now is before probeAt, Redis calls are skipped. Both are guarded by mtx.
 	readOnlyMsg string
 	probeAt     time.Time
+
+	// purgeRepairPending is worker-owned. A purge-invalid refusal keeps health degraded through the repair resync and
+	// requires one immediate purge recheck after that resync before degradation can clear.
+	purgeRepairPending bool
 
 	// tick is the maintenance tick the worker reads in next(). Nil means run creates a ticker; a test sets a channel before Start.
 	tick <-chan time.Time
@@ -1098,7 +1124,7 @@ func (w *Writer) enqueue(c *change) {
 			outcome = "no resync is scheduled because no source is configured"
 		}
 		overflowMsg = fmt.Sprintf("redis state: more than %d changes pending, %d queued changes dropped and %s", w.opts.MaxPendingChanges, dropped, outcome)
-		w.markDegradedLocked(fmt.Sprintf("more than %d changes pending, %d queued changes dropped", w.opts.MaxPendingChanges, dropped), "unknown")
+		w.markDegradedLocked(fmt.Sprintf("more than %d changes pending, %d queued changes dropped", w.opts.MaxPendingChanges, dropped), errorClassUnknown)
 	}
 	if target := w.groupIdx[groupOf(c)]; target != nil {
 		w.mergeLocked(target, c)
@@ -1383,7 +1409,7 @@ func (w *Writer) scheduleResyncLocked() {
 // skipped and never schedules another pass, so a bad entity cannot loop.
 func (w *Writer) scheduleRefusedResync() {
 	w.mtx.Lock()
-	if w.canResync && !w.mismatch && !w.dead && !w.fenced {
+	if w.canResync && !w.mismatch && !w.dead && !w.fenced && w.slowResyncAt.IsZero() {
 		w.stats.Resyncs++
 		w.scheduleResyncLocked()
 	}
@@ -1509,6 +1535,13 @@ func (w *Writer) run(source Source) {
 				// the purge logs its own outcome; a Stop cut is left to the next purge or start and a mismatch is already recorded
 				_ = w.startupPurge()
 				w.purgeAt = w.now().Add(purgeInterval)
+			} else if w.purgeRepairPending && err == nil {
+				// A purge-invalid repair is not complete until the orphan that Source cannot rebuild is checked again.
+				_ = w.startupPurge()
+				w.purgeAt = w.now().Add(purgeInterval)
+				if !w.purgeRepairPending {
+					w.clearPurgeRepairDegraded()
+				}
 			}
 		} else {
 			refused, err := w.write(j.change)
@@ -1550,7 +1583,7 @@ func (w *Writer) recoverWorker() {
 	w.mtx.Lock()
 	w.stats.Healthy = false
 	w.stats.LastError = fmt.Sprintf("redis state writer stopped after a panic (%T)", r)
-	w.stats.ErrorClass = "unknown"
+	w.stats.ErrorClass = errorClassUnknown
 	w.dead = true
 	dropped := len(w.queue)
 	if w.inflight != nil {
@@ -1561,7 +1594,7 @@ func (w *Writer) recoverWorker() {
 	w.inflight = nil
 	w.needResync = false
 	w.resyncSince = time.Time{}
-	w.markDegradedLocked(w.stats.LastError, "unknown")
+	w.markDegradedLocked(w.stats.LastError, errorClassUnknown)
 	w.mtx.Unlock()
 	w.logger.Error(fmt.Sprintf("redis state: writer worker panicked, the mirror stops and the proxy keeps running: %T\n%s", r, debug.Stack()))
 }
@@ -1593,6 +1626,15 @@ func (w *Writer) next() (job, bool) {
 				return job{purge: true}, true
 			}
 			if len(w.queue) > 0 {
+				// A nonempty queue must not starve a pending maintenance tick. onTick may request a resync, so loop back
+				// through the existing resync-first priority instead of taking the queued change now.
+				select {
+				case <-w.tick:
+					w.mtx.Unlock()
+					w.onTick()
+					continue
+				default:
+				}
 				c := w.queue[0]
 				w.queue[0] = nil
 				w.queue = w.queue[1:]
@@ -1784,14 +1826,15 @@ func (w *Writer) recordSuccess() {
 }
 
 // recordLostWrite marks an acknowledged-write rollback visible until a clean resync repairs the group.
-func (w *Writer) recordLostWrite(last error) {
+func (w *Writer) recordLostWrite(what string, last error) {
 	w.mtx.Lock()
 	w.stats.Healthy = false
+	w.stats.FailedRounds++
 	w.stats.LastError = last.Error()
-	w.stats.ErrorClass = "unknown"
-	w.markDegradedLocked("an acknowledged write was rolled back: "+last.Error(), "unknown")
+	w.stats.ErrorClass = errorClassUnknown
+	w.markDegradedLocked(what+" was refused after an acknowledged write was rolled back: "+last.Error(), errorClassUnknown)
 	w.mtx.Unlock()
-	w.logger.Warning(fmt.Sprintf("redis state: Redis lost an acknowledged cursor, the write was refused and the group is frozen until the next resync: %s", last))
+	w.logger.Warning(fmt.Sprintf("redis state: %s was refused because Redis lost an acknowledged cursor; the group is frozen until the next resync: %s", what, last))
 }
 
 // recordDrop reports a change dropped after its transient tries ran out: one Error line, unhealthy until a write succeeds
@@ -1805,6 +1848,17 @@ func (w *Writer) recordDrop(what string, attempts int, last error) {
 	w.markDegradedLocked(fmt.Sprintf("%s dropped: %s", what, last.Error()), class)
 	w.mtx.Unlock()
 	w.logger.Error(fmt.Sprintf("redis state: %s dropped after %d attempts, Redis is behind the source until the next resync: %s", what, attempts, last.Error()))
+}
+
+// recordPurgeCountInvalid marks deterministic local corruption visible without counting a transient failed round.
+// The caller logs the sanitized error and requests repair through errDropped.
+func (w *Writer) recordPurgeCountInvalid(last error) {
+	w.mtx.Lock()
+	w.stats.Healthy = false
+	w.stats.LastError = last.Error()
+	w.stats.ErrorClass = errorClassUnknown
+	w.markDegradedLocked(last.Error(), errorClassUnknown)
+	w.mtx.Unlock()
 }
 
 // recordRefused marks the writer unhealthy after a permanent rejection. It logs nothing: the caller logs the skipped entity.
@@ -1854,7 +1908,7 @@ func (w *Writer) retry(what string, op func() error) error {
 			// no retry can fix a wrong endpoint: the change is dropped and the slow probe decides when to try again
 			return w.enterReadOnly(what, err)
 		case errLostWrite:
-			w.recordLostWrite(err)
+			w.recordLostWrite(what, err)
 			return fmt.Errorf("%w: %w", errDropped, err)
 		case errPermanent:
 			w.recordRefused(err)
@@ -1963,6 +2017,10 @@ func (w *Writer) newEntity(name string, cn int64, removed bool, dto interface{})
 // buildEntityArgs returns the leading ARGV of FlagScript and RuleBasedSegmentScript: fingerprint, retentionMs,
 // cursor field, cursor, count, then name, cn, removed (0|1), json for every entity. The send path appends expected,
 // owner and token. The script tests run these args against the scripts, so positions here and in script.go change together.
+func (w *Writer) writeArgs(args []interface{}, expected int64) []interface{} {
+	return append(args, expected, w.opts.Owner, w.opts.Token)
+}
+
 func buildEntityArgs(fingerprint string, retentionMs int64, cursorField string, cursor int64, ents []entity) []interface{} {
 	args := make([]interface{}, 0, 5+4*len(ents))
 	args = append(args, fingerprint, retentionMs, cursorField, cursor, len(ents))
@@ -2164,11 +2222,13 @@ func (g *groupFreeze) dropped() {
 	g.freezeWhole()
 }
 
-// written records a successful send: its entities are clean, and a real cursor becomes the last written one
-func (g *groupFreeze) written(part []entity, cur int64) {
+// written records a successful send: its entities are clean, and the next expectation never drops below the cursor
+// Redis validated for this call. A lower live cursor is valid because the script leaves a higher stored cursor untouched.
+func (g *groupFreeze) written(part []entity, cur, expected int64) {
 	for _, e := range part {
 		delete(g.names, e.name)
 	}
+	cur = max(cur, expected)
 	if cur != noCursor {
 		g.last, g.hasLast = cur, true
 	}
@@ -2195,7 +2255,7 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 		if g.hasLast && !w.resyncPass {
 			expected = g.last
 		}
-		args := append(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), expected, w.opts.Owner, w.opts.Token)
+		args := w.writeArgs(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), expected)
 		if err := w.eval(what, script, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
@@ -2205,7 +2265,7 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 			}
 			return err
 		}
-		g.written(part, cur)
+		g.written(part, cur, expected)
 		return nil
 	}
 	// skipEntity counts one refused entity; the chunk logs one line for all of its entities
@@ -2321,8 +2381,8 @@ func (w *Writer) writeSegment(name string, adds, rems []segmentKey, cursor int64
 		if g.hasLast && !w.resyncPass {
 			expected = g.last
 		}
-		args := append(buildSegmentArgs(w.fingerprint, w.opts.Retention.Milliseconds(), name, field, cur, a, r), expected, w.opts.Owner, w.opts.Token)
-		if err := w.eval("segment write", SegmentScript, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
+		args := w.writeArgs(buildSegmentArgs(w.fingerprint, w.opts.Retention.Milliseconds(), name, field, cur, a, r), expected)
+		if err := w.eval(fmt.Sprintf("segment %q write", name), SegmentScript, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
 				if ErrorHasMarker(err, LostWriteMarker) {
@@ -2331,7 +2391,7 @@ func (w *Writer) writeSegment(name string, adds, rems []segmentKey, cursor int64
 			}
 			return err
 		}
-		g.written(nil, cur)
+		g.written(nil, cur, expected)
 		return nil
 	}
 	// skipKey counts one refused key; the chunk logs one line for all of its keys
