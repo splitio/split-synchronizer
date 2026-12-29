@@ -95,6 +95,11 @@ func redisClusterRequested(cfg *pconf.Main) bool {
 	return conn.ClusterMode && !conn.SentinelReplication
 }
 
+func applyOuterPreAuthConfig(options *Options, server *pconf.Server) {
+	options.OuterPreAuthMaxConnections = int(server.MaxConnections)
+	options.OuterPreAuthWriteTimeout = time.Duration(server.WriteTimeoutMs) * time.Millisecond
+}
+
 func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	return startWithContext(context.Background(), logger, cfg)
 }
@@ -542,6 +547,7 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 		ProxyLargeSegmentStorage:    largeSegmentStorage,
 		SpecVersion:                 cfg.FlagSpecVersion,
 	}
+	applyOuterPreAuthConfig(proxyOptions, &cfg.Server)
 
 	if ilcfg := cfg.Integrations.ImpressionListener; ilcfg.Endpoint != "" {
 		var err error

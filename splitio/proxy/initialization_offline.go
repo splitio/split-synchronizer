@@ -276,7 +276,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		return common.NewInitError(fmt.Errorf("error setting up proxy TLS config: %w", err), common.ExitTLSError)
 	}
 
-	proxyAPI := New(&Options{
+	proxyOptions := &Options{
 		Logger:                      logger,
 		Host:                        cfg.Server.Host,
 		Port:                        int(cfg.Server.Port),
@@ -303,7 +303,9 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		Offline:                     true,
 		Overrides:                   flagOverrides,
 		OverridesStamp:              overridesStamp,
-	})
+	}
+	applyOuterPreAuthConfig(proxyOptions, &cfg.Server)
+	proxyAPI := New(proxyOptions)
 	go proxyAPI.Start()
 
 	rtm.RegisterShutdownHandler()

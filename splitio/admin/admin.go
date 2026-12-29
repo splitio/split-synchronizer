@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/splitio/go-toolkit/v5/logging"
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
@@ -131,9 +132,11 @@ func NewServer(options *Options) (*AdminServer, error) {
 
 	return &AdminServer{
 		server: &http.Server{
-			Addr:      fmt.Sprintf("%s:%d", options.Host, options.Port),
-			Handler:   router,
-			TLSConfig: options.TLS,
+			Addr:              fmt.Sprintf("%s:%d", options.Host, options.Port),
+			Handler:           router,
+			TLSConfig:         options.TLS,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		},
 	}, nil
 }

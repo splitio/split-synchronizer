@@ -3,7 +3,12 @@ package proxy
 import (
 	"crypto/tls"
 	"fmt"
+	stdlog "log"
+	"net"
 	"net/http"
+	"runtime/debug"
+	"sync"
+	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
@@ -24,6 +29,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const (
+	outerPreAuthReadHeaderTimeout    = 10 * time.Second
+	outerPreAuthReadTimeout          = 30 * time.Second
+	outerPreAuthWriteTimeout         = 30 * time.Second
+	outerPreAuthIdleTimeout          = 60 * time.Second
+	outerPreAuthMaxHeaderBytes       = 1 << 20
+	outerPreAuthMaxConnections       = 1024
+	outerPreAuthRejectionLogInterval = time.Second
+	outerPreAuthLoggerJoinTimeout    = time.Second
+)
+
 // Options struct to set options for Proxy mode.
 type Options struct {
 	// Logger to propagate everywhere
@@ -34,6 +50,12 @@ type Options struct {
 
 	// HTTP port to use for the server
 	Port int
+
+	// OuterPreAuthMaxConnections overrides the outer connection bound when positive.
+	OuterPreAuthMaxConnections int
+
+	// OuterPreAuthWriteTimeout overrides the outer response write timeout when positive.
+	OuterPreAuthWriteTimeout time.Duration
 
 	// APIKeys used for authenticating proxy requests
 	APIKeys []string
@@ -106,6 +128,8 @@ type Options struct {
 // API bundles all components required to answer API calls from Split sdks
 type API struct {
 	server              *http.Server
+	maxConnections      int
+	logger              logging.LoggerInterface
 	sdkConroller        *controllers.SdkServerController
 	eventsConroller     *controllers.EventsServerController
 	telemetryController *controllers.TelemetryServerController
@@ -113,10 +137,238 @@ type API struct {
 
 // Start the Proxy service endpoints
 func (s *API) Start() error {
-	if s.server.TLSConfig != nil {
-		return s.server.ListenAndServeTLS("", "") // cert & key set in TLSConfig option
+	listener, err := net.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return err
 	}
-	return s.server.ListenAndServe()
+	defer func() {
+		_ = listener.Close() // Serve closes on normal return; this also covers TLS setup errors.
+	}()
+	return s.serve(listener)
+}
+
+func (s *API) serve(listener net.Listener) error {
+	bounded := newConnectionBoundListener(listener, s.maxConnections, s.logger)
+	defer func() {
+		_ = bounded.Close() // Preserve the Serve result; Close also joins the rejection logger.
+	}()
+	if s.server.TLSConfig != nil {
+		return s.server.ServeTLS(bounded, "", "") // cert & key set in TLSConfig option
+	}
+	return s.server.Serve(bounded)
+}
+
+type outerPreAuthAcceptError struct {
+	err error
+}
+
+func (e *outerPreAuthAcceptError) Error() string {
+	return e.err.Error()
+}
+
+func (e *outerPreAuthAcceptError) Unwrap() error {
+	return e.err
+}
+
+func (e *outerPreAuthAcceptError) Timeout() bool {
+	return false
+}
+
+func (e *outerPreAuthAcceptError) Temporary() bool {
+	return true
+}
+
+// connectionBoundListener bounds admitted connections and owns one rejection-logging goroutine.
+// Close prevents new log records, closes the underlying listener, and joins that goroutine within a bounded wait.
+type connectionBoundListener struct {
+	net.Listener
+	slots  chan struct{}
+	logger logging.LoggerInterface
+
+	// rejectionMu guards the monotonic rejection markers and closed together.
+	rejectionMu         sync.Mutex
+	rejections          uint64
+	recoveredRejections uint64
+	closed              bool
+
+	rejectionLogWake chan struct{}
+	rejectionLogStop chan struct{}
+	rejectionLogDone chan struct{}
+	closeOnce        sync.Once
+	closeErr         error
+}
+
+func newConnectionBoundListener(listener net.Listener, maxConnections int, logger logging.LoggerInterface) *connectionBoundListener {
+	bounded := &connectionBoundListener{
+		Listener: listener,
+		slots:    make(chan struct{}, maxConnections),
+		logger:   logger,
+	}
+	if logger != nil {
+		bounded.rejectionLogWake = make(chan struct{}, 1)
+		bounded.rejectionLogStop = make(chan struct{})
+		bounded.rejectionLogDone = make(chan struct{})
+		go bounded.logRejections()
+	}
+	return bounded
+}
+
+func (l *connectionBoundListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			l.recordRejectionRecovery()
+			return &connectionBoundConn{Conn: conn, slots: l.slots}, nil
+		default:
+			closeErr := conn.Close()
+			l.recordRejection()
+			if closeErr != nil {
+				return nil, &outerPreAuthAcceptError{err: fmt.Errorf("closing excess connection: %w", closeErr)}
+			}
+		}
+	}
+}
+
+func (l *connectionBoundListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.rejectionMu.Lock()
+		l.closed = true
+		l.rejectionMu.Unlock()
+		l.closeErr = l.Listener.Close()
+		if l.logger != nil {
+			close(l.rejectionLogStop)
+			select {
+			case <-l.rejectionLogDone:
+			case <-time.After(outerPreAuthLoggerJoinTimeout):
+				stdlog.Printf("outer pre-auth rejection logger did not stop within %s; pending warnings abandoned", outerPreAuthLoggerJoinTimeout)
+			}
+		}
+	})
+	return l.closeErr
+}
+
+func (l *connectionBoundListener) recordRejection() {
+	if l.logger == nil {
+		return
+	}
+	l.rejectionMu.Lock()
+	if !l.closed {
+		l.rejections++
+	}
+	l.rejectionMu.Unlock()
+	l.signalRejectionLogger()
+}
+
+func (l *connectionBoundListener) recordRejectionRecovery() {
+	if l.logger == nil {
+		return
+	}
+	l.rejectionMu.Lock()
+	if !l.closed && l.rejections > l.recoveredRejections {
+		l.recoveredRejections = l.rejections
+	}
+	l.rejectionMu.Unlock()
+	l.signalRejectionLogger()
+}
+
+func (l *connectionBoundListener) signalRejectionLogger() {
+	if l.logger == nil {
+		return
+	}
+	select {
+	case l.rejectionLogWake <- struct{}{}:
+	default:
+	}
+}
+
+type outerPreAuthRejectionLogState struct {
+	burstStart       uint64
+	loggedRejections uint64
+	lastWarning      time.Time
+}
+
+func (l *connectionBoundListener) logRejections() {
+	defer close(l.rejectionLogDone)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			stdlog.Printf("outer pre-auth rejection logger stopped after panic: %v\n%s", recovered, debug.Stack())
+		}
+	}()
+	ticker := time.NewTicker(outerPreAuthRejectionLogInterval)
+	defer ticker.Stop()
+	state := outerPreAuthRejectionLogState{}
+	for {
+		select {
+		case <-l.rejectionLogWake:
+			l.flushRejectionWarnings(&state, false)
+		case <-ticker.C:
+			l.flushRejectionWarnings(&state, false)
+		case <-l.rejectionLogStop:
+			l.flushRejectionWarnings(&state, true)
+			return
+		}
+	}
+}
+
+func (l *connectionBoundListener) flushRejectionWarnings(state *outerPreAuthRejectionLogState, final bool) {
+	for {
+		l.rejectionMu.Lock()
+		rejections := l.rejections
+		recoveredRejections := l.recoveredRejections
+		l.rejectionMu.Unlock()
+
+		if recoveredRejections > state.burstStart {
+			if recoveredRejections > state.loggedRejections {
+				l.logger.Warning(outerPreAuthRejectionWarning(outerPreAuthRejectionTail(state, recoveredRejections)))
+				state.loggedRejections = recoveredRejections
+			}
+			state.burstStart = recoveredRejections
+			state.lastWarning = time.Time{}
+			continue
+		}
+
+		if rejections == state.loggedRejections {
+			return
+		}
+		now := time.Now()
+		if !final && state.loggedRejections > state.burstStart && now.Sub(state.lastWarning) < outerPreAuthRejectionLogInterval {
+			return
+		}
+		l.logger.Warning(outerPreAuthRejectionWarning(outerPreAuthRejectionTail(state, rejections)))
+		state.loggedRejections = rejections
+		state.lastWarning = now
+	}
+}
+
+func outerPreAuthRejectionTail(state *outerPreAuthRejectionLogState, rejections uint64) uint64 {
+	if state.loggedRejections > state.burstStart {
+		return rejections - state.loggedRejections
+	}
+	return rejections - state.burstStart - 1
+}
+
+func outerPreAuthRejectionWarning(suppressed uint64) string {
+	message := "outer pre-auth connection limit reached; rejecting excess connection"
+	if suppressed > 0 {
+		message = fmt.Sprintf("%s; suppressed=%d", message, suppressed)
+	}
+	return message
+}
+
+type connectionBoundConn struct {
+	net.Conn
+	slots chan struct{}
+	once  sync.Once
+}
+
+func (c *connectionBoundConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.slots })
+	return err
 }
 
 // New instantiates a new Server
@@ -164,12 +416,28 @@ func New(options *Options) *API {
 	eventsController.Register(regular, beacon)
 	telemetryController.Register(regular, beacon)
 
+	maxConnections := options.OuterPreAuthMaxConnections
+	if maxConnections <= 0 {
+		maxConnections = outerPreAuthMaxConnections
+	}
+	writeTimeout := options.OuterPreAuthWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = outerPreAuthWriteTimeout
+	}
+
 	return &API{
 		server: &http.Server{
-			Addr:      fmt.Sprintf("0.0.0.0:%d", options.Port),
-			Handler:   router,
-			TLSConfig: options.TLSConfig,
+			Addr:              fmt.Sprintf("0.0.0.0:%d", options.Port),
+			Handler:           router,
+			TLSConfig:         options.TLSConfig,
+			ReadHeaderTimeout: outerPreAuthReadHeaderTimeout,
+			ReadTimeout:       outerPreAuthReadTimeout,
+			WriteTimeout:      writeTimeout,
+			IdleTimeout:       outerPreAuthIdleTimeout,
+			MaxHeaderBytes:    outerPreAuthMaxHeaderBytes,
 		},
+		maxConnections:      maxConnections,
+		logger:              options.Logger,
 		sdkConroller:        sdkController,
 		eventsConroller:     eventsController,
 		telemetryController: telemetryController,
