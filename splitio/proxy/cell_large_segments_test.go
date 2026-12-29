@@ -86,7 +86,7 @@ func cellLargeSegmentEntityForTest(t *testing.T, name string, cn int64, online b
 	definition := dtos.LargeSegmentRFDResponseDTO{
 		Name: name, NotificationType: "LS_EMPTY", SpecVersion: "1.0", ChangeNumber: cn,
 	}
-	if online {
+	if online || len(keys) > 0 {
 		definition.NotificationType = "LS_NEW_DEFINITION"
 		definition.RFD = &dtos.RFD{
 			Data:   dtos.Data{Format: 1, TotalKeys: int64(len(keys)), FileSize: 64},
