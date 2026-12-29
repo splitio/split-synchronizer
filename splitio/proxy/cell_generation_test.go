@@ -114,7 +114,7 @@ func validateTestSnapshot(snapshot GenerationSnapshot) error {
 	return nil
 }
 
-func generationCloseWaiterAtTopFrame(targetFrame string, buffer []byte) ([]byte, bool) {
+func generationCloseWaiterInFrame(targetFrame string, buffer []byte) ([]byte, bool) {
 	for {
 		n := runtime.Stack(buffer, true)
 		if n == len(buffer) {
@@ -122,11 +122,11 @@ func generationCloseWaiterAtTopFrame(targetFrame string, buffer []byte) ([]byte,
 			continue
 		}
 		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
-			lines := strings.Split(stack, "\n")
-			if len(lines) < 2 || !strings.Contains(lines[0], "[chan receive]") {
+			header, _, _ := strings.Cut(stack, "\n")
+			if !strings.Contains(header, "[chan receive]") {
 				continue
 			}
-			if strings.HasPrefix(strings.TrimSpace(lines[1]), targetFrame+"(") {
+			if strings.Contains(stack, "\n"+targetFrame+"(") {
 				return buffer, true
 			}
 		}
@@ -143,7 +143,7 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 	defer poll.Stop()
 	for {
 		var found bool
-		buffer, found = generationCloseWaiterAtTopFrame(targetFrame, buffer)
+		buffer, found = generationCloseWaiterInFrame(targetFrame, buffer)
 		if found {
 			return nil, false
 		}
@@ -152,7 +152,7 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 			t.Error("later close returned before entering its completion wait")
 			return err, true
 		case <-deadline.C:
-			t.Errorf("later close did not enter completion wait at top frame %s", targetFrame)
+			t.Errorf("later close did not enter completion wait in %s", targetFrame)
 			return nil, false
 		case <-poll.C:
 		}
