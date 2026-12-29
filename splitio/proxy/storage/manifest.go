@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -17,13 +18,17 @@ const (
 	maxGenerationManifestBytes = 16 << 20
 )
 
-// ErrLargeSegmentsRebuildRequired reports a manifest or commit that carries large segment cursors. Large segments have
-// no durable representation, so a generation that serves them must be rebuilt rather than restored.
+// ErrLargeSegmentsRebuildRequired reports an incremental candidate commit that carries large segment cursors before
+// that commit path integrates the durable large-segment collection.
 var ErrLargeSegmentsRebuildRequired = errors.New("large segments require a rebuild and cannot be persisted")
 
 // ErrGenerationManifestMissing reports that the database holds no generation manifest at all, as opposed to one that
 // is present but corrupt, unsupported or incomplete.
 var ErrGenerationManifestMissing = errors.New("generation manifest is missing")
+
+// ErrGenerationManifestDivergence reports an incomplete state-comparison input or a complete generation whose identity,
+// cursors or history differ from the expected durable state.
+var ErrGenerationManifestDivergence = errors.New("generation manifest state diverges")
 
 var (
 	generationManifestBucket = []byte("generation_manifest")
@@ -82,11 +87,11 @@ func validateGenerationManifest(manifest GenerationManifest) error {
 	if manifest.HistoryFloor < -1 {
 		return fmt.Errorf("generation manifest history floor %d is invalid", manifest.HistoryFloor)
 	}
-	if len(manifest.Cursors.LargeSegments) != 0 {
-		return fmt.Errorf("%w: %d large segment cursors", ErrLargeSegmentsRebuildRequired, len(manifest.Cursors.LargeSegments))
-	}
 	cursors := []int64{manifest.Cursors.Splits, manifest.Cursors.RuleBasedSegments}
 	for _, cursor := range manifest.Cursors.Segments {
+		cursors = append(cursors, cursor)
+	}
+	for _, cursor := range manifest.Cursors.LargeSegments {
 		cursors = append(cursors, cursor)
 	}
 	for _, cursor := range cursors {
@@ -154,6 +159,31 @@ func ValidateGenerationManifestIdentity(manifest GenerationManifest, cellID, env
 	}
 	if !sameFlagSets(manifest.FlagSets, flagSets) {
 		return errors.New("generation manifest flag sets do not match")
+	}
+	return nil
+}
+
+// ValidateGenerationManifestState verifies complete cell/environment/generation identity, scoped cursors,
+// history, spec and completion. Flag-set order remains insignificant, matching ValidateGenerationManifestIdentity.
+func ValidateGenerationManifestState(manifest, expected GenerationManifest) error {
+	if !manifest.Complete || !expected.Complete {
+		return fmt.Errorf("%w: state comparison requires two complete manifests", ErrGenerationManifestDivergence)
+	}
+	matches := manifest.Schema == expected.Schema &&
+		manifest.CellID == expected.CellID &&
+		manifest.EnvironmentID == expected.EnvironmentID &&
+		manifest.EnvironmentHash == expected.EnvironmentHash &&
+		manifest.SpecVersion == expected.SpecVersion &&
+		sameFlagSets(manifest.FlagSets, expected.FlagSets) &&
+		manifest.Generation == expected.Generation &&
+		manifest.HistoryFloor == expected.HistoryFloor &&
+		manifest.Cursors.Splits == expected.Cursors.Splits &&
+		manifest.Cursors.RuleBasedSegments == expected.Cursors.RuleBasedSegments &&
+		maps.Equal(manifest.Cursors.Segments, expected.Cursors.Segments) &&
+		maps.Equal(manifest.Cursors.LargeSegments, expected.Cursors.LargeSegments) &&
+		manifest.Complete == expected.Complete
+	if !matches {
+		return ErrGenerationManifestDivergence
 	}
 	return nil
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 
 	commonsstorage "github.com/splitio/go-split-commons/v10/storage"
 	commonstorage "github.com/splitio/split-synchronizer/v5/splitio/common/storage"
@@ -18,8 +17,8 @@ import (
 )
 
 // GenerationCursors is the immutable cursor view associated with one complete storage generation.
-// Large segments have no Bolt representation in this PR. They are serving-only, so LargeSegments must stay empty in a
-// durable manifest and large segments are rebuilt after a restart instead of being restored from disk.
+// Large-segment cursors are durable manifest state; incremental candidate commits reject them until that path
+// integrates the durable large-segment collection.
 type GenerationCursors struct {
 	Splits            int64            `json:"splits"`
 	RuleBasedSegments int64            `json:"rule_based_segments"`
@@ -216,7 +215,7 @@ type candidateWriteObserver func(bucket, key string)
 func sameManifestState(left, right GenerationManifest) bool {
 	return left.Schema == right.Schema && left.CellID == right.CellID && left.EnvironmentID == right.EnvironmentID &&
 		left.EnvironmentHash == right.EnvironmentHash && left.SpecVersion == right.SpecVersion &&
-		slices.Equal(left.FlagSets, right.FlagSets) && left.HistoryFloor == right.HistoryFloor &&
+		sameFlagSets(left.FlagSets, right.FlagSets) && left.HistoryFloor == right.HistoryFloor &&
 		left.Cursors.Splits == right.Cursors.Splits &&
 		left.Cursors.RuleBasedSegments == right.Cursors.RuleBasedSegments &&
 		maps.Equal(left.Cursors.Segments, right.Cursors.Segments) &&
@@ -651,6 +650,9 @@ func (c *CandidatePersistence) Commit(ctx context.Context, exactBoltPath string)
 }
 
 func validateCandidateManifestCursors(tx *bolt.Tx, manifest GenerationManifest) error {
+	if len(manifest.Cursors.LargeSegments) != 0 {
+		return fmt.Errorf("%w: %d large segment cursors", ErrLargeSegmentsRebuildRequired, len(manifest.Cursors.LargeSegments))
+	}
 	return persistent.ValidateStoredCursors(
 		tx, manifest.Cursors.Splits, manifest.Cursors.RuleBasedSegments, manifest.Cursors.Segments,
 	)
