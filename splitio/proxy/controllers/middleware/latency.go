@@ -23,8 +23,20 @@ func (m *MetricsMiddleware) Track(ctx *gin.Context) {
 	before := time.Now()
 	ctx.Next()
 	endpoint, exists := ctx.Get(EndpointKey)
-	if asInt, ok := endpoint.(int); exists && ok {
-		m.tracker.RecordEndpointLatency(asInt, time.Now().Sub(before))
-		m.tracker.IncrEndpointStatus(asInt, ctx.Writer.Status())
+	asInt, ok := endpoint.(int)
+	if !exists || !ok {
+		return
 	}
+	latency := time.Since(before)
+	if cells, attributed := m.tracker.(storage.CellEndpointTelemetry); attributed {
+		reference := ResolvedCellReference(ctx)
+		if reference == "" {
+			return
+		}
+		cells.RecordCellEndpointLatency(reference, asInt, latency)
+		cells.IncrCellEndpointStatus(reference, asInt, ctx.Writer.Status())
+		return
+	}
+	m.tracker.RecordEndpointLatency(asInt, latency)
+	m.tracker.IncrEndpointStatus(asInt, ctx.Writer.Status())
 }

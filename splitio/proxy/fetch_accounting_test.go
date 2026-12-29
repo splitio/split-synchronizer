@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"runtime"
 	"testing"
 	"time"
 
@@ -15,10 +14,8 @@ import (
 func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 	t.Run("production FIFO admission grants bounded fair turns", func(t *testing.T) {
 		const (
-			capacity       = int64(2)
-			maxQueueProbes = 100
-			probeBudget    = 5 * time.Millisecond
-			turnBudget     = 5 * time.Second
+			capacity   = int64(2)
+			turnBudget = 5 * time.Second
 		)
 
 		admission, err := NewFetchAdmission(conf.ResourceConfig{FetchPermits: capacity, MaxJitterMs: 0})
@@ -65,28 +62,13 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			results <- cellResult{cell: cell}
 		}
 
-		proveQueued := func(cell string) {
-			t.Helper()
-			for attempt := 1; attempt <= maxQueueProbes; attempt++ {
-				probeCtx, cancelProbe := context.WithTimeout(ctx, probeBudget)
-				releaseProbe, err := admission.Acquire(probeCtx, 1)
-				cancelProbe()
-				if err == nil {
-					releaseProbe()
-					runtime.Gosched()
-					continue
-				}
-				if errors.Is(err, context.DeadlineExceeded) {
-					return
-				}
-				t.Fatalf("queue probe for cell %s failed: %v", cell, err)
-			}
-			t.Fatalf("cell %s waiter was not queued after %d probes", cell, maxQueueProbes)
-		}
-
-		go runCell("A", 2)
+		cellAStarted := make(chan uint64, 1)
+		go func() {
+			cellAStarted <- captureTestGoroutineID()
+			runCell("A", 2)
+		}()
+		requireSelectBlockedGoroutine(t, cellAStarted, "cell A weighted acquisition", acquireFrame)
 		releaseFirst()
-		proveQueued("A")
 		// A is already queued. Observe B's own goroutine before releasing capacity.
 		cellBStarted := make(chan uint64, 1)
 		go func() {
