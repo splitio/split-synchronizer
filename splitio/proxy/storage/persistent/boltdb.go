@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	bolt "go.etcd.io/bbolt" // new fork maintained by etcd
@@ -104,6 +107,11 @@ func (b *BoltDBWrapper) Discard() error {
 		return errors.Join(closeErr, fmt.Errorf("error removing db file: %w", err))
 	}
 	return closeErr
+}
+
+// Sync flushes the open database file to disk.
+func (b *BoltDBWrapper) Sync() error {
+	return b.wrapped.Sync()
 }
 
 // Update executes a RW function within a transaction
@@ -297,6 +305,142 @@ func (c *BoltDBCollectionWrapper) loadMetadataInt64(field string) (int64, bool, 
 		return nil
 	})
 	return value, found, err
+}
+
+// ValidateStoredCursors checks that a transaction's durable cursors exactly match a generation manifest.
+func ValidateStoredCursors(tx *bolt.Tx, splits, ruleBased int64, segments map[string]int64) error {
+	for _, expected := range []struct {
+		collection string
+		cursor     int64
+	}{
+		{collection: splitChangesCollectionName, cursor: splits},
+		{collection: ruleBasedSegmentsChangesCollectionName, cursor: ruleBased},
+	} {
+		actual, err := effectiveCollectionCursor(tx, expected.collection)
+		if err != nil {
+			return err
+		}
+		if actual != expected.cursor {
+			return fmt.Errorf("%s cursor %d does not match manifest cursor %d", expected.collection, actual, expected.cursor)
+		}
+	}
+
+	storedSegments := make(map[string]int64)
+	bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+	if bucket != nil {
+		if err := bucket.ForEach(func(name, value []byte) error {
+			if value == nil {
+				return fmt.Errorf("nested segment bucket %q is not supported", name)
+			}
+			item, err := decodeSegmentItem(string(name), value)
+			if err != nil {
+				return err
+			}
+			if item.Name != string(name) {
+				return fmt.Errorf("segment record %q holds segment %q", name, item.Name)
+			}
+			storedSegments[string(name)] = item.effectiveCursor()
+			return nil
+		}); err != nil {
+			return fmt.Errorf("reading segment cursors: %w", err)
+		}
+	}
+	if len(storedSegments) != len(segments) {
+		return fmt.Errorf("stored segment cursor count %d does not match manifest count %d", len(storedSegments), len(segments))
+	}
+	for name, expected := range segments {
+		actual, ok := storedSegments[name]
+		if !ok || actual != expected {
+			return fmt.Errorf("segment %q cursor %d does not match manifest cursor %d", name, actual, expected)
+		}
+	}
+	return nil
+}
+
+// NoEntityCursor is the maxEntity value for a collection without entities, so a stored cursor such as -1 is kept.
+const NoEntityCursor = math.MinInt64
+
+// EffectiveCursor is the cursor a flag or rule-based segment snapshot resumes from. A persisted restore cap means the
+// stored cursor is authoritative; legacy snapshots without one advance to the newest entity. Publication, restore and
+// boot all use it so they cannot disagree.
+func EffectiveCursor(stored int64, hasRestoreCap bool, maxEntity int64) int64 {
+	if !hasRestoreCap && maxEntity > stored {
+		return maxEntity
+	}
+	return stored
+}
+
+func readMetadataInt64Tx(tx *bolt.Tx, collection, field string) (int64, bool, error) {
+	metadata := tx.Bucket([]byte(collection + cursorMetadataSuffix))
+	if metadata == nil {
+		return 0, false, nil
+	}
+	raw := metadata.Get([]byte(field))
+	if raw == nil {
+		return 0, false, nil
+	}
+	if len(raw) != 8 {
+		return 0, false, fmt.Errorf("invalid %s %s length %d", collection, field, len(raw))
+	}
+	var value int64
+	if _, err := binary.Decode(raw, binary.BigEndian, &value); err != nil {
+		return 0, false, fmt.Errorf("decoding %s %s: %w", collection, field, err)
+	}
+	return value, true, nil
+}
+
+// effectiveCollectionCursor applies EffectiveCursor to a flag or rule-based segment collection inside tx. Restore
+// skips undecodable entities, but publication must not certify them, so every record is decoded exactly as restore
+// does, even under a restore cap, and an unreadable one is reported by collection and key. An absent entity bucket
+// counts as an empty collection at the stored cursor; preload and boot resume from -1 for it, which only re-fetches.
+func effectiveCollectionCursor(tx *bolt.Tx, collection string) (int64, error) {
+	stored, _, err := readMetadataInt64Tx(tx, collection, changeNumberField)
+	if err != nil {
+		return 0, err
+	}
+	_, hasCap, err := readMetadataInt64Tx(tx, collection, servedTillCapField)
+	if err != nil {
+		return 0, err
+	}
+	maxEntity := int64(NoEntityCursor)
+	bucket := tx.Bucket([]byte(collection))
+	if bucket == nil {
+		return EffectiveCursor(stored, hasCap, maxEntity), nil
+	}
+	if err := bucket.ForEach(func(key, value []byte) error {
+		changeNumber, err := entityChangeNumber(collection, key, value)
+		if err != nil {
+			return err
+		}
+		if changeNumber > maxEntity {
+			maxEntity = changeNumber
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return EffectiveCursor(stored, hasCap, maxEntity), nil
+}
+
+// entityChangeNumber decodes one stored record of a flag or rule-based segment collection and returns its change
+// number. The error names the collection and key only, never the record content.
+func entityChangeNumber(collection string, key, value []byte) (int64, error) {
+	var item ChangesItem
+	if err := gob.NewDecoder(bytes.NewReader(value)).Decode(&item); err != nil {
+		return 0, fmt.Errorf("%s record %q is unreadable: %w", collection, key, err)
+	}
+	if collection == ruleBasedSegmentsChangesCollectionName {
+		var parsed dtos.RuleBasedSegmentDTO
+		if err := json.Unmarshal([]byte(item.JSON), &parsed); err != nil {
+			return 0, fmt.Errorf("%s record %q is unreadable: %w", collection, key, err)
+		}
+		return parsed.ChangeNumber, nil
+	}
+	var parsed dtos.SplitDTO
+	if err := json.Unmarshal([]byte(item.JSON), &parsed); err != nil {
+		return 0, fmt.Errorf("%s record %q is unreadable: %w", collection, key, err)
+	}
+	return parsed.ChangeNumber, nil
 }
 
 // saveRestoreCursor stores the committed cursor and its restore cap together.
@@ -583,7 +727,7 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 	if resolvedOptions.Timeout == 0 {
 		resolvedOptions.Timeout = defaultBoltOpenTimeout
 	}
-	resolvedOptions.NoSync = resolvedOptions.NoSync || temporary
+	resolvedOptions.NoSync = temporary
 
 	canonical, err := canonicalBoltPath(dbpath)
 	if err != nil {
