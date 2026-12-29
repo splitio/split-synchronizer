@@ -419,6 +419,24 @@ func (p *ProxySplitStorageImpl) setStartingPointLocked(cn int64) {
 	}
 }
 
+// makeHistory returns the injected history builder, or the production one when no hook is set.
+func (p *ProxySplitStorageImpl) makeHistory() optimized.HistoricChanges {
+	if p.newHistory != nil {
+		return p.newHistory()
+	}
+	return optimized.NewHistoricSplitChanges(splitHistoryCapacity)
+}
+
+// makeSnapshot builds the replacement snapshot through the injected hook, or the production constructor when no hook is set.
+func (p *ProxySplitStorageImpl) makeSnapshot(active, archived []dtos.SplitDTO, cn int64) *mutexmap.MMSplitStorage {
+	if p.buildSnapshot != nil {
+		return p.buildSnapshot(active, archived, cn)
+	}
+	replacement := mutexmap.NewMMSplitStorage(p.flagSets)
+	replacement.Update(active, archived, cn)
+	return replacement
+}
+
 // ReplaceAll replaces the snapshot, the history and the flag cursor with splits at changeNumber. Entities absent from
 // splits are removed. The Bolt replacement commits before local state is published, so a failed write leaves the
 // previous serving snapshot intact.
@@ -432,11 +450,7 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 		}
 	}()
 
-	newHistory := p.newHistory
-	if newHistory == nil {
-		newHistory = func() optimized.HistoricChanges { return optimized.NewHistoricSplitChanges(splitHistoryCapacity) }
-	}
-	history := newHistory()
+	history := p.makeHistory()
 	history.Update(splits, nil, changeNumber)
 	active := make([]dtos.SplitDTO, 0, len(splits))
 	archived := make([]dtos.SplitDTO, 0, len(splits))
@@ -447,15 +461,7 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 			archived = append(archived, split)
 		}
 	}
-	buildSnapshot := p.buildSnapshot
-	if buildSnapshot == nil {
-		buildSnapshot = func(active, archived []dtos.SplitDTO, cn int64) *mutexmap.MMSplitStorage {
-			replacement := mutexmap.NewMMSplitStorage(p.flagSets)
-			replacement.Update(active, archived, cn)
-			return replacement
-		}
-	}
-	replacement := buildSnapshot(active, archived, changeNumber)
+	replacement := p.makeSnapshot(active, archived, changeNumber)
 
 	if err := p.db.ReplaceAllWithError(splits, changeNumber); err != nil {
 		return err

@@ -170,9 +170,8 @@ func validateMultiEnvironment(config *Main) error {
 	if len(multi.Cells) == 0 {
 		return errors.New("multi-environment mode requires at least one cell")
 	}
-	cells := make(map[string]struct{}, len(multi.Cells))
-	upstreamKeys := make(map[string]struct{}, len(multi.Cells))
-	if err := validateCells(config, cells, upstreamKeys); err != nil {
+	cells, upstreamKeys, err := validateCells(config)
+	if err != nil {
 		return err
 	}
 	if err := validateCredentials(config, cells, upstreamKeys); err != nil {
@@ -181,96 +180,162 @@ func validateMultiEnvironment(config *Main) error {
 	return validateResources(config)
 }
 
-func validateCells(config *Main, cells, upstreamKeys map[string]struct{}) error {
+// cellSeen tracks the values that must be unique across cells.
+type cellSeen struct {
+	references     map[string]struct{}
+	environmentIDs map[string]struct{}
+	upstreamKeys   map[string]struct{}
+	paths          map[string]string
+}
+
+// validateCells validates each cell in order and returns the cell references and upstream API keys
+// that validateCredentials needs.
+func validateCells(config *Main) (cells, upstreamKeys map[string]struct{}, err error) {
 	multi := &config.MultiEnvironment
-	environmentIDs := make(map[string]struct{}, len(multi.Cells))
-	paths := make(map[string]string, 2*len(multi.Cells))
+	seen := &cellSeen{
+		references:     make(map[string]struct{}, len(multi.Cells)),
+		environmentIDs: make(map[string]struct{}, len(multi.Cells)),
+		upstreamKeys:   make(map[string]struct{}, len(multi.Cells)),
+		paths:          make(map[string]string, 2*len(multi.Cells)),
+	}
 	for i := range multi.Cells {
-		cell := &multi.Cells[i]
-		if len(cell.DownloadHosts) > maximumDownloadHosts {
-			return fmt.Errorf("multi-environment cell %d accepts at most %d download hosts", i, maximumDownloadHosts)
-		}
-		if strings.TrimSpace(cell.Reference) == "" {
-			return fmt.Errorf("multi-environment cell %d has an empty reference", i)
-		}
-		if cell.Reference != strings.TrimSpace(cell.Reference) {
-			return fmt.Errorf("multi-environment cell %d reference has ambiguous surrounding whitespace", i)
-		}
-		if !ValidCellReference(cell.Reference) {
-			return fmt.Errorf("multi-environment cell %d reference must match %s", i, cellReferencePattern.String())
-		}
-		if IsReservedCellReference(cell.Reference) {
-			return fmt.Errorf("multi-environment cell %d reference is reserved", i)
-		}
-		if _, exists := cells[cell.Reference]; exists {
-			return fmt.Errorf("multi-environment duplicate cell reference %q", cell.Reference)
-		}
-		cells[cell.Reference] = struct{}{}
-		if cell.Redis != nil {
-			return fmt.Errorf("multi-environment cell %q contains reserved per-cell Redis configuration", cell.Reference)
-		}
-		if cell.EnvironmentID != strings.TrimSpace(cell.EnvironmentID) {
-			return fmt.Errorf("multi-environment cell %q environment ID has ambiguous surrounding whitespace", cell.Reference)
-		}
-		if cell.EnvironmentID == "" {
-			return fmt.Errorf("multi-environment cell %q requires an environment ID", cell.Reference)
-		}
-		if _, exists := environmentIDs[cell.EnvironmentID]; exists {
-			return fmt.Errorf("multi-environment cell %q duplicates another cell's environment ID", cell.Reference)
-		}
-		environmentIDs[cell.EnvironmentID] = struct{}{}
-		if cell.FlagSpecVersion == "" {
-			if specs.Match(config.FlagSpecVersion) == nil {
-				return fmt.Errorf("multi-environment ROOT flagSpecVersion is invalid: %q", config.FlagSpecVersion)
-			}
-			cell.FlagSpecVersion = config.FlagSpecVersion
-		}
-		if specs.Match(cell.FlagSpecVersion) == nil {
-			return fmt.Errorf("multi-environment cell %q has unsupported flagSpecVersion", cell.Reference)
-		}
-		if cell.FlagSetsFilter == nil {
-			cell.FlagSetsFilter = append([]string(nil), config.FlagSetsFilter...)
-		}
-		if len(cell.FlagSetsFilter) > maximumFlagSetEntries {
-			return fmt.Errorf("multi-environment cell %q accepts at most %d flag-set entries", cell.Reference, maximumFlagSetEntries)
-		}
-		sanitizedSets, err := commonconf.ValidateFlagsets(cell.FlagSetsFilter)
-		if err != nil {
-			return fmt.Errorf("multi-environment cell %q has invalid flagSetsFilter", cell.Reference)
-		}
-		cell.FlagSetsFilter = sanitizedSets
-		if cell.UpstreamAPIKey == "" {
-			if !config.Offline || cell.SnapshotPath == "" {
-				return fmt.Errorf("multi-environment cell %q requires an upstream API key unless it is a fully configured offline snapshot cell with snapshotPath", cell.Reference)
-			}
-		} else {
-			if strings.EqualFold(cell.UpstreamAPIKey, placeholderUpstreamSDKKey) {
-				return fmt.Errorf("multi-environment cell %q has a placeholder upstream API key", cell.Reference)
-			}
-			if !validCredentialValue(cell.UpstreamAPIKey) {
-				return fmt.Errorf("multi-environment cell %q upstream API key contains whitespace or invisible characters", cell.Reference)
-			}
-			if _, exists := upstreamKeys[cell.UpstreamAPIKey]; exists {
-				return fmt.Errorf("multi-environment cell %q duplicates another cell's upstream API key", cell.Reference)
-			}
-			upstreamKeys[cell.UpstreamAPIKey] = struct{}{}
-		}
-		if cell.BoltPath == "" {
-			return fmt.Errorf("multi-environment cell %q requires a boltPath", cell.Reference)
-		}
-		if cell.BoltPath != strings.TrimSpace(cell.BoltPath) || cell.SnapshotPath != strings.TrimSpace(cell.SnapshotPath) {
-			return fmt.Errorf("multi-environment cell %q database path has ambiguous surrounding whitespace", cell.Reference)
-		}
-		if config.Offline && cell.SnapshotPath == "" {
-			return fmt.Errorf("multi-environment offline cell %q requires a snapshotPath", cell.Reference)
-		}
-		paths[cell.Reference+" bolt path"] = cell.BoltPath
-		if cell.SnapshotPath != "" {
-			paths[cell.Reference+" snapshot path"] = cell.SnapshotPath
+		if err := validateCell(config, i, &multi.Cells[i], seen); err != nil {
+			return nil, nil, err
 		}
 	}
-	if err := persistent.ValidateUniqueCellPaths(paths); err != nil {
-		return fmt.Errorf("multi-environment database paths: %w", err)
+	if err := persistent.ValidateUniqueCellPaths(seen.paths); err != nil {
+		return nil, nil, fmt.Errorf("multi-environment database paths: %w", err)
+	}
+	return seen.references, seen.upstreamKeys, nil
+}
+
+// validateCell validates one cell and fills in its defaults. Checks run in the order listed here.
+func validateCell(config *Main, i int, cell *CellConfig, seen *cellSeen) error {
+	if len(cell.DownloadHosts) > maximumDownloadHosts {
+		return fmt.Errorf("multi-environment cell %d accepts at most %d download hosts", i, maximumDownloadHosts)
+	}
+	if err := validateCellReference(i, cell, seen.references); err != nil {
+		return err
+	}
+	if cell.Redis != nil {
+		return fmt.Errorf("multi-environment cell %q contains reserved per-cell Redis configuration", cell.Reference)
+	}
+	if err := validateCellEnvironmentID(cell, seen.environmentIDs); err != nil {
+		return err
+	}
+	if err := validateCellFlagSpecVersion(config, cell); err != nil {
+		return err
+	}
+	if err := validateCellFlagSets(config, cell); err != nil {
+		return err
+	}
+	if err := validateCellUpstreamKey(config, cell, seen.upstreamKeys); err != nil {
+		return err
+	}
+	return validateCellPaths(config, cell, seen.paths)
+}
+
+// validateCellReference checks the cell reference shape and uniqueness, then records it in references.
+func validateCellReference(i int, cell *CellConfig, references map[string]struct{}) error {
+	if strings.TrimSpace(cell.Reference) == "" {
+		return fmt.Errorf("multi-environment cell %d has an empty reference", i)
+	}
+	if cell.Reference != strings.TrimSpace(cell.Reference) {
+		return fmt.Errorf("multi-environment cell %d reference has ambiguous surrounding whitespace", i)
+	}
+	if !ValidCellReference(cell.Reference) {
+		return fmt.Errorf("multi-environment cell %d reference must match %s", i, cellReferencePattern.String())
+	}
+	if IsReservedCellReference(cell.Reference) {
+		return fmt.Errorf("multi-environment cell %d reference is reserved", i)
+	}
+	if _, exists := references[cell.Reference]; exists {
+		return fmt.Errorf("multi-environment duplicate cell reference %q", cell.Reference)
+	}
+	references[cell.Reference] = struct{}{}
+	return nil
+}
+
+// validateCellEnvironmentID checks that the cell has a unique, trimmed environment ID.
+func validateCellEnvironmentID(cell *CellConfig, environmentIDs map[string]struct{}) error {
+	if cell.EnvironmentID != strings.TrimSpace(cell.EnvironmentID) {
+		return fmt.Errorf("multi-environment cell %q environment ID has ambiguous surrounding whitespace", cell.Reference)
+	}
+	if cell.EnvironmentID == "" {
+		return fmt.Errorf("multi-environment cell %q requires an environment ID", cell.Reference)
+	}
+	if _, exists := environmentIDs[cell.EnvironmentID]; exists {
+		return fmt.Errorf("multi-environment cell %q duplicates another cell's environment ID", cell.Reference)
+	}
+	environmentIDs[cell.EnvironmentID] = struct{}{}
+	return nil
+}
+
+// validateCellFlagSpecVersion defaults the cell flag spec version to the root one and checks it is supported.
+func validateCellFlagSpecVersion(config *Main, cell *CellConfig) error {
+	if cell.FlagSpecVersion == "" {
+		if specs.Match(config.FlagSpecVersion) == nil {
+			return fmt.Errorf("multi-environment ROOT flagSpecVersion is invalid: %q", config.FlagSpecVersion)
+		}
+		cell.FlagSpecVersion = config.FlagSpecVersion
+	}
+	if specs.Match(cell.FlagSpecVersion) == nil {
+		return fmt.Errorf("multi-environment cell %q has unsupported flagSpecVersion", cell.Reference)
+	}
+	return nil
+}
+
+// validateCellFlagSets defaults the cell flag sets to the root ones and replaces them with the sanitized list.
+func validateCellFlagSets(config *Main, cell *CellConfig) error {
+	if cell.FlagSetsFilter == nil {
+		cell.FlagSetsFilter = append([]string(nil), config.FlagSetsFilter...)
+	}
+	if len(cell.FlagSetsFilter) > maximumFlagSetEntries {
+		return fmt.Errorf("multi-environment cell %q accepts at most %d flag-set entries", cell.Reference, maximumFlagSetEntries)
+	}
+	sanitizedSets, err := commonconf.ValidateFlagsets(cell.FlagSetsFilter)
+	if err != nil {
+		return fmt.Errorf("multi-environment cell %q has invalid flagSetsFilter", cell.Reference)
+	}
+	cell.FlagSetsFilter = sanitizedSets
+	return nil
+}
+
+// validateCellUpstreamKey checks the cell upstream API key, if it has one, and records it in upstreamKeys.
+func validateCellUpstreamKey(config *Main, cell *CellConfig, upstreamKeys map[string]struct{}) error {
+	if cell.UpstreamAPIKey == "" {
+		if !config.Offline || cell.SnapshotPath == "" {
+			return fmt.Errorf("multi-environment cell %q requires an upstream API key unless it is a fully configured offline snapshot cell with snapshotPath", cell.Reference)
+		}
+		return nil
+	}
+	if strings.EqualFold(cell.UpstreamAPIKey, placeholderUpstreamSDKKey) {
+		return fmt.Errorf("multi-environment cell %q has a placeholder upstream API key", cell.Reference)
+	}
+	if !validCredentialValue(cell.UpstreamAPIKey) {
+		return fmt.Errorf("multi-environment cell %q upstream API key contains whitespace or invisible characters", cell.Reference)
+	}
+	if _, exists := upstreamKeys[cell.UpstreamAPIKey]; exists {
+		return fmt.Errorf("multi-environment cell %q duplicates another cell's upstream API key", cell.Reference)
+	}
+	upstreamKeys[cell.UpstreamAPIKey] = struct{}{}
+	return nil
+}
+
+// validateCellPaths checks the cell database paths and records them in paths for the cross-cell uniqueness check.
+func validateCellPaths(config *Main, cell *CellConfig, paths map[string]string) error {
+	if cell.BoltPath == "" {
+		return fmt.Errorf("multi-environment cell %q requires a boltPath", cell.Reference)
+	}
+	if cell.BoltPath != strings.TrimSpace(cell.BoltPath) || cell.SnapshotPath != strings.TrimSpace(cell.SnapshotPath) {
+		return fmt.Errorf("multi-environment cell %q database path has ambiguous surrounding whitespace", cell.Reference)
+	}
+	if config.Offline && cell.SnapshotPath == "" {
+		return fmt.Errorf("multi-environment offline cell %q requires a snapshotPath", cell.Reference)
+	}
+	paths[cell.Reference+" bolt path"] = cell.BoltPath
+	if cell.SnapshotPath != "" {
+		paths[cell.Reference+" snapshot path"] = cell.SnapshotPath
 	}
 	return nil
 }
@@ -290,55 +355,113 @@ func validateCredentials(config *Main, cells, upstreamKeys map[string]struct{}) 
 	}
 	for i := range multi.Credentials {
 		binding := &multi.Credentials[i]
-		if binding.Credential == "" {
-			return fmt.Errorf("multi-environment credential %d: credential is required", i)
-		}
-		if !ValidCredential(binding.Credential) {
-			return fmt.Errorf("multi-environment credential %d contains whitespace or invisible characters", i)
-		}
-		if strings.EqualFold(binding.Credential, placeholderUpstreamSDKKey) {
-			return fmt.Errorf("multi-environment credential %d is a placeholder", i)
-		}
-		if binding.Credential == config.Apikey {
-			return fmt.Errorf("multi-environment credential %d must not reuse the upstream API key", i)
-		}
-		for _, legacy := range config.Server.ClientApikeys {
-			if binding.Credential == legacy {
-				return fmt.Errorf("multi-environment credential %d must not reuse a legacy client API key", i)
-			}
-		}
-		if _, isUpstream := upstreamKeys[binding.Credential]; isUpstream {
-			return fmt.Errorf("multi-environment credential %d must not reuse an upstream API key", i)
-		}
-		if _, exists := credentials[binding.Credential]; exists {
-			return fmt.Errorf("multi-environment duplicate credential at binding %d", i)
+		if err := validateCredentialSecret(config, i, binding.Credential, upstreamKeys, credentials); err != nil {
+			return err
 		}
 		credentials[binding.Credential] = struct{}{}
-		if binding.CellReference == "" {
-			return fmt.Errorf("multi-environment credential %d: cell reference is required", i)
+		if err := validateCredentialCell(i, binding.CellReference, cells); err != nil {
+			return err
 		}
-		if _, exists := cells[binding.CellReference]; !exists {
-			return fmt.Errorf("multi-environment credential %d names an unknown cell reference", i)
-		}
-		if len(binding.Scopes) == 0 {
-			return fmt.Errorf("multi-environment credential %d requires at least one scope", i)
-		}
-		scopes := make(map[string]struct{}, len(binding.Scopes))
-		for _, scope := range binding.Scopes {
-			if _, exists := validScopes[scope]; !exists {
-				return fmt.Errorf("multi-environment credential %d has unknown scope", i)
-			}
-			if _, exists := scopes[scope]; exists {
-				return fmt.Errorf("multi-environment credential %d has duplicate scope %q", i, scope)
-			}
-			scopes[scope] = struct{}{}
+		if err := validateCredentialScopes(i, binding.Scopes, validScopes); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// validateCredentialSecret checks a downstream credential value against the upstream keys, legacy keys and other bindings.
+func validateCredentialSecret(config *Main, i int, credential string, upstreamKeys, credentials map[string]struct{}) error {
+	if credential == "" {
+		return fmt.Errorf("multi-environment credential %d: credential is required", i)
+	}
+	if !ValidCredential(credential) {
+		return fmt.Errorf("multi-environment credential %d contains whitespace or invisible characters", i)
+	}
+	if strings.EqualFold(credential, placeholderUpstreamSDKKey) {
+		return fmt.Errorf("multi-environment credential %d is a placeholder", i)
+	}
+	if credential == config.Apikey {
+		return fmt.Errorf("multi-environment credential %d must not reuse the upstream API key", i)
+	}
+	for _, legacy := range config.Server.ClientApikeys {
+		if credential == legacy {
+			return fmt.Errorf("multi-environment credential %d must not reuse a legacy client API key", i)
+		}
+	}
+	if _, isUpstream := upstreamKeys[credential]; isUpstream {
+		return fmt.Errorf("multi-environment credential %d must not reuse an upstream API key", i)
+	}
+	if _, exists := credentials[credential]; exists {
+		return fmt.Errorf("multi-environment duplicate credential at binding %d", i)
+	}
+	return nil
+}
+
+// validateCredentialCell checks that the binding names a known cell.
+func validateCredentialCell(i int, cellReference string, cells map[string]struct{}) error {
+	if cellReference == "" {
+		return fmt.Errorf("multi-environment credential %d: cell reference is required", i)
+	}
+	if _, exists := cells[cellReference]; !exists {
+		return fmt.Errorf("multi-environment credential %d names an unknown cell reference", i)
+	}
+	return nil
+}
+
+// validateCredentialScopes checks that the binding has at least one scope, and that every scope is known and unique.
+func validateCredentialScopes(i int, scopes []string, validScopes map[string]struct{}) error {
+	if len(scopes) == 0 {
+		return fmt.Errorf("multi-environment credential %d requires at least one scope", i)
+	}
+	seen := make(map[string]struct{}, len(scopes))
+	for _, scope := range scopes {
+		if _, exists := validScopes[scope]; !exists {
+			return fmt.Errorf("multi-environment credential %d has unknown scope", i)
+		}
+		if _, exists := seen[scope]; exists {
+			return fmt.Errorf("multi-environment credential %d has duplicate scope %q", i, scope)
+		}
+		seen[scope] = struct{}{}
+	}
+	return nil
+}
+
 func validateResources(config *Main) error {
+	if err := validateTimeouts(config); err != nil {
+		return err
+	}
 	multi := &config.MultiEnvironment
+	maxInt := int64(^uint(0) >> 1)
+	resources := &multi.Resources
+	if resources.FetchPermits <= 0 {
+		return errors.New("multi-environment resources.fetchPermits must be positive")
+	}
+	if resources.FetchPermits > maxInt {
+		return errors.New("multi-environment resources.fetchPermits exceeds the platform int range")
+	}
+	if err := validateBufferSizes(config); err != nil {
+		return err
+	}
+	if resources.MaxJitterMs < 0 {
+		return errors.New("multi-environment resources.maxJitterMs must not be negative")
+	}
+	if resources.MaxJitterMs > int64(math.MaxInt64)/int64(time.Millisecond) {
+		return errors.New("multi-environment resources.maxJitterMs exceeds the duration range")
+	}
+	if resources.MaxCellBytes <= 0 {
+		return errors.New("multi-environment resources.maxCellBytes must be positive")
+	}
+	if resources.MaxCellBytes > maximumByteSetting {
+		return errors.New("multi-environment resources.maxCellBytes must not exceed 1 TiB")
+	}
+	if resources.MaxCellBytes > maxInt {
+		return errors.New("multi-environment resources.maxCellBytes exceeds the platform int range")
+	}
+	return nil
+}
+
+// validateTimeouts checks the initialization and HTTP client timeouts.
+func validateTimeouts(config *Main) error {
 	maxInt := int64(^uint(0) >> 1)
 	if config.Initialization.TimeoutMs <= 0 {
 		return errors.New("initialization.timeoutMS must be positive")
@@ -352,13 +475,12 @@ func validateResources(config *Main) error {
 	if config.Sync.Advanced.HTTPTimeoutMs > int64(math.MaxInt64)/int64(time.Millisecond) || config.Sync.Advanced.HTTPTimeoutMs/1000 > maxInt {
 		return errors.New("sync.advanced.httpTimeoutMs exceeds the platform or duration range")
 	}
-	resources := &multi.Resources
-	if resources.FetchPermits <= 0 {
-		return errors.New("multi-environment resources.fetchPermits must be positive")
-	}
-	if resources.FetchPermits > maxInt {
-		return errors.New("multi-environment resources.fetchPermits exceeds the platform int range")
-	}
+	return nil
+}
+
+// validateBufferSizes checks the impression, event and telemetry buffers, and that their sum fits the platform int range.
+func validateBufferSizes(config *Main) error {
+	maxInt := int64(^uint(0) >> 1)
 	bufferTotal := int64(0)
 	for _, buffer := range []struct {
 		name  string
@@ -378,21 +500,6 @@ func validateResources(config *Main) error {
 			return errors.New("sync.advanced buffer sizes exceed the platform int range")
 		}
 		bufferTotal += buffer.value
-	}
-	if resources.MaxJitterMs < 0 {
-		return errors.New("multi-environment resources.maxJitterMs must not be negative")
-	}
-	if resources.MaxJitterMs > int64(math.MaxInt64)/int64(time.Millisecond) {
-		return errors.New("multi-environment resources.maxJitterMs exceeds the duration range")
-	}
-	if resources.MaxCellBytes <= 0 {
-		return errors.New("multi-environment resources.maxCellBytes must be positive")
-	}
-	if resources.MaxCellBytes > maximumByteSetting {
-		return errors.New("multi-environment resources.maxCellBytes must not exceed 1 TiB")
-	}
-	if resources.MaxCellBytes > maxInt {
-		return errors.New("multi-environment resources.maxCellBytes exceeds the platform int range")
 	}
 	return nil
 }
