@@ -100,7 +100,7 @@ func (c *SdkServerController) Memberships(ctx *gin.Context) {
 	key := ctx.Param("key")
 	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		scoped.logger.Error("error fetching segments for user (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
+		scoped.logger.Error("error fetching segments for user ", requestLogContext(ctx), ": ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -158,7 +158,7 @@ func (c *SdkServerController) SplitChanges(ctx *gin.Context) {
 
 	rules, upstream, err := scoped.fetchRulesSince(since, rbsince, sets)
 	if err != nil {
-		scoped.logger.Error("error fetching splitChanges payload (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
+		scoped.logger.Error("error fetching splitChanges payload ", requestLogContext(ctx), ": ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -207,12 +207,12 @@ func (c *SdkServerController) SegmentChanges(ctx *gin.Context) {
 	payload, err := scoped.proxySegmentStorage.ChangesSince(segmentName, since)
 	if err != nil {
 		if errors.Is(err, storage.ErrSegmentNotFound) {
-			scoped.logger.Error("the following segment was requested and is not present (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", segmentName)
+			scoped.logger.Error("the following segment was requested and is not present ", requestLogContext(ctx), ": ", segmentName)
 			ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 			return
 		}
 
-		scoped.logger.Error("error fetching segmentChanges payload (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
+		scoped.logger.Error("error fetching segmentChanges payload ", requestLogContext(ctx), ": ", err)
 		ctx.JSON(http.StatusInternalServerError, nil)
 		return
 	}
@@ -231,7 +231,7 @@ func (c *SdkServerController) MySegments(ctx *gin.Context) {
 	key := ctx.Param("key")
 	segmentList, err := scoped.proxySegmentStorage.SegmentsFor(key)
 	if err != nil {
-		scoped.logger.Error("error fetching segments for user (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
+		scoped.logger.Error("error fetching segments for user ", requestLogContext(ctx), ": ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
@@ -243,6 +243,11 @@ func (c *SdkServerController) MySegments(ctx *gin.Context) {
 
 	ctx.JSON(http.StatusOK, gin.H{"mySegments": mySegments})
 	ctx.Set(caching.SurrogateContextKey, caching.MakeSurrogateForMySegments(mySegments))
+}
+
+// requestLogContext identifies the registered route and resolved cell in error logs.
+func requestLogContext(ctx *gin.Context) string {
+	return fmt.Sprintf("(route %s, cell %s)", ctx.FullPath(), middleware.ResolvedCellReference(ctx))
 }
 
 func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets []string) (*dtos.RuleChangesDTO, bool, error) {
@@ -287,6 +292,8 @@ func (c *SdkServerController) fetchRulesSince(since int64, rbsince int64, sets [
 		}, false, nil
 	}
 
+	// A since older than the cached window goes to the cell upstream, also under a
+	// generation pin. The caller keeps that response out of the cache.
 	fetchOptions := service.MakeFlagRequestParams().WithSpecVersion(common.StringRef(c.specVersion)).WithChangeNumber(since).WithChangeNumberRB(rbsince).WithFlagSetsFilter(strings.Join(sets, ","))
 	ruleChanges, err := c.fetcher.Fetch(fetchOptions)
 	if err != nil {

@@ -148,7 +148,7 @@ func TestGenerationPinResponsesUseProductionBounds(t *testing.T) {
 			Body:       []byte("body"),
 			Successful: true,
 		}
-		for i := 0; i < 64; i++ {
+		for i := 0; i < generationResponseCacheEntries; i++ {
 			response.Key.Route = fmt.Sprintf("route-%02d", i)
 			if !pin.Responses().Put(response) {
 				t.Fatalf("production generation refused entry %d", i)
@@ -156,12 +156,12 @@ func TestGenerationPinResponsesUseProductionBounds(t *testing.T) {
 		}
 		response.Key.Route = "route-overflow"
 		if pin.Responses().Put(response) {
-			t.Fatal("production generation accepted entry 65")
+			t.Fatal("production generation accepted an entry past its cap")
 		}
 	})
 
 	t.Run("byte_cap", func(t *testing.T) {
-		const wantBytes = int64(1 << 20)
+		const wantBytes = generationResponseCacheBytes
 		pin := newPin(t)
 		response := caching.GenerationResponse{
 			Key:        caching.GenerationKey{GenerationIdentity: caching.GenerationIdentity{Cell: "cell-a", Generation: 1}, Route: "splitChanges"},

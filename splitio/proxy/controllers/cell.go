@@ -522,7 +522,7 @@ func serveGenerationError(ctx *gin.Context, err error, logger logging.LoggerInte
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
-	logger.Error("generation response failed (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
+	logger.Error("generation response failed ", requestLogContext(ctx), ": ", err)
 	ctx.AbortWithStatus(http.StatusInternalServerError)
 }
 
