@@ -124,6 +124,9 @@ func (e LargeSegmentEntity) validateNamesAndCursor(membershipName string, member
 	if e.RFDResponse.RFD != nil && e.RFDResponse.RFD.Data.TotalKeys != int64(len(e.Membership)) {
 		return errors.New("large segment RFD and membership key counts differ")
 	}
+	if e.RFDResponse.NotificationType == LargeSegmentEmpty && len(e.Membership) != 0 {
+		return errors.New("empty large segment must not carry members")
+	}
 	return nil
 }
 
@@ -285,11 +288,13 @@ func prepareLargeSegmentEntity(entity LargeSegmentEntity) (LargeSegmentEntity, [
 	return prepared, encoded, nil
 }
 
+type preparedLargeSegment struct {
+	entity  LargeSegmentEntity
+	encoded []byte
+}
+
 func prepareLargeSegmentEntities(entities []LargeSegmentEntity) ([]LargeSegmentEntity, [][]byte, error) {
-	pairs := make([]struct {
-		entity  LargeSegmentEntity
-		encoded []byte
-	}, len(entities))
+	pairs := make([]preparedLargeSegment, len(entities))
 	names := make(map[string]struct{}, len(entities))
 	for idx := range entities {
 		var err error
@@ -302,10 +307,7 @@ func prepareLargeSegmentEntities(entities []LargeSegmentEntity) ([]LargeSegmentE
 		}
 		names[pairs[idx].entity.Name()] = struct{}{}
 	}
-	slices.SortFunc(pairs, func(a, b struct {
-		entity  LargeSegmentEntity
-		encoded []byte
-	}) int {
+	slices.SortFunc(pairs, func(a, b preparedLargeSegment) int {
 		return strings.Compare(a.entity.Name(), b.entity.Name())
 	})
 	prepared := make([]LargeSegmentEntity, len(pairs))
@@ -740,6 +742,9 @@ func decodeLargeSegmentEntity(name string, encoded []byte) (LargeSegmentEntity, 
 	}
 	if err := entity.validate(); err != nil {
 		return LargeSegmentEntity{}, fmt.Errorf("validating large segment %q: %w", name, err)
+	}
+	if entity.Name() != name {
+		return LargeSegmentEntity{}, fmt.Errorf("validating large segment %q: stored under another segment's key", name)
 	}
 	return entity, nil
 }
