@@ -5028,7 +5028,7 @@ func TestSecondStartDoesNotProbeRedis(t *testing.T) {
 }
 
 // The tests below run against their own redis-server on a free port (never 6379): CLIENT PAUSE, ACL and wrong-typed keys
-// change server state. They skip when redis-server is not on PATH unless PURGE_OOM_TEST=1 requires it.
+// change server state. They skip locally when redis-server is not on PATH; CI and PURGE_OOM_TEST=1 require it.
 
 type ftServer struct {
 	port     int
@@ -5045,8 +5045,8 @@ func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	if err != nil {
-		if os.Getenv("PURGE_OOM_TEST") == "1" {
-			require.NoError(t, err, "redis-server is required by the isolated test runner")
+		if os.Getenv("PURGE_OOM_TEST") == "1" || os.Getenv("CI") != "" {
+			require.NoError(t, err, "redis-server is required in CI and by the isolated test runner")
 		}
 		t.Skip("redis-server is not on PATH; skipping private Redis tests")
 	}
@@ -5130,6 +5130,49 @@ func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *
 		}
 	}
 	return nil
+}
+
+func runTestWithEnv(t *testing.T, name string, env map[string]string) (string, error) {
+	t.Helper()
+	for key, value := range env {
+		t.Setenv(key, value)
+	}
+	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^"+name+"$")
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
+
+func TestPrivateRedisMissingBinaryPolicy(t *testing.T) {
+	if os.Getenv("SPLIT_TEST_PRIVATE_REDIS_MISSING_BINARY") == "1" {
+		ftStartRedis(t)
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		ci       string
+		isolated string
+		wantSkip bool
+	}{
+		{name: "local skip", wantSkip: true},
+		{name: "CI requires binary", ci: "1"},
+		{name: "isolated runner requires binary", isolated: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output, err := runTestWithEnv(t, "TestPrivateRedisMissingBinaryPolicy", map[string]string{
+				"SPLIT_TEST_PRIVATE_REDIS_MISSING_BINARY": "1",
+				"PATH":           "",
+				"CI":             tc.ci,
+				"PURGE_OOM_TEST": tc.isolated,
+			})
+			if tc.wantSkip {
+				require.NoError(t, err, output)
+				assert.Contains(t, output, "--- SKIP: TestPrivateRedisMissingBinaryPolicy")
+				return
+			}
+			require.Error(t, err, output)
+			assert.Contains(t, output, "redis-server is required")
+		})
+	}
 }
 
 func TestPrivateRedisRetriesFirstBindCollision(t *testing.T) {
