@@ -95,14 +95,11 @@ func (a *CellAdmission) TryAcquire(ctx context.Context, reference string) (*Cell
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	done := ctx.Done()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	state := a.cellLocked(reference)
 	select {
 	case state.tokens <- struct{}{}:
-	case <-done:
-		return nil, ctx.Err()
 	default:
 		return nil, ErrAdmissionOverloaded
 	}
@@ -153,8 +150,9 @@ func (p *CellPermit) Release() {
 		p.state.bytes -= p.charged
 		p.state.requests--
 		p.charged = 0
-		p.state.mu.Unlock()
+		// Held under the lock so requests and tokens change together. It cannot block: this permit holds a token.
 		<-p.state.tokens
+		p.state.mu.Unlock()
 	})
 }
 
