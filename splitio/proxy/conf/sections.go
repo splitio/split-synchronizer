@@ -1,7 +1,9 @@
 package conf
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/conf"
@@ -27,6 +29,7 @@ type Main struct {
 	Observability         Observability     `json:"observability" s-nested:"true"`
 	FlagSpecVersion       string            `json:"flagSpecVersion" s-cli:"flag-spec-version" s-def:"1.3" s-desc:"Spec version for flags"`
 	Offline               bool              `json:"offline" s-cli:"offline" s-def:"false" s-desc:"Serve a snapshot without contacting FME. Requires a snapshot and an empty SDK key"`
+	MultiEnvironment      MultiEnvironment  `json:"multiEnvironment" s-nested:"true"`
 }
 
 // BuildAdvancedConfig generates a commons-compatible advancedconfig with default + overriden parameters
@@ -60,6 +63,20 @@ type Server struct {
 	Port          int64    `json:"port" s-cli:"server-port" s-def:"3000" s-desc:"Port to listten for incoming requests from SDKs"`
 	CacheSize     int64    `json:"httpCacheSize" s-cli:"http-cache-size" s-def:"1000000" s-desc:"How many responses to cache"`
 	TLS           conf.TLS `json:"tls" s-nested:"true" s-cli-prefix:"server"`
+}
+
+// maxHTTPCacheSize caps the number of cached responses, which bounds startup allocation.
+const maxHTTPCacheSize = 1 << 22
+
+// Validate rejects an HTTP cache size outside [0, maxHTTPCacheSize]. Zero means use the default.
+func (s *Server) Validate() error {
+	if s.CacheSize < 0 {
+		return fmt.Errorf("server.httpCacheSize must not be negative, got %d", s.CacheSize)
+	}
+	if s.CacheSize > maxHTTPCacheSize {
+		return fmt.Errorf("server.httpCacheSize must not exceed %d, got %d", maxHTTPCacheSize, s.CacheSize)
+	}
+	return nil
 }
 
 // Storage configuration options
@@ -108,7 +125,7 @@ type Sync struct {
 type AdvancedSync struct {
 	StreamingEnabled      bool  `json:"streamingEnabled" s-cli:"streaming-enabled" s-def:"true" s-desc:"Enable/disable streaming functionality"`
 	StreamingForceHTTP1   bool  `json:"streamingForceHttp1" s-cli:"streaming-force-http1" s-def:"false" s-desc:"Pin the streaming (SSE) connection to HTTP/1.1 (default is HTTP/2)"`
-	HTTPTimeoutMs         int64 `json:"httpTimeoutMs" s-cli:"http-timeout-ms" s-def:"30000" s-desc:"Total http request timeout"`
+	HTTPTimeoutMs         int64 `json:"httpTimeoutMs" s-cli:"http-timeout-ms" s-def:"30000" s-desc:"Total HTTP request timeout in milliseconds; accepted values are floored to whole seconds"`
 	ImpressionsBuffer     int64 `json:"impressionsBufferSize" s-cli:"impressions-buffer-size" s-def:"500" s-desc:"How many impressions bulks to keep in memory"`
 	EventsBuffer          int64 `json:"eventsBufferSize" s-cli:"events-buffer-size" s-def:"500" s-desc:"How many events bulks to keep in memory"`
 	TelemetryBuffer       int64 `json:"telemetryBufferSize" s-cli:"telemetry-buffer-size" s-def:"500" s-desc:"How many telemetry bulks to keep in memory"`
@@ -133,6 +150,81 @@ type HealthcheckDependecines struct {
 type Observability struct {
 	TimeSliceWidthSecs int64 `json:"timeSliceWidthSecs" s-cli:"observability-time-slice-width-secs" s-def:"300" s-desc:"time slice size in seconds"`
 	MaxTimeSliceCount  int64 `json:"maxTimeSliceCount" s-cli:"observability-time-slice-max-count" s-def:"100" s-desc:"max time slices to keep in memory before rotating"`
+}
+
+// Route scopes a downstream credential can be granted
+const (
+	ScopeSDK       = "sdk"
+	ScopeEvents    = "events"
+	ScopeTelemetry = "telemetry"
+)
+
+// ValidRouteScopes returns a fresh slice with every route scope
+func ValidRouteScopes() []string {
+	return []string{ScopeSDK, ScopeEvents, ScopeTelemetry}
+}
+
+// MultiEnvironment configuration options
+type MultiEnvironment struct {
+	Enabled         bool                `json:"enabled" s-cli:"multi-environment-enabled" s-def:"false" s-desc:"Serve multiple environments (cells) from this proxy, each with its own upstream API key and storage, selected by downstream credential (not yet supported; startup rejects an enabled configuration)"`
+	Cells           []CellConfig        `json:"cells"`
+	CellsJSON       string              `json:"-" s-cli:"multi-environment-cells-json" s-def:"" s-desc:"JSON array of multi-environment cells, including upstream API keys; visible in process listings, so prefer the config file (not yet supported; startup rejects an enabled configuration)"`
+	Credentials     []CredentialBinding `json:"credentials"`
+	CredentialsJSON string              `json:"-" s-cli:"multi-environment-credentials-json" s-def:"" s-desc:"JSON array of credential bindings, including credentials; visible in process listings, so prefer the config file (not yet supported; startup rejects an enabled configuration)"`
+	Resources       ResourceConfig      `json:"resources" s-nested:"true"`
+}
+
+// CellConfig declares one environment cell
+type CellConfig struct {
+	Reference       string          `json:"reference"`
+	EnvironmentID   string          `json:"environmentId"`
+	UpstreamAPIKey  string          `json:"upstreamApiKey"`
+	BoltPath        string          `json:"boltPath"`
+	SnapshotPath    string          `json:"snapshotPath,omitempty"`
+	FlagSpecVersion string          `json:"flagSpecVersion,omitempty"`
+	FlagSetsFilter  []string        `json:"flagSetsFilter,omitempty"`
+	DownloadHosts   []string        `json:"downloadHosts,omitempty"`
+	Redis           json.RawMessage `json:"redis,omitempty"`
+}
+
+const maskedSecret = "********"
+
+func maskSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return maskedSecret
+}
+
+// MarshalJSON masks upstream credentials and omits reserved per-cell Redis configuration.
+func (c CellConfig) MarshalJSON() ([]byte, error) {
+	type cellConfigJSON CellConfig
+	masked := cellConfigJSON(c)
+	masked.UpstreamAPIKey = maskSecret(masked.UpstreamAPIKey)
+	masked.Redis = nil
+	return json.Marshal(masked)
+}
+
+// CredentialBinding maps a downstream credential to an opaque cell reference and route scopes
+type CredentialBinding struct {
+	Credential    string   `json:"credential"`
+	CellReference string   `json:"cellReference"`
+	Scopes        []string `json:"scopes"`
+}
+
+// MarshalJSON masks downstream credentials.
+func (c CredentialBinding) MarshalJSON() ([]byte, error) {
+	type credentialBindingJSON CredentialBinding
+	masked := credentialBindingJSON(c)
+	masked.Credential = maskSecret(masked.Credential)
+	return json.Marshal(masked)
+}
+
+// ResourceConfig configures shared multi-environment resource limits
+type ResourceConfig struct {
+	FetchPermits int64 `json:"fetchPermits" s-def:"1"`
+	MaxJitterMs  int64 `json:"maxJitterMs" s-def:"1000"`
+	MaxCellBytes int64 `json:"maxCellBytes" s-def:"536870912"`
 }
 
 // Validate rejects Redis state options the writer does not support. It accepts anything while the feature is disabled.

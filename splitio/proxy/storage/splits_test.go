@@ -687,3 +687,23 @@ func TestSplitStalePublicationLogsAndSkipsRedis(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitReplaceAllWithoutHooksUsesDefaults(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	pss := &ProxySplitStorageImpl{
+		db:            persistent.NewSplitChangesCollection(db, logger),
+		flagSets:      flagsets.NewFlagSetFilter(nil),
+		logger:        logger,
+		oldestKnownCN: -1,
+	}
+
+	require.NoError(t, pss.ReplaceAll([]dtos.SplitDTO{{Name: "split1", ChangeNumber: 5, Status: "ACTIVE"}}, 5))
+	assert.Equal(t, []string{"split1"}, pss.SplitNames())
+	assert.Equal(t, int64(5), pss.OldestKnownCN())
+	history := pss.historic.GetUpdatedSince(-1, nil)
+	require.Len(t, history, 1)
+	assert.Equal(t, "split1", history[0].Name)
+}

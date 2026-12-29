@@ -58,7 +58,9 @@ type DBWrapper interface {
 
 // BoltDBWrapper is a boltdb-based implmentation of a persistent storage wrapper
 type BoltDBWrapper struct {
-	wrapped   *bolt.DB
+	wrapped *bolt.DB
+	// close injects failures for cursor rollback and ambiguous-close tests; nil falls back to wrapped.Close.
+	close     func() error
 	path      string
 	canonical string
 	temp      bool // true only for the throwaway file created by BoltInMemoryMode
@@ -92,7 +94,11 @@ func (b *BoltDBWrapper) Discard() error {
 	b.ownership.Lock()
 	b.closed = true
 	b.ownership.Unlock()
-	closeErr := b.wrapped.Close()
+	closeDB := b.wrapped.Close
+	if b.close != nil {
+		closeDB = b.close
+	}
+	closeErr := closeDB()
 	if closeErr == nil {
 		openBoltPaths.Lock()
 		if registration, ok := openBoltPaths.byPath[b.canonical]; ok && registration.owner == b {
@@ -191,9 +197,10 @@ type CollectionWrapper interface {
 
 // BoltDBCollectionWrapper wraps a boltdb collection (aka bucket)
 type BoltDBCollectionWrapper struct {
-	db     DBWrapper
-	name   string
-	logger logging.LoggerInterface
+	db                DBWrapper
+	name              string
+	logger            logging.LoggerInterface
+	beforeCursorWrite func(string) error
 }
 
 // Delete removess an item into collection under key parameter
@@ -229,6 +236,11 @@ const (
 )
 
 func (c *BoltDBCollectionWrapper) saveMetadataInt64Tx(tx *bolt.Tx, field string, value int64) error {
+	if c.beforeCursorWrite != nil {
+		if err := c.beforeCursorWrite(field); err != nil {
+			return err
+		}
+	}
 	metadata, err := tx.CreateBucketIfNotExists([]byte(c.name + cursorMetadataSuffix))
 	if err != nil {
 		return err

@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
@@ -32,10 +33,12 @@ type ProxySplitStorage interface {
 
 // ProxySplitStorageImpl implements the ProxySplitStorage interface and the SplitProducer interface
 type ProxySplitStorageImpl struct {
-	snapshot      mutexmap.MMSplitStorage
+	snapshot      *mutexmap.MMSplitStorage
 	db            *persistent.SplitChangesCollection
 	flagSets      flagsets.FlagSetFilter
 	historic      optimized.HistoricChanges
+	newHistory    func() optimized.HistoricChanges
+	buildSnapshot func([]dtos.SplitDTO, []dtos.SplitDTO, int64) *mutexmap.MMSplitStorage
 	logger        logging.LoggerInterface
 	oldestKnownCN int64
 	mtx           sync.RWMutex
@@ -70,7 +73,7 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 		initialCN = snapshotFromDisk(snapshot, historic, disk, logger)
 	}
 	result := &ProxySplitStorageImpl{
-		snapshot:      *snapshot,
+		snapshot:      snapshot,
 		db:            disk,
 		flagSets:      flagSets,
 		historic:      historic,
@@ -156,6 +159,8 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 
 // KillLocally marks a feature flag as killed in the current storage
 func (p *ProxySplitStorageImpl) KillLocally(splitName string, defaultTreatment string, changeNumber int64) {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
 	p.snapshot.KillLocally(splitName, defaultTreatment, changeNumber)
 }
 
@@ -284,6 +289,8 @@ func (p *ProxySplitStorageImpl) UpdateCandidate(toAdd []dtos.SplitDTO, toRemove 
 
 // ChangeNumber returns the current change number
 func (p *ProxySplitStorageImpl) ChangeNumber() (int64, error) {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.ChangeNumber()
 }
 
@@ -317,38 +324,64 @@ func (p *ProxySplitStorageImpl) HistoryBytes() int64 {
 
 // SetChangeNumber updates the change number
 func (p *ProxySplitStorageImpl) SetChangeNumber(cn int64) error {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
 	return p.snapshot.SetChangeNumber(cn)
 }
 
 // Remove deletes a split by name
 func (p *ProxySplitStorageImpl) Remove(name string) {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
 	p.snapshot.Remove(name)
 }
 
 // All call is forwarded to the snapshot
-func (p *ProxySplitStorageImpl) All() []dtos.SplitDTO { return p.snapshot.All() }
+func (p *ProxySplitStorageImpl) All() []dtos.SplitDTO {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
+	return p.snapshot.All()
+}
 
 // FetchMany call is forwarded to the snapshot
 func (p *ProxySplitStorageImpl) FetchMany(names []string) map[string]*dtos.SplitDTO {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.FetchMany(names)
 }
 
 // SegmentNames call is forwarded to the snapshot
-func (p *ProxySplitStorageImpl) SegmentNames() *set.ThreadUnsafeSet { return p.snapshot.SegmentNames() }
+func (p *ProxySplitStorageImpl) SegmentNames() *set.ThreadUnsafeSet {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
+	return p.snapshot.SegmentNames()
+}
 
 // LargeSegmentNames call is forwarded to the snapshot
 func (p *ProxySplitStorageImpl) LargeSegmentNames() *set.ThreadUnsafeSet {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.LargeSegmentNames()
 }
 
 // Split call is forwarded to the snapshot
-func (p *ProxySplitStorageImpl) Split(name string) *dtos.SplitDTO { return p.snapshot.Split(name) }
+func (p *ProxySplitStorageImpl) Split(name string) *dtos.SplitDTO {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
+	return p.snapshot.Split(name)
+}
 
 // SplitNames call is forwarded to the snapshot
-func (p *ProxySplitStorageImpl) SplitNames() []string { return p.snapshot.SplitNames() }
+func (p *ProxySplitStorageImpl) SplitNames() []string {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
+	return p.snapshot.SplitNames()
+}
 
 // TrafficTypeExists call is forwarded to the snapshot
 func (p *ProxySplitStorageImpl) TrafficTypeExists(tt string) bool {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.TrafficTypeExists(tt)
 }
 
@@ -359,11 +392,15 @@ func (p *ProxySplitStorageImpl) Count() int {
 
 // GetNamesByFlagSets implements storage.SplitStorage
 func (p *ProxySplitStorageImpl) GetNamesByFlagSets(sets []string) map[string][]string {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.GetNamesByFlagSets(sets)
 }
 
 // GetAllFlagSetNames implements storage.SplitStorage
 func (p *ProxySplitStorageImpl) GetAllFlagSetNames() []string {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.GetAllFlagSetNames()
 }
 
@@ -382,19 +419,38 @@ func (p *ProxySplitStorageImpl) setStartingPointLocked(cn int64) {
 	}
 }
 
+// makeHistory returns the injected history builder, or the production one when no hook is set.
+func (p *ProxySplitStorageImpl) makeHistory() optimized.HistoricChanges {
+	if p.newHistory != nil {
+		return p.newHistory()
+	}
+	return optimized.NewHistoricSplitChanges(splitHistoryCapacity)
+}
+
+// makeSnapshot builds the replacement snapshot through the injected hook, or the production constructor when no hook is set.
+func (p *ProxySplitStorageImpl) makeSnapshot(active, archived []dtos.SplitDTO, cn int64) *mutexmap.MMSplitStorage {
+	if p.buildSnapshot != nil {
+		return p.buildSnapshot(active, archived, cn)
+	}
+	replacement := mutexmap.NewMMSplitStorage(p.flagSets)
+	replacement.Update(active, archived, cn)
+	return replacement
+}
+
 // ReplaceAll replaces the snapshot, the history and the flag cursor with splits at changeNumber. Entities absent from
 // splits are removed. The Bolt replacement commits before local state is published, so a failed write leaves the
 // previous serving snapshot intact.
-func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber int64) error {
+func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber int64) (err error) {
 	p.writeMtx.Lock()
 	defer p.writeMtx.Unlock()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("replacing feature flag snapshot, history and cursor: %v", recovered)
+			p.logger.Error(fmt.Sprintf("replacing feature flag snapshot, history and cursor panicked (%T)\n%s", recovered, debug.Stack()))
+		}
+	}()
 
-	incoming := make(map[string]struct{}, len(splits))
-	for idx := range splits {
-		incoming[splits[idx].Name] = struct{}{}
-	}
-
-	history := optimized.NewHistoricSplitChanges(splitHistoryCapacity)
+	history := p.makeHistory()
 	history.Update(splits, nil, changeNumber)
 	active := make([]dtos.SplitDTO, 0, len(splits))
 	archived := make([]dtos.SplitDTO, 0, len(splits))
@@ -405,19 +461,14 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 			archived = append(archived, split)
 		}
 	}
+	replacement := p.makeSnapshot(active, archived, changeNumber)
 
 	if err := p.db.ReplaceAllWithError(splits, changeNumber); err != nil {
 		return err
 	}
 
 	p.mtx.Lock()
-	var stale []dtos.SplitDTO
-	for _, split := range p.snapshot.All() {
-		if _, ok := incoming[split.Name]; !ok {
-			stale = append(stale, split)
-		}
-	}
-	p.snapshot.Update(active, append(stale, archived...), changeNumber)
+	p.snapshot = replacement
 	p.historic = history
 	p.oldestKnownCN = changeNumber
 	p.mtx.Unlock()
@@ -425,6 +476,8 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 }
 
 func (p *ProxySplitStorageImpl) RuleBasedSegmentNames() *set.ThreadUnsafeSet {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.RuleBasedSegmentNames()
 }
 

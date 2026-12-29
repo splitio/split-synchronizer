@@ -65,7 +65,7 @@ func TestLegacyAdminAndSnapshotGoldenReplay(t *testing.T) {
 		require.NoError(t, decodeErr)
 		actualData, decodeErr := actualSnapshot.Data()
 		require.NoError(t, decodeErr)
-		// Gzip streams can differ between Go toolchains. The legacy contract is the exact metadata and Bolt payload.
+		// Gzip envelopes may differ across toolchains; decoding separately proves exact metadata and Bolt payload identity.
 		assert.Equal(t, expectedSnapshot.Meta(), actualSnapshot.Meta(), fmt.Sprintf("snapshot metadata replay %d", replay))
 		assert.Equal(t, expectedData, actualData, fmt.Sprintf("snapshot payload replay %d", replay))
 		if replay == 0 {

@@ -429,7 +429,7 @@ func TestRBSUpdatePublishesHistoryAndQueuesRedisOnSnapshotFailure(t *testing.T) 
 	assert.Equal(t, "rb1", history[0].Name)
 }
 
-func TestRBSReplaceAllPublishesHistoryOnSnapshotFailure(t *testing.T) {
+func TestRBSReplaceAllSnapshotFailureRetainsPreviousState(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.NewLogger(&logging.LoggerOptions{ErrorWriter: &buf, LogLevel: logging.LevelError})
 	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
@@ -437,26 +437,48 @@ func TestRBSReplaceAllPublishesHistoryOnSnapshotFailure(t *testing.T) {
 	t.Cleanup(func() { _ = db.Discard() })
 	rbs := NewProxyRuleBasedSegmentsStorage(db, logger, false)
 	require.NoError(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "old", ChangeNumber: 1, Status: "ACTIVE"}}, nil, 1))
+	previousHistory := rbs.historic.GetUpdatedSince(-1)
+	require.Len(t, previousHistory, 1)
 	snapshotFailure := errors.New("injected snapshot failure")
-	rbs.snapshot = &erroringRuleBasedSegmentSnapshot{
-		RuleBasedSegmentsStorage: mutexmap.NewRuleBasedSegmentsStorage(),
-		err:                      snapshotFailure,
+	rbs.buildSnapshot = func(_, _ []dtos.RuleBasedSegmentDTO, _ int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
+		return nil, snapshotFailure
 	}
 
 	buf.Reset()
 	err = rbs.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "new", ChangeNumber: 5, Status: "ACTIVE"}}, 5)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "error replacing rule-based segments snapshot")
+	assert.Contains(t, err.Error(), "building rule-based segment replacement")
 	assert.ErrorIs(t, err, snapshotFailure)
 	assert.Empty(t, buf.String(), "ReplaceAll leaves error logging to the caller")
+	serving, readErr := rbs.ChangesSince(-1)
+	require.NoError(t, readErr)
+	assert.Equal(t, int64(1), serving.Till)
+	assert.Equal(t, []string{"old"}, rbsNames(serving.RuleBasedSegments))
+	assert.Equal(t, previousHistory, rbs.historic.GetUpdatedSince(-1))
+	assert.Equal(t, int64(1), rbs.OldestKnownCN())
 	durable := persistent.NewRBChangesCollection(db, logger)
-	assert.Equal(t, int64(5), durable.ChangeNumber())
+	assert.Equal(t, int64(1), durable.ChangeNumber())
 	stored, err := durable.FetchAll()
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
-	assert.Equal(t, "new", stored[0].Name)
-	history := rbs.historic.GetUpdatedSince(-1)
-	require.Len(t, history, 1, "the committed replacement must still reach history")
-	assert.Equal(t, "new", history[0].Name)
-	assert.Equal(t, int64(5), rbs.OldestKnownCN())
+	assert.Equal(t, "old", stored[0].Name)
+}
+
+func TestRBSReplaceAllWithoutHooksUsesDefaults(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	rbsStorage := &ProxyRuleBasedSegmentsStorageImpl{
+		db:            persistent.NewRBChangesCollection(db, logger),
+		logger:        logger,
+		oldestKnownCN: -1,
+	}
+
+	require.NoError(t, rbsStorage.ReplaceAll([]dtos.RuleBasedSegmentDTO{{Name: "rbs1", ChangeNumber: 5, Status: "ACTIVE"}}, 5))
+	assert.Equal(t, []string{"rbs1"}, rbsNames(rbsStorage.All()))
+	assert.Equal(t, int64(5), rbsStorage.OldestKnownCN())
+	history := rbsStorage.historic.GetUpdatedSince(-1)
+	require.Len(t, history, 1)
+	assert.Equal(t, "rbs1", history[0].Name)
 }

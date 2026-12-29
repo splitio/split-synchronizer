@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,12 +20,15 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	"github.com/splitio/gincache"
 	config "github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/splitio/go-split-commons/v10/flagsets"
+	commonsapi "github.com/splitio/go-split-commons/v10/service/api"
 	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
+	"github.com/splitio/go-toolkit/v5/backoff"
 	"github.com/splitio/go-toolkit/v5/logging"
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -37,6 +41,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 type syncManagerMock struct {
@@ -73,7 +78,7 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// No snapshot and error: the cold start makes coldStartMaxAttempts attempts before it is unrecoverable
 	complete := make(chan struct{}, 1)
 	sm.failAll = true
-	err := startBGSync(sm, sm.c, false, func() { complete <- struct{}{} })
+	err := startBGSync(logging.NewLogger(nil), sm, sm.c, false, func() { complete <- struct{}{} })
 	if err != errUnrecoverable {
 		t.Error("should be an unrecoverable error. Got: ", err)
 	}
@@ -91,7 +96,7 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	// Snapshot and error
 	sm.failAll = false
 	atomic.StoreInt64(&sm.execCount, 0)
-	err = startBGSync(sm, sm.c, true, func() { complete <- struct{}{} })
+	err = startBGSync(logging.NewLogger(nil), sm, sm.c, true, func() { complete <- struct{}{} })
 	if err != errRetrying {
 		t.Error("should be a retrying error. Got: ", err)
 	}
@@ -106,6 +111,357 @@ func TestSyncManagerInitializationRetriesWithSnapshot(t *testing.T) {
 	if atomic.LoadInt64(&sm.execCount) != 2 {
 		t.Error("there should be 2 executions")
 	}
+}
+
+type retryCancellationManager struct {
+	statuses                 chan int
+	starts                   atomic.Int32
+	backgroundStatusConsumed chan struct{}
+}
+
+func (m *retryCancellationManager) IsRunning() bool { return false }
+func (m *retryCancellationManager) Start() {
+	n := m.starts.Add(1)
+	if n > 2 {
+		return
+	}
+	m.statuses <- synchronizer.Error
+	if n == 2 {
+		close(m.backgroundStatusConsumed)
+	}
+}
+func (m *retryCancellationManager) Stop() {}
+func (m *retryCancellationManager) StartBGSync(chan int, bool, func()) error {
+	panic("unimplemented")
+}
+
+var _ synchronizer.Manager = (*retryCancellationManager)(nil)
+
+func TestStartBGSyncWithAdmissionStopsRetryBackoffOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := &retryCancellationManager{
+		statuses:                 make(chan int),
+		backgroundStatusConsumed: make(chan struct{}),
+	}
+	logger := &startTestLogger{}
+	err := startBGSyncWithAdmission(ctx, logger, manager, manager.statuses, true, nil, func() {})
+	if !errors.Is(err, errRetrying) {
+		t.Fatalf("local-state startup error = %v, want errRetrying", err)
+	}
+
+	select {
+	case <-manager.backgroundStatusConsumed:
+	case <-time.After(time.Second):
+		t.Fatal("background synchronization status was not consumed")
+	}
+	cancel()
+
+	firstBackoff := backoff.New(2, 10*time.Minute).Next()
+	logDeadline := time.NewTimer(firstBackoff / 2)
+	defer logDeadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	const cancellationLog = "Background synchronization retry stopped: context canceled"
+	for !logger.has(cancellationLog) {
+		select {
+		case <-ticker.C:
+		case <-logDeadline.C:
+			t.Fatalf("%q was not logged within %s of cancellation; first backoff = %s\nlogs:\n%s", cancellationLog, firstBackoff/2, firstBackoff, logger.dump())
+		}
+	}
+	if got := manager.starts.Load(); got != 2 {
+		t.Fatalf("manager starts after retry cancellation = %d, want foreground and first background attempts only", got)
+	}
+}
+
+type observedRealStartupAdmission struct {
+	admission     *FetchAdmission
+	queueWeight   int64
+	entered       chan struct{}
+	delegateCalls atomic.Int32
+	once          sync.Once
+}
+
+func (a *observedRealStartupAdmission) Go(ctx context.Context, weight int64, fn func(context.Context)) error {
+	if weight != 1 {
+		return fmt.Errorf("unexpected production startup admission weight %d", weight)
+	}
+	a.once.Do(func() { close(a.entered) })
+	// A real weight-two wait remains queued when one of two permits is freed,
+	// allowing a later weight-one probe to prove FIFO head-of-line blocking.
+	return a.admission.Go(ctx, a.queueWeight, func(ctx context.Context) {
+		a.delegateCalls.Add(1)
+		fn(ctx)
+	})
+}
+
+func TestLegacyStartupAdmissionAndCancellationWiring(t *testing.T) {
+	t.Run("online", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer cloud.Close()
+		cfg := startTestConfig(t, cloud.URL, "legacy-admission")
+		cfg.Storage.Redis.Enabled = false
+		cfg.Server.CacheSize = 1
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 60000}
+
+		admission, err := NewFetchAdmission(pconf.ResourceConfig{FetchPermits: 2})
+		if err != nil {
+			t.Fatalf("construct real startup admission: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		releaseFirst, err := admission.Acquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("hold the first real startup permit: %v", err)
+		}
+		defer releaseFirst()
+		releaseSecond, err := admission.Acquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("hold the second real startup permit: %v", err)
+		}
+		defer releaseSecond()
+
+		observed := &observedRealStartupAdmission{admission: admission, queueWeight: 2, entered: make(chan struct{})}
+		originalAdmission := newFetchAdmission
+		var gotResources pconf.ResourceConfig
+		newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+			gotResources = resources
+			return observed, nil
+		}
+		t.Cleanup(func() { newFetchAdmission = originalAdmission })
+
+		cacheSizes := make(chan int, 1)
+		originalCache := makeProxyCache
+		makeProxyCache = func(size int) *gincache.Middleware {
+			cacheSizes <- size
+			return originalCache(size)
+		}
+		t.Cleanup(func() { makeProxyCache = originalCache })
+
+		originalSplitAPI := newSplitAPI
+		var splitAPICalls atomic.Int32
+		newSplitAPI = func(apikey string, advanced config.AdvancedConfig, logger logging.LoggerInterface, metadata dtos.Metadata) *commonsapi.SplitAPI {
+			splitAPICalls.Add(1)
+			return originalSplitAPI(apikey, advanced, logger, metadata)
+		}
+		t.Cleanup(func() { newSplitAPI = originalSplitAPI })
+
+		done := make(chan error, 1)
+		logger := &startTestLogger{}
+		go func() { done <- startWithContext(ctx, logger, cfg) }()
+		select {
+		case size := <-cacheSizes:
+			if size != 1 {
+				t.Fatalf("online cache size = %d, want 1", size)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("online cache was not constructed")
+		}
+		select {
+		case <-observed.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("background sync did not reach real admission\nlogs:\n%s", logger.dump())
+		}
+
+		// Free one permit without allowing the weighted startup wait to fit. Until
+		// that waiter is queued, a later weight-one probe can acquire the free permit.
+		releaseFirst()
+		queued := false
+		for attempt := 1; attempt <= 100 && !queued; attempt++ {
+			probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Millisecond)
+			releaseProbe, probeErr := admission.Acquire(probeCtx, 1)
+			cancelProbe()
+			if probeErr == nil {
+				releaseProbe()
+				runtime.Gosched()
+				continue
+			}
+			if errors.Is(probeErr, context.DeadlineExceeded) {
+				queued = true
+				continue
+			}
+			t.Fatalf("real admission queue probe failed: %v", probeErr)
+		}
+		if !queued {
+			t.Fatal("startup waiter did not queue on the real weighted admission")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			assertStartExit(t, err, common.ExitTaskInitialization, logger)
+			if !strings.Contains(err.Error(), "synchronizer start canceled:") {
+				t.Fatalf("startup cancellation diagnostic = %v", err)
+			}
+			if !strings.Contains(err.Error(), context.Canceled.Error()) {
+				t.Fatalf("startup cancellation error = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("startup did not cancel while real admission was saturated")
+		}
+		if got := observed.delegateCalls.Load(); got != 0 {
+			t.Fatalf("real pre-admission delegate calls = %d, want zero", got)
+		}
+		if upstreamCalls.Load() != 0 {
+			t.Fatalf("upstream received %d requests before real admission", upstreamCalls.Load())
+		}
+
+		releaseSecond()
+		restoredCtx, cancelRestored := context.WithTimeout(context.Background(), time.Second)
+		releaseRestored, err := admission.Acquire(restoredCtx, 1)
+		cancelRestored()
+		if err != nil {
+			t.Fatalf("real permit was not restored after cancellation: %v", err)
+		}
+		releaseRestored()
+		fullCtx, cancelFull := context.WithTimeout(context.Background(), time.Second)
+		releaseFull, err := admission.Acquire(fullCtx, 2)
+		cancelFull()
+		if err != nil {
+			t.Fatalf("full real capacity was not restored after cancellation: %v", err)
+		}
+		defer releaseFull()
+		extraCtx, cancelExtra := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		extraRelease, err := admission.Acquire(extraCtx, 1)
+		cancelExtra()
+		if err == nil {
+			extraRelease()
+			t.Fatal("real admission restored more than its total capacity")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("full-capacity probe error = %v, want deadline exceeded", err)
+		}
+		releaseFull()
+
+		wantResources := pconf.ResourceConfig{FetchPermits: 1}
+		if gotResources != wantResources {
+			t.Fatalf("legacy admission resources = %+v, want fixed unjittered %+v", gotResources, wantResources)
+		}
+		if splitAPICalls.Load() != 1 {
+			t.Fatalf("injected SplitAPI factory calls = %d, want 1", splitAPICalls.Load())
+		}
+	})
+
+	// Owner decision 2026-12-21: startOffline has no context or admission seam, so offline
+	// asserts cache size and zero admissions only.
+	// Offline cancellation and exactly-once cleanup are outside FME-22953 scope.
+	t.Run("offline", func(t *testing.T) {
+		cfg := startTestConfig(t, closedCloudURL(t), "legacy-offline-admission")
+		cfg.Apikey = ""
+		cfg.Offline = true
+		cfg.Storage.Redis.Enabled = false
+		cfg.Server.CacheSize = 7
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{FetchPermits: 2, MaxJitterMs: 3}
+		offlineTempDir := t.TempDir()
+		t.Setenv("TMPDIR", offlineTempDir)
+		cfg.Initialization.Snapshot = writeStartSnapshot(t, cfg, "")
+		snap, err := snapshot.DecodeFromFile(cfg.Initialization.Snapshot)
+		if err != nil {
+			t.Fatalf("decode offline fixture: %v", err)
+		}
+		payload, err := snap.Data()
+		if err != nil {
+			t.Fatalf("read offline fixture payload: %v", err)
+		}
+		meta := snap.Meta()
+		meta.Checksum = snapshot.PayloadChecksum(payload)
+		cfg.Initialization.Snapshot = writeTestSnapshot(t, meta, payload)
+		cfg.Initialization.OverridesFile = filepath.Join(t.TempDir(), "missing-overrides.yml")
+
+		originalAdmission := newFetchAdmission
+		admissionFactoryCalls := 0
+		var gotResources pconf.ResourceConfig
+		newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+			admissionFactoryCalls++
+			gotResources = resources
+			return nil, errors.New("offline startup must not construct admission")
+		}
+		t.Cleanup(func() { newFetchAdmission = originalAdmission })
+
+		originalBoltWrapper := newBoltWrapper
+		var offlineDB *persistent.BoltDBWrapper
+		var offlineDBPath string
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			db, openErr := originalBoltWrapper(path, options)
+			if openErr == nil {
+				offlineDB = db
+				offlineDBPath = path
+			}
+			return db, openErr
+		}
+		t.Cleanup(func() { newBoltWrapper = originalBoltWrapper })
+		cleanupOfflineDB := func() {
+			if offlineDB != nil {
+				if discardErr := offlineDB.Discard(); discardErr != nil {
+					t.Errorf("discard offline snapshot DB: %v", discardErr)
+				}
+				offlineDB = nil
+			}
+			if offlineDBPath != "" {
+				removeErr := os.Remove(offlineDBPath)
+				if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					t.Errorf("remove offline snapshot DB %s: %v", offlineDBPath, removeErr)
+					return
+				}
+				offlineDBPath = ""
+			}
+		}
+		t.Cleanup(cleanupOfflineDB)
+
+		originalCache := makeProxyCache
+		var gotCacheSize int
+		makeProxyCache = func(size int) *gincache.Middleware {
+			gotCacheSize = size
+			return originalCache(size)
+		}
+		t.Cleanup(func() { makeProxyCache = originalCache })
+
+		logger := &startTestLogger{}
+		err = startWithContext(context.Background(), logger, cfg)
+		if err == nil {
+			t.Fatal("offline startup with a missing overrides file must fail")
+		}
+		if gotCacheSize != 7 {
+			t.Fatalf("offline cache size = %d, want 7; startup error: %v\nlogs:\n%s", gotCacheSize, err, logger.dump())
+		}
+		if admissionFactoryCalls != 0 || gotResources != (pconf.ResourceConfig{}) {
+			t.Fatalf("offline startup constructed admission %d times with resources %+v", admissionFactoryCalls, gotResources)
+		}
+		if offlineDB == nil {
+			t.Fatal("offline snapshot DB was not opened through the existing Bolt seam")
+		}
+		if filepath.Dir(offlineDBPath) != offlineTempDir {
+			t.Fatalf("offline snapshot DB directory = %s, want test-owned %s", filepath.Dir(offlineDBPath), offlineTempDir)
+		}
+		cleanupOfflineDB()
+		if remaining := splitProxyTmpFiles(t, offlineTempDir); len(remaining) != 0 {
+			t.Fatalf("offline snapshot DB files remain after fixture cleanup: %v", remaining)
+		}
+		// startOffline accepts no context and never calls background sync or the
+		// admission factory. Offline cancellation and cleanup of an admitted wait
+		// therefore have no real production seam at this base.
+
+	})
+
+	t.Run("zero resources preserve legacy startup", func(t *testing.T) {
+		cfg := startTestConfig(t, closedCloudURL(t), "legacy-zero-resources")
+		cfg.Storage.Redis.Enabled = false
+		cfg.Server.CacheSize = 1
+		cfg.MultiEnvironment.Resources = pconf.ResourceConfig{}
+		logger := &startTestLogger{}
+
+		err := startWithContext(context.Background(), logger, cfg)
+		assertStartExit(t, err, common.ExitTaskInitialization, logger)
+		if strings.Contains(err.Error(), "fetch admission") {
+			t.Fatalf("zero multi-environment resources rejected legacy startup: %v", err)
+		}
+	})
 }
 
 // mockLogger captures warning messages for testing
@@ -323,8 +679,77 @@ func TestMaskAdminConfigSecrets(t *testing.T) {
 	live.Integrations.Slack.Webhook = "https://hooks.slack.com/services/T000/B000/placeholder-token"
 	live.Integrations.Slack.Channel = "#alerts"
 
+	live.MultiEnvironment = pconf.MultiEnvironment{
+		Enabled: false,
+		Cells: []pconf.CellConfig{{
+			Reference:       "cell-a",
+			EnvironmentID:   "env-a",
+			UpstreamAPIKey:  "upstream-secret",
+			BoltPath:        "/var/lib/split/cell-a.bolt",
+			SnapshotPath:    "/var/lib/split/cell-a.json",
+			FlagSpecVersion: "1.2",
+			FlagSetsFilter:  []string{"team-a"},
+			DownloadHosts:   []string{"https://cell-a.example.test"},
+			Redis:           json.RawMessage(`{"connection":{"password":"cell-redis-secret"}}`),
+		}},
+		Credentials: []pconf.CredentialBinding{{
+			Credential: "downstream-secret", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK},
+		}},
+	}
+
+	originalCells := append([]pconf.CellConfig(nil), live.MultiEnvironment.Cells...)
+	originalCredentials := append([]pconf.CredentialBinding(nil), live.MultiEnvironment.Credentials...)
 	cfgForAdmin := *live
 	maskAdminConfigSecrets(&cfgForAdmin)
+
+	maskedCell := cfgForAdmin.MultiEnvironment.Cells[0]
+	maskedBinding := cfgForAdmin.MultiEnvironment.Credentials[0]
+	if maskedCell.UpstreamAPIKey != maskedSecret || maskedCell.Redis != nil || maskedBinding.Credential != maskedSecret {
+		t.Fatalf("multi-environment admin copy was not masked: %+v", cfgForAdmin.MultiEnvironment)
+	}
+	if maskedCell.Reference != "cell-a" || maskedCell.EnvironmentID != "env-a" ||
+		maskedCell.BoltPath != "/var/lib/split/cell-a.bolt" || maskedCell.SnapshotPath != "/var/lib/split/cell-a.json" ||
+		maskedCell.FlagSpecVersion != "1.2" || maskedBinding.CellReference != "cell-a" {
+		t.Fatalf("non-secret multi-environment fields were changed: %+v", cfgForAdmin.MultiEnvironment)
+	}
+	assert.Equal(t, []string{"team-a"}, maskedCell.FlagSetsFilter)
+	assert.Equal(t, []string{"https://cell-a.example.test"}, maskedCell.DownloadHosts)
+	assert.Equal(t, []string{pconf.ScopeSDK}, maskedBinding.Scopes)
+
+	reported, err := json.Marshal(cfgForAdmin)
+	if err != nil {
+		t.Fatalf("marshal admin config: %v", err)
+	}
+	for _, secret := range []string{"upstream-secret", "downstream-secret", "cell-redis-secret"} {
+		if strings.Contains(string(reported), secret) {
+			t.Errorf("admin config JSON contains secret %q: %s", secret, reported)
+		}
+	}
+	var decoded struct {
+		MultiEnvironment pconf.MultiEnvironment `json:"multiEnvironment"`
+	}
+	if err := json.Unmarshal(reported, &decoded); err != nil {
+		t.Fatalf("decode admin config: %v", err)
+	}
+	cell := decoded.MultiEnvironment.Cells[0]
+	if cell.UpstreamAPIKey != maskedSecret || cell.Redis != nil || decoded.MultiEnvironment.Credentials[0].Credential != maskedSecret {
+		t.Fatalf("multi-environment admin JSON was not masked: %+v", decoded.MultiEnvironment)
+	}
+	if cell.Reference != "cell-a" || cell.EnvironmentID != "env-a" ||
+		cell.BoltPath != "/var/lib/split/cell-a.bolt" || cell.SnapshotPath != "/var/lib/split/cell-a.json" ||
+		cell.FlagSpecVersion != "1.2" || decoded.MultiEnvironment.Credentials[0].CellReference != "cell-a" {
+		t.Fatalf("non-secret multi-environment JSON fields were changed: %+v", decoded.MultiEnvironment)
+	}
+	assert.Equal(t, []string{"team-a"}, cell.FlagSetsFilter)
+	assert.Equal(t, []string{"https://cell-a.example.test"}, cell.DownloadHosts)
+	assert.Equal(t, []string{pconf.ScopeSDK}, decoded.MultiEnvironment.Credentials[0].Scopes)
+	if live.MultiEnvironment.Cells[0].UpstreamAPIKey != "upstream-secret" ||
+		live.MultiEnvironment.Credentials[0].Credential != "downstream-secret" ||
+		string(live.MultiEnvironment.Cells[0].Redis) != `{"connection":{"password":"cell-redis-secret"}}` {
+		t.Fatal("live multi-environment config was mutated")
+	}
+	assert.Equal(t, originalCells, live.MultiEnvironment.Cells)
+	assert.Equal(t, originalCredentials, live.MultiEnvironment.Credentials)
 
 	conn := cfgForAdmin.Storage.Redis.Connection
 	if conn.Username != maskedSecret || conn.Pass != maskedSecret || conn.TLSClientKey != maskedSecret {
@@ -801,6 +1226,298 @@ func writeBadSnapshotFile(t *testing.T) string {
 		t.Fatalf("write bad snapshot: %v", err)
 	}
 	return path
+}
+
+type startupRejectionObservation struct {
+	admissionCalls    atomic.Int32
+	cacheCalls        atomic.Int32
+	splitAPICalls     atomic.Int32
+	dbOpenCalls       atomic.Int32
+	afterRestoreCalls atomic.Int32
+}
+
+func observeStartupRejection(t *testing.T) *startupRejectionObservation {
+	t.Helper()
+	observed := &startupRejectionObservation{}
+
+	previousAdmission := newFetchAdmission
+	newFetchAdmission = func(resources pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+		observed.admissionCalls.Add(1)
+		return previousAdmission(resources)
+	}
+	t.Cleanup(func() { newFetchAdmission = previousAdmission })
+
+	previousCache := makeProxyCache
+	makeProxyCache = func(size int) *gincache.Middleware {
+		observed.cacheCalls.Add(1)
+		return previousCache(size)
+	}
+	t.Cleanup(func() { makeProxyCache = previousCache })
+
+	previousSplitAPI := newSplitAPI
+	newSplitAPI = func(apikey string, advanced config.AdvancedConfig, logger logging.LoggerInterface, metadata dtos.Metadata) *commonsapi.SplitAPI {
+		observed.splitAPICalls.Add(1)
+		return previousSplitAPI(apikey, advanced, logger, metadata)
+	}
+	t.Cleanup(func() { newSplitAPI = previousSplitAPI })
+
+	previousBoltWrapper := newBoltWrapper
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		observed.dbOpenCalls.Add(1)
+		return previousBoltWrapper(path, options)
+	}
+	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
+
+	previousAfterRestoreHook := afterRestoreHook
+	afterRestoreHook = func(*storage.ProxySplitStorageImpl) { observed.afterRestoreCalls.Add(1) }
+	t.Cleanup(func() { afterRestoreHook = previousAfterRestoreHook })
+	return observed
+}
+
+func startMultiEnvironmentRejectionConfig(t *testing.T, secretPrefix string) (*pconf.Main, string) {
+	t.Helper()
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Storage.Redis.Enabled = false
+	cfg.FlagSpecVersion = "1.3"
+	cfg.Admin.Username = "admin"
+	cfg.Admin.Password = "secret"
+
+	root := t.TempDir()
+	cellsDir := filepath.Join(root, "cells")
+	if err := os.Mkdir(cellsDir, 0755); err != nil {
+		t.Fatalf("create cell database parent: %v", err)
+	}
+	cfg.MultiEnvironment = pconf.MultiEnvironment{
+		Enabled: true,
+		Cells: []pconf.CellConfig{
+			{Reference: "cell-a", EnvironmentID: "environment-a", UpstreamAPIKey: secretPrefix + "-upstream-a", BoltPath: filepath.Join(cellsDir, "cell-a.db")},
+			{Reference: "cell-b", EnvironmentID: "environment-b", UpstreamAPIKey: secretPrefix + "-upstream-b", BoltPath: filepath.Join(cellsDir, "cell-b.db")},
+		},
+		Credentials: []pconf.CredentialBinding{
+			{Credential: secretPrefix + "-sdk-credential", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK}},
+			{Credential: secretPrefix + "-events-credential", CellReference: "cell-b", Scopes: []string{pconf.ScopeEvents, pconf.ScopeTelemetry}},
+		},
+		Resources: pconf.ResourceConfig{FetchPermits: 1, MaxJitterMs: 1, MaxCellBytes: 1024},
+	}
+	if err := pconf.ValidateMultiEnvironment(cfg); err != nil {
+		t.Fatalf("invalid multi-environment test fixture: %v", err)
+	}
+	return cfg, cellsDir
+}
+
+func assertStartupCredentialsMasked(t *testing.T, cfg *pconf.Main, err error, logger *startTestLogger) {
+	t.Helper()
+	values := []string{cfg.Apikey}
+	for _, cell := range cfg.MultiEnvironment.Cells {
+		values = append(values, cell.UpstreamAPIKey)
+	}
+	for _, binding := range cfg.MultiEnvironment.Credentials {
+		values = append(values, binding.Credential)
+	}
+	seen := make(map[string]struct{})
+	for _, value := range values {
+		for _, candidate := range []string{value, strings.TrimSpace(value)} {
+			if candidate == "" {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			if strings.Contains(err.Error(), candidate) || strings.Contains(logger.dump(), candidate) {
+				t.Error("startup rejection exposed credential material")
+			}
+		}
+	}
+}
+
+const startupRejectionGoroutineChildEnv = "SPLIT_PROXY_START_REJECTION_GOROUTINE_CHILD"
+
+func runStartupRejectionGoroutineIsolation(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), startupRejectionGoroutineChildEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("goroutine-isolated rejection timed out: %v\n%s", ctx.Err(), out)
+	}
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("goroutine-isolated rejection failed: %v\n%s", err, out)
+	}
+}
+
+func runStartupRejectionGoroutineChild(t *testing.T, cfg *pconf.Main, expectError func() string) {
+	t.Helper()
+	logger := &startTestLogger{}
+	goroutinesBefore := runtime.NumGoroutine()
+	err := start(logger, cfg)
+	goroutinesAfter := runtime.NumGoroutine()
+	if err == nil {
+		t.Fatal("multi-environment startup must reject the supplied configuration")
+	}
+	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
+	if wantErr := expectError(); !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("start error = %q, want validation diagnostic %q", err, wantErr)
+	}
+	if goroutinesAfter > goroutinesBefore {
+		t.Errorf("goroutines after rejection = %d, before = %d; want no startup goroutine growth", goroutinesAfter, goroutinesBefore)
+	}
+}
+
+func runStartupRejection(t *testing.T, cfg *pconf.Main, cellsDir string, wantErr string) {
+	t.Helper()
+	runStartupRejectionWithExpectation(t, cfg, cellsDir, func() string { return wantErr })
+}
+
+func runStartupRejectionWithExpectation(t *testing.T, cfg *pconf.Main, cellsDir string, expectError func() string) {
+	t.Helper()
+	if os.Getenv(startupRejectionGoroutineChildEnv) == t.Name() {
+		runStartupRejectionGoroutineChild(t, cfg, expectError)
+		return
+	}
+	runStartupRejectionGoroutineIsolation(t)
+	observed := observeStartupRejection(t)
+	logger := &startTestLogger{}
+	err := start(logger, cfg)
+
+	if err == nil {
+		t.Fatal("multi-environment startup must reject the supplied configuration")
+	}
+	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
+	assertStartupCredentialsMasked(t, cfg, err, logger)
+	wantErr := expectError()
+	if !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("start error = %q, want validation diagnostic %q", err, wantErr)
+	}
+
+	for name, calls := range map[string]int32{
+		"admission factory":  observed.admissionCalls.Load(),
+		"cache construction": observed.cacheCalls.Load(),
+		"SplitAPI factory":   observed.splitAPICalls.Load(),
+		"DB open":            observed.dbOpenCalls.Load(),
+		"after-restore hook": observed.afterRestoreCalls.Load(),
+	} {
+		if calls != 0 {
+			t.Errorf("%s calls on the rejection path = %d, want zero", name, calls)
+		}
+	}
+	rootEntries, readErr := os.ReadDir(filepath.Dir(cellsDir))
+	if readErr != nil {
+		t.Fatalf("read rejected startup root: %v", readErr)
+	}
+	if len(rootEntries) != 1 || rootEntries[0].Name() != filepath.Base(cellsDir) || !rootEntries[0].IsDir() {
+		t.Errorf("startup created unexpected entries under the rejected cell root: %v", rootEntries)
+	}
+	entries, readErr := os.ReadDir(cellsDir)
+	if readErr != nil {
+		t.Fatalf("read configured temporary directory: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("startup created files under the rejected cell database directory: %v", entries)
+	}
+	for name, port := range map[string]int64{"proxy": cfg.Server.Port, "admin": cfg.Admin.Port} {
+		listener, listenErr := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.FormatInt(port, 10)))
+		if listenErr != nil {
+			t.Errorf("%s listener remains bound after rejection: %v", name, listenErr)
+			continue
+		}
+		if closeErr := listener.Close(); closeErr != nil {
+			t.Errorf("close %s probe listener: %v", name, closeErr)
+		}
+	}
+}
+
+func currentDirectoryPathAlias(path string) string {
+	separator := string(os.PathSeparator)
+	return filepath.Dir(path) + separator + "." + separator + filepath.Base(path)
+}
+
+func TestStartRejectsInvalidMultiEnvironmentWithoutSideEffects(t *testing.T) {
+	// The expected diagnostic comes from the validator itself, after startup
+	// receives the original input and while side-effect observation is active.
+	// Keeping only mutations here avoids a second validation-expectation table.
+	tests := []struct {
+		name   string
+		mutate func(*pconf.Main)
+	}{
+		{name: "missing cells", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells = nil }},
+		{name: "empty reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = "" }},
+		{name: "reserved legacy reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = "legacy" }},
+		{name: "blank reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = "  " }},
+		{name: "ambiguous surrounding whitespace", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Reference = " cell-a " }},
+		{name: "duplicate reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[1].Reference = "cell-a" }},
+		{name: "missing credentials", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials = nil }},
+		{name: "empty credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Credential = "" }},
+		{name: "padded credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Credential = " padded-secret " }},
+		{name: "whitespace only credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Credential = "\t " }},
+		{name: "duplicate credential", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[1].Credential = "t3-sdk-credential" }},
+		{name: "missing binding reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].CellReference = "" }},
+		{name: "unknown binding reference", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].CellReference = "missing" }},
+		{name: "missing scopes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Scopes = nil }},
+		{name: "empty scope", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Scopes = []string{""} }},
+		{name: "duplicate scope", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Credentials[0].Scopes = []string{pconf.ScopeSDK, pconf.ScopeSDK}
+		}},
+		{name: "unknown scope", mutate: func(m *pconf.Main) { m.MultiEnvironment.Credentials[0].Scopes = []string{"unknown"} }},
+		{name: "zero fetch permits", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.FetchPermits = 0 }},
+		{name: "negative fetch permits", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.FetchPermits = -1 }},
+		{name: "negative jitter", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxJitterMs = -1 }},
+		{name: "zero http timeout", mutate: func(m *pconf.Main) { m.Sync.Advanced.HTTPTimeoutMs = 0 }},
+		{name: "negative http timeout", mutate: func(m *pconf.Main) { m.Sync.Advanced.HTTPTimeoutMs = -1 }},
+		{name: "zero initialization timeout", mutate: func(m *pconf.Main) { m.Initialization.TimeoutMs = 0 }},
+		{name: "negative initialization timeout", mutate: func(m *pconf.Main) { m.Initialization.TimeoutMs = -1 }},
+		{name: "negative cell bytes", mutate: func(m *pconf.Main) { m.MultiEnvironment.Resources.MaxCellBytes = -1 }},
+		{name: "offline conflict", mutate: func(m *pconf.Main) { m.Offline = true }},
+		{name: "legacy redis state conflict", mutate: func(m *pconf.Main) { m.Storage.Redis.Enabled = true }},
+		{name: "reserved per cell redis", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`{}`) }},
+		{name: "reserved null per cell redis", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].Redis = json.RawMessage(`null`) }},
+		{name: "missing upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "" }},
+		{name: "placeholder upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "SDK_API_KEY" }},
+		{name: "padded upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = " t3-upstream-a " }},
+		{name: "whitespace only upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "   " }},
+		{name: "interior space upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "t3-upstream a" }},
+		{name: "interior NBSP upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].UpstreamAPIKey = "t3-upstream\u00a0a" }},
+		{name: "duplicate upstream key", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[1].UpstreamAPIKey = "t3-upstream-a" }},
+		{name: "malformed flag set reuses upstream key", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Cells[0].UpstreamAPIKey = "Secret@123"
+			m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"Secret@123"}
+		}},
+		{name: "malformed flag set reuses downstream credential", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Credentials[0].Credential = "Secret@123"
+			m.MultiEnvironment.Cells[0].FlagSetsFilter = []string{"Secret@123"}
+		}},
+		{name: "missing bolt path", mutate: func(m *pconf.Main) { m.MultiEnvironment.Cells[0].BoltPath = "" }},
+		{name: "bolt-to-bolt alias", mutate: func(m *pconf.Main) {
+			m.MultiEnvironment.Cells[1].BoltPath = currentDirectoryPathAlias(m.MultiEnvironment.Cells[0].BoltPath)
+		}},
+		{name: "snapshot-to-snapshot alias", mutate: func(m *pconf.Main) {
+			sharedSnapshot := filepath.Join(filepath.Dir(m.MultiEnvironment.Cells[0].BoltPath), "shared.snapshot")
+			m.MultiEnvironment.Cells[0].SnapshotPath = sharedSnapshot
+			m.MultiEnvironment.Cells[1].SnapshotPath = currentDirectoryPathAlias(sharedSnapshot)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, cellsDir := startMultiEnvironmentRejectionConfig(t, "t3")
+			tc.mutate(cfg)
+			runStartupRejectionWithExpectation(t, cfg, cellsDir, func() string {
+				validationErr := pconf.ValidateMultiEnvironment(cfg)
+				if validationErr == nil {
+					t.Fatal("invalid multi-environment test fixture was accepted")
+				}
+				return validationErr.Error()
+			})
+		})
+	}
+}
+
+func TestStartRejectsEnabledMultiEnvironmentUntilRuntimeWiring(t *testing.T) {
+	cfg, cellsDir := startMultiEnvironmentRejectionConfig(t, "t69")
+	// Listener, runtime and worker entry-point observation is outside FME-22953 scope.
+	// This test uses only existing construction seams and residual state.
+	runStartupRejection(t, cfg, cellsDir, "multi-environment startup is not wired in this version")
 }
 
 // Redis empty and cloud down with no snapshot file: Start returns an InitError with ExitTaskInitialization.

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/optimized"
@@ -33,6 +34,8 @@ type ProxyRuleBasedSegmentsStorageImpl struct {
 	mtx           sync.RWMutex
 	writeMtx      sync.Mutex // serializes each complete publish-plus-Bolt sequence of Update and ReplaceAll
 	historic      optimized.HistoricChangesRB
+	newHistory    func() optimized.HistoricChangesRB
+	buildSnapshot func([]dtos.RuleBasedSegmentDTO, []dtos.RuleBasedSegmentDTO, int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error)
 	redis         redisstate.RuleBasedSegmentWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
 }
@@ -190,11 +193,15 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 
 // All call is forwarded to the snapshot
 func (p *ProxyRuleBasedSegmentsStorageImpl) All() []dtos.RuleBasedSegmentDTO {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.All()
 }
 
 // ChangeNumber returns the current change number
 func (p *ProxyRuleBasedSegmentsStorageImpl) ChangeNumber() (int64, error) {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.ChangeNumber()
 }
 
@@ -207,33 +214,60 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) OldestKnownCN() int64 {
 
 // Contains checks if the given rule-based segments are present in storage
 func (p *ProxyRuleBasedSegmentsStorageImpl) Contains(rbs []string) bool {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.Contains(rbs)
 }
 
 // GetRuleBasedSegmentByName retrieves a rule-based segment by name
 func (p *ProxyRuleBasedSegmentsStorageImpl) GetRuleBasedSegmentByName(name string) (*dtos.RuleBasedSegmentDTO, error) {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.GetRuleBasedSegmentByName(name)
 }
 
 // LargeSegments call is forwarded to the snapshot
 func (p *ProxyRuleBasedSegmentsStorageImpl) LargeSegments() *set.ThreadUnsafeSet {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.LargeSegments()
+}
+
+// makeHistory returns the injected history builder, or the production one when no hook is set.
+func (p *ProxyRuleBasedSegmentsStorageImpl) makeHistory() optimized.HistoricChangesRB {
+	if p.newHistory != nil {
+		return p.newHistory()
+	}
+	return optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
+}
+
+// makeSnapshot builds the replacement snapshot through the injected hook, or the production constructor when no hook is set.
+func (p *ProxyRuleBasedSegmentsStorageImpl) makeSnapshot(active, archived []dtos.RuleBasedSegmentDTO, cn int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
+	if p.buildSnapshot != nil {
+		return p.buildSnapshot(active, archived, cn)
+	}
+	replacement := mutexmap.NewRuleBasedSegmentsStorage()
+	if err := replacement.Update(active, archived, cn); err != nil {
+		return nil, err
+	}
+	return replacement, nil
 }
 
 // ReplaceAll replaces the snapshot, the history and the rule-based segment cursor with rbs at changeNumber. Entities absent from
 // rbs are removed. The Bolt replacement commits before local state is published, so a failed write leaves the
 // previous serving snapshot intact.
-func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegmentDTO, cn int64) error {
+func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegmentDTO, cn int64) (err error) {
 	p.writeMtx.Lock()
 	defer p.writeMtx.Unlock()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("replacing rule-based segment snapshot, history and cursor: %v", recovered)
+			p.logger.Error(fmt.Sprintf("replacing rule-based segment snapshot, history and cursor panicked (%T)\n%s", recovered, debug.Stack()))
+		}
+	}()
 
-	incoming := make(map[string]struct{}, len(rbs))
-	for idx := range rbs {
-		incoming[rbs[idx].Name] = struct{}{}
-	}
-
-	historic := optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
-	historic.Update(rbs, nil, cn)
+	history := p.makeHistory()
+	history.Update(rbs, nil, cn)
 	active := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
 	archived := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
 	for _, rb := range rbs {
@@ -243,40 +277,41 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 			archived = append(archived, rb)
 		}
 	}
+	replacement, err := p.makeSnapshot(active, archived, cn)
+	if err != nil {
+		return fmt.Errorf("building rule-based segment replacement: %w", err)
+	}
 
 	if err := p.db.ReplaceAllWithError(rbs, cn); err != nil {
 		return fmt.Errorf("error persisting replaced rule-based segments: %w", err)
 	}
 
 	p.mtx.Lock()
-	var stale []dtos.RuleBasedSegmentDTO
-	for _, rb := range p.snapshot.All() {
-		if _, ok := incoming[rb.Name]; !ok {
-			stale = append(stale, rb)
-		}
-	}
-	err := p.snapshot.Update(active, append(stale, archived...), cn)
-	p.historic = historic
+	p.snapshot = replacement
+	p.historic = history
 	p.oldestKnownCN = cn
 	p.mtx.Unlock()
-	if err != nil {
-		return fmt.Errorf("error replacing rule-based segments snapshot: %w", err)
-	}
 	return nil
 }
 
 // RuleBasedSegmentNames retrieves the names of all rule-based segments
 func (p *ProxyRuleBasedSegmentsStorageImpl) RuleBasedSegmentNames() ([]string, error) {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.RuleBasedSegmentNames()
 }
 
 // Segments retrieves the names of all segments used in rule-based segments
 func (p *ProxyRuleBasedSegmentsStorageImpl) Segments() *set.ThreadUnsafeSet {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.Segments()
 }
 
 // SetChangeNumber sets the change number
 func (p *ProxyRuleBasedSegmentsStorageImpl) SetChangeNumber(cn int64) error {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
 	return p.snapshot.SetChangeNumber(cn)
 }
 
@@ -390,6 +425,8 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) setStartingPointLocked(cn int64) {
 
 // FetchMany fetches rule-based segments in the storage and returns an array of rule-based segments dtos
 func (p *ProxyRuleBasedSegmentsStorageImpl) FetchMany(rbsNames []string) map[string]*dtos.RuleBasedSegmentDTO {
+	p.mtx.RLock()
+	defer p.mtx.RUnlock()
 	return p.snapshot.FetchMany(rbsNames)
 }
 
