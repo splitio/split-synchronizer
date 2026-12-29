@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,7 +148,7 @@ func TestGenerationPinResponsesUseProductionBounds(t *testing.T) {
 			Body:       []byte("body"),
 			Successful: true,
 		}
-		for i := 0; i < 64; i++ {
+		for i := 0; i < generationResponseCacheEntries; i++ {
 			response.Key.Route = fmt.Sprintf("route-%02d", i)
 			if !pin.Responses().Put(response) {
 				t.Fatalf("production generation refused entry %d", i)
@@ -155,12 +156,12 @@ func TestGenerationPinResponsesUseProductionBounds(t *testing.T) {
 		}
 		response.Key.Route = "route-overflow"
 		if pin.Responses().Put(response) {
-			t.Fatal("production generation accepted entry 65")
+			t.Fatal("production generation accepted an entry past its cap")
 		}
 	})
 
 	t.Run("byte_cap", func(t *testing.T) {
-		const wantBytes = int64(1 << 20)
+		const wantBytes = generationResponseCacheBytes
 		pin := newPin(t)
 		response := caching.GenerationResponse{
 			Key:        caching.GenerationKey{GenerationIdentity: caching.GenerationIdentity{Cell: "cell-a", Generation: 1}, Route: "splitChanges"},
@@ -210,19 +211,20 @@ func validateTestSnapshot(snapshot GenerationSnapshot) error {
 	return nil
 }
 
-func generationCloseWaiterAtTopFrame(targetFrame string, buffer []byte) ([]byte, bool) {
+func generationCloseWaiterInFrame(target uint64, targetFrame string, buffer []byte) ([]byte, bool) {
 	for {
 		n := runtime.Stack(buffer, true)
 		if n == len(buffer) {
 			buffer = make([]byte, 2*len(buffer))
 			continue
 		}
+		headerPrefix := "goroutine " + strconv.FormatUint(target, 10) + " [chan receive]"
 		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
-			lines := strings.Split(stack, "\n")
-			if len(lines) < 2 || !strings.Contains(lines[0], "[chan receive]") {
+			header, _, _ := strings.Cut(stack, "\n")
+			if !strings.HasPrefix(header, headerPrefix) {
 				continue
 			}
-			if strings.HasPrefix(strings.TrimSpace(lines[1]), targetFrame+"(") {
+			if strings.Contains(stack, "\n"+targetFrame+"(") {
 				return buffer, true
 			}
 		}
@@ -230,7 +232,7 @@ func generationCloseWaiterAtTopFrame(targetFrame string, buffer []byte) ([]byte,
 	}
 }
 
-func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-chan error) (error, bool) {
+func awaitGenerationCloseWaiter(t *testing.T, target uint64, targetFrame string, laterDone <-chan error) (error, bool) {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -239,7 +241,7 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 	defer poll.Stop()
 	for {
 		var found bool
-		buffer, found = generationCloseWaiterAtTopFrame(targetFrame, buffer)
+		buffer, found = generationCloseWaiterInFrame(target, targetFrame, buffer)
 		if found {
 			return nil, false
 		}
@@ -248,7 +250,7 @@ func awaitGenerationCloseWaiter(t *testing.T, targetFrame string, laterDone <-ch
 			t.Error("later close returned before entering its completion wait")
 			return err, true
 		case <-deadline.C:
-			t.Errorf("later close did not enter completion wait at top frame %s", targetFrame)
+			t.Errorf("later close did not enter completion wait in %s", targetFrame)
 			return nil, false
 		case <-poll.C:
 		}
@@ -294,8 +296,12 @@ func runGatedConcurrentClose(
 		checkImmediateState()
 	}
 
-	go func() { laterDone <- laterClose() }()
-	laterErr, laterReturned := awaitGenerationCloseWaiter(t, laterWaitFrame, laterDone)
+	laterStarted := make(chan uint64, 1)
+	go func() {
+		laterStarted <- captureTestGoroutineID()
+		laterDone <- laterClose()
+	}()
+	laterErr, laterReturned := awaitGenerationCloseWaiter(t, <-laterStarted, laterWaitFrame, laterDone)
 	finish()
 	firstErr := receive("first", firstDone)
 	if !laterReturned {

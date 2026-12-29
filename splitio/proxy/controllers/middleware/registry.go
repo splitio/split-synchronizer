@@ -121,12 +121,17 @@ func (r *CredentialRegistry) Resolve(credential string) (CredentialResolution, e
 
 // Authorize returns the binding for a credential only when it grants the requested route scope.
 func (r *CredentialRegistry) Authorize(credential, scope string) (CredentialResolution, error) {
-	resolution, err := r.Resolve(credential)
-	if err != nil {
-		return CredentialResolution{}, err
+	if r == nil {
+		return CredentialResolution{}, ErrUnknownCredential
+	}
+	// Check the internal binding first so denied and unknown requests never copy scopes.
+	resolution, ok := r.bindings[credential]
+	if !ok {
+		return CredentialResolution{}, ErrUnknownCredential
 	}
 	if !resolution.HasScope(scope) {
 		return CredentialResolution{}, ErrForbiddenScope
 	}
+	resolution.scopes = resolution.Scopes()
 	return resolution, nil
 }

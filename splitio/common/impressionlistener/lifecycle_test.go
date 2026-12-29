@@ -22,6 +22,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// stoppedQueuedOutcomes are the final counters for one in-flight and one queued bulk at a blocking Stop.
+var stoppedQueuedOutcomes = []impressionlistener.ListenerLossCounters{
+	{Delivered: 1, Undrained: 1},
+	{Delivered: 2},
+}
+
 func TestListenerTimeoutLossAndDrain(t *testing.T) {
 	impressions := []impressionlistener.ImpressionsForListener{{
 		TestName: "flag",
@@ -174,10 +180,8 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 				}
 				counters := listener.LossCounters()
 				if test.queueAnother {
-					assert.GreaterOrEqual(t, counters.Delivered, int64(1))
-					assert.Equal(t, int64(2), counters.Delivered+counters.TransportErrors+counters.Undrained)
-					assert.Zero(t, counters.QueueFull)
-					assert.Zero(t, counters.TransportErrors)
+					// After Stop the worker may post the queued bulk or leave it, so both outcomes are legal.
+					assert.Contains(t, stoppedQueuedOutcomes, counters)
 				} else {
 					assert.Equal(t, test.wantFinal, counters)
 				}
@@ -244,11 +248,7 @@ func TestListenerTimeoutLossAndDrain(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("Drain did not join the worker")
 		}
-		counters := listener.LossCounters()
-		assert.GreaterOrEqual(t, counters.Delivered, int64(1))
-		assert.Equal(t, int64(2), counters.Delivered+counters.TransportErrors+counters.Undrained)
-		assert.Zero(t, counters.QueueFull)
-		assert.Zero(t, counters.TransportErrors)
+		assert.Contains(t, stoppedQueuedOutcomes, listener.LossCounters())
 	})
 
 	t.Run("expired drain counts queued and in flight work as undrained", func(t *testing.T) {

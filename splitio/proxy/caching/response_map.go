@@ -22,6 +22,13 @@ func NewResponseMap(maxEntries int, maxBytes int64) *ResponseMap {
 	}
 }
 
+// Stats reports the retained entry count and byte size.
+func (m *ResponseMap) Stats() (entries int, bytes int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.entries), m.bytes
+}
+
 // Get returns a deep copy of the response for key.
 func (m *ResponseMap) Get(key GenerationKey) (GenerationResponse, bool) {
 	response, hit, _ := m.GetCharged(key, nil)

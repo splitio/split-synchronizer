@@ -166,11 +166,9 @@ func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight
 		return GenerationResponse{}, err
 	}
 	response, err := fn(ctx)
-	promote := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-	if promote {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
+	// Only the leader's own cancellation hands the flight to a waiter. Errors from fn are shared.
+	if ctx.Err() != nil {
+		err = ctx.Err()
 		c.finish(key, flight, GenerationResponse{}, nil, true)
 		finished = true
 		return GenerationResponse{}, err
