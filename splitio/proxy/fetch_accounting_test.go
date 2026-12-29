@@ -67,7 +67,7 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			cellAStarted <- captureTestGoroutineID()
 			runCell("A", 2)
 		}()
-		requireSelectBlockedGoroutine(t, cellAStarted, "cell A weighted acquisition")
+		requireSelectBlockedGoroutine(t, cellAStarted, "cell A weighted acquisition", acquireFrame)
 		releaseFirst()
 		// A is already queued. Observe B's own goroutine before releasing capacity.
 		cellBStarted := make(chan uint64, 1)

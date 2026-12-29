@@ -149,7 +149,7 @@ func TestLargeSegmentEntityAndCursorCommitOrRollbackAtomically(t *testing.T) {
 		})
 	}
 
-	t.Run("commit rollback", func(t *testing.T) {
+	t.Run("real bolt commit failure rollback", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "large.db")
 		db, store := openLargeSegmentStoreForTest(t, path)
 		previous := largeSegmentEntityForTest(t, "large", 10, "key-a", "key-b")
