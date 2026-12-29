@@ -171,8 +171,19 @@ func validateMultiEnvironment(config *Main) error {
 		return errors.New("multi-environment mode requires at least one cell")
 	}
 	cells := make(map[string]struct{}, len(multi.Cells))
-	environmentIDs := make(map[string]struct{}, len(multi.Cells))
 	upstreamKeys := make(map[string]struct{}, len(multi.Cells))
+	if err := validateCells(config, cells, upstreamKeys); err != nil {
+		return err
+	}
+	if err := validateCredentials(config, cells, upstreamKeys); err != nil {
+		return err
+	}
+	return validateResources(config)
+}
+
+func validateCells(config *Main, cells, upstreamKeys map[string]struct{}) error {
+	multi := &config.MultiEnvironment
+	environmentIDs := make(map[string]struct{}, len(multi.Cells))
 	paths := make(map[string]string, 2*len(multi.Cells))
 	for i := range multi.Cells {
 		cell := &multi.Cells[i]
@@ -261,7 +272,11 @@ func validateMultiEnvironment(config *Main) error {
 	if err := persistent.ValidateUniqueCellPaths(paths); err != nil {
 		return fmt.Errorf("multi-environment database paths: %w", err)
 	}
+	return nil
+}
 
+func validateCredentials(config *Main, cells, upstreamKeys map[string]struct{}) error {
+	multi := &config.MultiEnvironment
 	if len(multi.Credentials) == 0 {
 		return errors.New("multi-environment mode requires at least one credential")
 	}
@@ -319,7 +334,11 @@ func validateMultiEnvironment(config *Main) error {
 			scopes[scope] = struct{}{}
 		}
 	}
+	return nil
+}
 
+func validateResources(config *Main) error {
+	multi := &config.MultiEnvironment
 	maxInt := int64(^uint(0) >> 1)
 	if config.Initialization.TimeoutMs <= 0 {
 		return errors.New("initialization.timeoutMS must be positive")

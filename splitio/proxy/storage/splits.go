@@ -79,14 +79,6 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
-		newHistory: func() optimized.HistoricChanges {
-			return optimized.NewHistoricSplitChanges(splitHistoryCapacity)
-		},
-		buildSnapshot: func(active, archived []dtos.SplitDTO, cn int64) *mutexmap.MMSplitStorage {
-			replacement := mutexmap.NewMMSplitStorage(flagSets)
-			replacement.Update(active, archived, cn)
-			return replacement
-		},
 	}
 	if restoreBackup {
 		if cn, ok := disk.ServedTillCap(); ok {
@@ -440,7 +432,11 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 		}
 	}()
 
-	history := p.newHistory()
+	newHistory := p.newHistory
+	if newHistory == nil {
+		newHistory = func() optimized.HistoricChanges { return optimized.NewHistoricSplitChanges(splitHistoryCapacity) }
+	}
+	history := newHistory()
 	history.Update(splits, nil, changeNumber)
 	active := make([]dtos.SplitDTO, 0, len(splits))
 	archived := make([]dtos.SplitDTO, 0, len(splits))
@@ -451,7 +447,15 @@ func (p *ProxySplitStorageImpl) ReplaceAll(splits []dtos.SplitDTO, changeNumber 
 			archived = append(archived, split)
 		}
 	}
-	replacement := p.buildSnapshot(active, archived, changeNumber)
+	buildSnapshot := p.buildSnapshot
+	if buildSnapshot == nil {
+		buildSnapshot = func(active, archived []dtos.SplitDTO, cn int64) *mutexmap.MMSplitStorage {
+			replacement := mutexmap.NewMMSplitStorage(p.flagSets)
+			replacement.Update(active, archived, cn)
+			return replacement
+		}
+	}
+	replacement := buildSnapshot(active, archived, changeNumber)
 
 	if err := p.db.ReplaceAllWithError(splits, changeNumber); err != nil {
 		return err

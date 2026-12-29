@@ -78,16 +78,6 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 		historic:      historic,
 		logger:        logger,
 		oldestKnownCN: initialCN,
-		newHistory: func() optimized.HistoricChangesRB {
-			return optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
-		},
-		buildSnapshot: func(active, archived []dtos.RuleBasedSegmentDTO, cn int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
-			replacement := mutexmap.NewRuleBasedSegmentsStorage()
-			if err := replacement.Update(active, archived, cn); err != nil {
-				return nil, err
-			}
-			return replacement, nil
-		},
 	}
 	if restoreBackup {
 		if cn, ok := disk.ServedTillCap(); ok {
@@ -256,7 +246,13 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 		}
 	}()
 
-	history := p.newHistory()
+	newHistory := p.newHistory
+	if newHistory == nil {
+		newHistory = func() optimized.HistoricChangesRB {
+			return optimized.NewHistoricRBChanges(ruleBasedSegmentHistoryCapacity)
+		}
+	}
+	history := newHistory()
 	history.Update(rbs, nil, cn)
 	active := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
 	archived := make([]dtos.RuleBasedSegmentDTO, 0, len(rbs))
@@ -267,7 +263,17 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ReplaceAll(rbs []dtos.RuleBasedSegme
 			archived = append(archived, rb)
 		}
 	}
-	replacement, err := p.buildSnapshot(active, archived, cn)
+	buildSnapshot := p.buildSnapshot
+	if buildSnapshot == nil {
+		buildSnapshot = func(active, archived []dtos.RuleBasedSegmentDTO, cn int64) (*mutexmap.RuleBasedSegmentsStorageImpl, error) {
+			replacement := mutexmap.NewRuleBasedSegmentsStorage()
+			if err := replacement.Update(active, archived, cn); err != nil {
+				return nil, err
+			}
+			return replacement, nil
+		}
+	}
+	replacement, err := buildSnapshot(active, archived, cn)
 	if err != nil {
 		return fmt.Errorf("building rule-based segment replacement: %w", err)
 	}
