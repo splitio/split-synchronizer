@@ -190,7 +190,7 @@ type cellSeen struct {
 
 // validateCells validates each cell in order and returns the cell references and upstream API keys
 // that validateCredentials needs.
-func validateCells(config *Main) (cells, upstreamKeys map[string]struct{}, err error) {
+func validateCells(config *Main) (map[string]struct{}, map[string]struct{}, error) {
 	multi := &config.MultiEnvironment
 	seen := &cellSeen{
 		references:     make(map[string]struct{}, len(multi.Cells)),
