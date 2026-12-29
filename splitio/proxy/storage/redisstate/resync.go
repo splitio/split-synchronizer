@@ -417,10 +417,7 @@ func segmentAhead(s SegmentState, field string, fields map[string]string) bool {
 // cursor over a partial segment.
 func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]string, frozen bool) error {
 	if segmentAhead(s, field, fields) {
-		if stored := storedCursor(fields, field); stored >= 0 {
-			g := w.freezeOf(field)
-			g.last, g.hasLast = stored, true
-		}
+		w.recordStoredCursor(field, fields)
 		return nil
 	}
 	if !frozen && storedCursor(fields, field) >= s.ChangeNumber {
@@ -429,10 +426,7 @@ func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]str
 			return fmt.Errorf("checking segment %q: %w", s.Name, err)
 		}
 		if intact {
-			if stored := storedCursor(fields, field); stored >= 0 {
-				g := w.freezeOf(field)
-				g.last, g.hasLast = stored, true
-			}
+			w.recordStoredCursor(field, fields)
 			return nil
 		}
 		w.logger.Warning(fmt.Sprintf("redis state: segment %s has a current cursor but a different key count in Redis, rewriting it", s.Name))
@@ -445,6 +439,17 @@ func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]str
 		return fmt.Errorf("writing segment %q: %w", s.Name, err)
 	}
 	return nil
+}
+
+// recordStoredCursor retains the cursor Redis actually acknowledged for an intact segment.
+// Missing or invalid cursors must not manufacture a lost-write expectation.
+func (w *Writer) recordStoredCursor(field string, fields map[string]string) {
+	stored := storedCursor(fields, field)
+	if stored < 0 {
+		return
+	}
+	g := w.freezeOf(field)
+	g.last, g.hasLast = stored, true
 }
 
 // storedCursor parses only the decimal integer grammar accepted by the Lua isint guard; anything else means missingCursor.
@@ -587,22 +592,24 @@ func (w *Writer) startupPurge() error {
 	return nil
 }
 
-// purgeLastCount returns the count of the last PurgeScript call. It uses GET, never HGETALL: the meta hash grows with segments.
+var errPurgeCountInvalid = errors.New("redis state: reading the purge count: invalid cursor")
+
+// purgeLastCount returns the count of the last PurgeScript call. It retries GET failures, but a deterministic parse
+// refusal is terminal and sanitized because ParseCursor includes the corrupt value in its error text.
 func (w *Writer) purgeLastCount() (int64, error) {
-	var n int64
+	var raw string
 	err := w.retry("purge count read", func() error {
-		raw, e := w.client.Get(w.keys.Unprefixed().PurgeLast())
-		if e != nil {
-			return e
-		}
-		n, e = ParseCursor(raw)
-		if e != nil {
-			return errors.New("redis state: reading the purge count: invalid cursor")
-		}
-		return nil
+		var e error
+		raw, e = w.client.Get(w.keys.Unprefixed().PurgeLast())
+		return e
 	})
 	if err != nil {
 		return 0, err
+	}
+	n, err := ParseCursor(raw)
+	if err != nil {
+		w.recordPurgeCountInvalid(errPurgeCountInvalid)
+		return 0, fmt.Errorf("%w: %w", errDropped, errPurgeCountInvalid)
 	}
 	return n, nil
 }

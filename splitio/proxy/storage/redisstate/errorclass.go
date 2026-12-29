@@ -16,12 +16,20 @@ func errorClassOf(err error) string {
 		return ""
 	}
 	msg := err.Error()
+	var reply interface {
+		error
+		RedisError()
+	}
+	if errors.As(err, &reply) {
+		msg = reply.Error()
+	}
 	head := errHead(msg)
 	var netErr net.Error
 	switch {
 	case head == "READONLY":
 		return "readonly"
 	case head == PurgeInvalidMarker:
+		// Member payload can contain ACL/OOM text; the structural marker, not that payload, defines this class.
 		return errorClassUnknown
 	case head == "NOAUTH", head == "WRONGPASS":
 		return "auth"

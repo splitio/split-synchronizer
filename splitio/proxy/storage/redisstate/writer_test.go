@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"reflect"
 	"runtime"
@@ -859,7 +860,7 @@ func TestWriterSuccess(t *testing.T) {
 	args := calls[0].args
 	assert.Equal(t, wtFingerprint, args[0])
 	assert.Len(t, args, 5+4+1+2, "ARGV carries no clock: the script reads Redis TIME; expected, owner and token are the last three args")
-	assert.Equal(t, noCursor, args[len(args)-3])
+	assert.Equal(t, noCursor, args[len(args)-expectedCursorFromEnd])
 	assert.Equal(t, testOwner, args[len(args)-2])
 	assert.Equal(t, testToken, args[len(args)-1])
 	assert.Equal(t, e.opts.Retention.Milliseconds(), args[1])
@@ -4464,28 +4465,50 @@ func TestStartupPurgeInvalidCountSanitizesControlMarkers(t *testing.T) {
 	}
 }
 
-func TestPurgeCountInvalidOnceIsRetried(t *testing.T) {
+func TestPurgeCountGetErrorIsRetried(t *testing.T) {
 	opts := wtOptions()
 	opts.MaxAttempts = 2
 	e := newWtEnv(t, opts)
 	var calls atomic.Int64
-	client := &purgeCountGetClient{wtClient: e.client, get: func() (string, error) {
+	e.w.client = &purgeCountGetClient{wtClient: e.client, get: func() (string, error) {
 		if calls.Add(1) == 1 {
-			return "invalid", nil
+			return "", errors.New("temporary GET failure")
 		}
 		return "0", nil
 	}}
-	e.w.client = client
+
 	n, err := e.w.purgeLastCount()
 	require.NoError(t, err)
 	assert.Zero(t, n)
-	assert.Equal(t, int64(2), calls.Load(), "the parse failure is retried with a fresh GET")
+	assert.Equal(t, int64(2), calls.Load(), "only the external GET failure is retried")
+}
+
+func TestPurgeCountInvalidIsNotRetried(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 2
+	e := newWtEnv(t, opts)
+	var calls atomic.Int64
+	const raw = "corrupt-cursor"
+	client := &purgeCountGetClient{wtClient: e.client, get: func() (string, error) {
+		calls.Add(1)
+		return raw, nil
+	}}
+	e.w.client = client
+	n, err := e.w.purgeLastCount()
+	require.ErrorIs(t, err, errDropped)
+	assert.Zero(t, n)
+	assert.Equal(t, int64(1), calls.Load(), "a deterministic parse failure must not cause another GET")
+	status := e.w.Status()
+	assert.False(t, status.Healthy)
+	assert.Equal(t, errorClassUnknown, status.ErrorClass)
+	assert.Zero(t, status.FailedRounds, "a local parse refusal is not a transient failed round")
+	assert.NotContains(t, status.LastError, raw, "the corrupt value is never echoed")
 
 	client.get = func() (string, error) { calls.Add(1); return "1", nil }
 	n, err = e.w.purgeLastCount()
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n, "a later successful purge uses its new count")
-	assert.Equal(t, int64(3), calls.Load())
+	assert.Equal(t, int64(2), calls.Load())
 }
 
 func TestStartupPurgeLogsPurgeInvalidTargetAndMember(t *testing.T) {
@@ -5005,7 +5028,7 @@ func TestSecondStartDoesNotProbeRedis(t *testing.T) {
 }
 
 // The tests below run against their own redis-server on a free port (never 6379): CLIENT PAUSE, ACL and wrong-typed keys
-// change server state. They skip when redis-server is not on PATH.
+// change server state. They skip when redis-server is not on PATH unless PURGE_OOM_TEST=1 requires it.
 
 type ftServer struct {
 	port     int
@@ -5021,7 +5044,12 @@ func ftStartRedis(t *testing.T) *ftServer {
 func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *ftServer {
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
-	require.NoError(t, err, "redis-server is required on PATH for private Redis tests")
+	if err != nil {
+		if os.Getenv("PURGE_OOM_TEST") == "1" {
+			require.NoError(t, err, "redis-server is required by the isolated test runner")
+		}
+		t.Skip("redis-server is not on PATH; skipping private Redis tests")
+	}
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")

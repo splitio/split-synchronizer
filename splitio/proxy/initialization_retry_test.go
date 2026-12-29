@@ -143,7 +143,7 @@ func TestWarmRetryJoinsPreviousManagerStart(t *testing.T) {
 		if got.retry == nil || got.err != errRetrying {
 			t.Fatalf("warm start returned retry=%v err=%v, want the background retry", got.retry, got.err)
 		}
-		go got.retry.Start()
+		got.retry.Start()
 		synctest.Wait()
 		select {
 		case <-manager.secondStarted:
@@ -152,7 +152,7 @@ func TestWarmRetryJoinsPreviousManagerStart(t *testing.T) {
 		}
 
 		// The second Start has reported Error but remains blocked. No backoff may launch a third Start yet.
-		time.Sleep(10 * time.Minute)
+		time.Sleep(warmStartBackoffCap)
 		synctest.Wait()
 		select {
 		case <-manager.thirdStarted:
@@ -167,7 +167,7 @@ func TestWarmRetryJoinsPreviousManagerStart(t *testing.T) {
 		default:
 			t.Fatal("second Manager.Start did not return after it was released")
 		}
-		time.Sleep(10 * time.Minute)
+		time.Sleep(warmStartBackoffCap)
 		synctest.Wait()
 		select {
 		case <-manager.thirdStarted:

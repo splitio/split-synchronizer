@@ -720,6 +720,7 @@ const (
 	coldStartMaxAttempts = 5
 	coldStartBackoffBase = time.Second
 	coldStartBackoffCap  = 30 * time.Second
+	warmStartBackoffCap  = 10 * time.Minute
 )
 
 // coldStartSleep waits between cold start attempts. Tests replace it to avoid real sleeps.
@@ -757,6 +758,8 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 			onReady()
 			return true
 		case synchronizer.Error:
+			// The production ManagerImpl returns after sending Error. Join done before retrying so an alternate
+			// implementation that outlives its Error notification cannot overlap the next Start.
 			select {
 			case <-done:
 			case <-cancel:
@@ -820,7 +823,7 @@ func (r *initialSyncRetry) unlessStopped(launch func()) bool {
 
 func (r *initialSyncRetry) Start() {
 	go func() {
-		boff := backoff.New(2, 10*time.Minute)
+		boff := backoff.New(2, warmStartBackoffCap)
 		for {
 			select {
 			case <-r.cancel:

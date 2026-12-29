@@ -70,14 +70,33 @@ local function checkFence(leaseKey, metaKey, owner, token)
     error('PROXY_FENCED')
   end
 end
+
+local function checkExpected(metaKey, field, expectedRaw)
+  local expected = tonumber(expectedRaw)
+  if expected < 0 then
+    return nil
+  end
+  local raw = redis.call('HGET', metaKey, field)
+  if isint(raw) and tonumber(raw) >= expected then
+    return nil
+  end
+  local observed = raw
+  if raw == false or raw == nil then
+    observed = 'missing'
+  elseif not isint(raw) then
+    observed = 'invalid'
+  end
+  return redis.error_reply('PROXY_LOST_WRITE expected=' .. expectedRaw .. ' observed=' .. observed)
+end
 `
 
 // luaExpire defines expireEntities, the one purge helper shared by the standalone purge (strict) and the inline expiry of
-// the entity script (lenient). It selects up to limit rows of the removal clock older than cutoff, then for every valid
-// row deletes the data, writes max(existing watermark, row CN) into the purged zset, and only then removes the index and
-// removal retry evidence, all in the one script call. The data delete comes first so Redis can free memory before the
-// watermark write at maxmemory; a refused watermark leaves enough evidence for a retry. A row is valid when the index
-// holds a numeric change number for it. Strict mode raises
+// the entity script (lenient). It selects up to limit rows of the removal clock older than cutoff. For every valid row it
+// writes max(existing watermark, row CN), removes index/removal evidence, and deletes data last, all in one script call.
+// A denied watermark leaves readable data and retry evidence; a denied removal can leave only the watermark, which the
+// reader ignores and a retry reuses. Before the rows, one HDEL of the empty field is the first write-flagged command, so
+// Redis admits later deny-OOM writes at maxmemory. The empty field cannot hold a valid entity. A row is valid when the
+// index holds a numeric change number for it. Strict mode raises
 // PROXY_PURGE_INVALID with the safely quoted member before any write when a selected row is invalid. Lenient mode leaves an
 // invalid row untouched, so
 // a resync can rebuild its index entry. Lenient mode pages past invalid rows but inspects at most 10 x limit removal
@@ -111,15 +130,18 @@ const luaExpire = `local function expireEntities(dataKey, indexKey, removedKey, 
       end
     end
   end
+  if #names > 0 then
+    redis.call('HDEL', dataKey, '')
+  end
   for i, name in ipairs(names) do
     local cn = cns[i]
     local cur = redis.call('ZSCORE', purgedKey, name)
-    redis.call('HDEL', dataKey, name)
     if cur == false or cur == nil or tonumber(cur) < cn then
       redis.call('ZADD', purgedKey, cn, name)
     end
     redis.call('ZREM', indexKey, name)
     redis.call('ZREM', removedKey, name)
+    redis.call('HDEL', dataKey, name)
   end
   return #names
 end
@@ -156,18 +178,9 @@ checkType(KEYS[2], 'hash')
 checkType(KEYS[3], 'zset')
 checkType(KEYS[4], 'zset')
 checkType(KEYS[5], 'zset')
-local expected = tonumber(ARGV[#ARGV - 2])
-if expected >= 0 then
-  local raw = redis.call('HGET', KEYS[1], ARGV[3])
-  if not isint(raw) or tonumber(raw) < expected then
-    local observed = raw
-    if raw == false or raw == nil then
-      observed = 'missing'
-    elseif not isint(raw) then
-      observed = 'invalid'
-    end
-    return redis.error_reply('PROXY_LOST_WRITE expected=' .. ARGV[#ARGV - 2] .. ' observed=' .. observed)
-  end
+local lostWrite = checkExpected(KEYS[1], ARGV[3], ARGV[#ARGV - 2])
+if lostWrite then
+  return lostWrite
 end
 if not fp then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])
@@ -256,18 +269,9 @@ checkFence(KEYS[#KEYS], KEYS[1], ARGV[#ARGV - 1], ARGV[#ARGV])
 checkType(KEYS[2], 'zset')
 checkType(KEYS[3], 'zset')
 checkType(KEYS[4], 'zset')
-local expected = tonumber(ARGV[#ARGV - 2])
-if expected >= 0 then
-  local raw = redis.call('HGET', KEYS[1], ARGV[4])
-  if not isint(raw) or tonumber(raw) < expected then
-    local observed = raw
-    if raw == false or raw == nil then
-      observed = 'missing'
-    elseif not isint(raw) then
-      observed = 'invalid'
-    end
-    return redis.error_reply('PROXY_LOST_WRITE expected=' .. ARGV[#ARGV - 2] .. ' observed=' .. observed)
-  end
+local lostWrite = checkExpected(KEYS[1], ARGV[4], ARGV[#ARGV - 2])
+if lostWrite then
+  return lostWrite
 end
 if not fp then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1])

@@ -22,7 +22,7 @@ func lostWriteTestError() error {
 }
 
 func lostWriteExpected(args []interface{}) interface{} {
-	return args[len(args)-3]
+	return args[len(args)-expectedCursorFromEnd]
 }
 
 func TestFlagScriptRefusesLostWrite(t *testing.T) {
@@ -206,6 +206,17 @@ func TestWriterLostWriteSchedulesResync(t *testing.T) {
 	wtWaitUntil(t, "the repairing resync", func() bool {
 		return e.client.count() == 5 && e.w.Status().PendingChanges == 0 && e.w.Status().Healthy
 	})
+}
+
+func TestLostWriteFailedRoundsFollowPhysicalSuccess(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.w.recordLostWrite("flag write", lostWriteTestError())
+	st := e.w.Status()
+	assert.False(t, st.Healthy)
+	assert.Equal(t, int64(1), st.FailedRounds, "the refusal is a failed round")
+
+	e.w.recordSuccess()
+	assert.Zero(t, e.w.Status().FailedRounds, "a physical Redis success resets the counter even while degradation stays sticky")
 }
 
 func TestLostWriteGroupSendsNoCursorUntilResync(t *testing.T) {

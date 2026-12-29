@@ -3,6 +3,7 @@ package redisstate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -10,6 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type redisWireError string
+
+func (e redisWireError) Error() string { return string(e) }
+func (redisWireError) RedisError()     {}
 
 func TestErrorClassOf(t *testing.T) {
 	timeoutErr := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -36,6 +42,9 @@ func TestErrorClassOf(t *testing.T) {
 			want: "permission",
 		},
 		{name: "readonly", err: errors.New("READONLY You can't write against a read only replica."), want: "readonly"}, //nolint:revive // Redis wire text is intentionally capitalized.
+		{name: "wrapped readonly", err: fmt.Errorf("sync: %w", redisWireError("READONLY You can't write against a read only replica.")), want: "readonly"},
+		{name: "wrapped OOM", err: fmt.Errorf("purge: %w", redisWireError("OOM command not allowed when used memory > 'maxmemory'.")), want: "oom"},
+		{name: "wrapped non-Redis text stays unknown", err: fmt.Errorf("sync: %w", errors.New("READONLY You can't write against a read only replica.")), want: "unknown"}, //nolint:revive // Redis wire text is intentionally capitalized.
 		{name: "wrongtype is unknown", err: errors.New("WRONGTYPE Operation against a key holding the wrong kind of value"), want: "unknown"},
 		{name: "purge member ACL text is payload", err: errors.New(`ERR user_script:12: PROXY_PURGE_INVALID member="ACL failure"`), want: "unknown"},
 		{name: "purge member permission text is payload", err: errors.New(`ERR user_script:12: PROXY_PURGE_INVALID member="has no permissions"`), want: "unknown"},

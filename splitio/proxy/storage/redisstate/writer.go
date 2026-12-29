@@ -48,6 +48,8 @@ const (
 
 	// noCursor is the cursor argument that makes a script leave the stored cursor untouched
 	noCursor = int64(-1)
+	// expectedCursorFromEnd locates the expected cursor before owner and token in write-script arguments.
+	expectedCursorFromEnd = 3
 )
 
 var (
@@ -1827,6 +1829,7 @@ func (w *Writer) recordSuccess() {
 func (w *Writer) recordLostWrite(what string, last error) {
 	w.mtx.Lock()
 	w.stats.Healthy = false
+	w.stats.FailedRounds++
 	w.stats.LastError = last.Error()
 	w.stats.ErrorClass = errorClassUnknown
 	w.markDegradedLocked(what+" was refused after an acknowledged write was rolled back: "+last.Error(), errorClassUnknown)
@@ -1845,6 +1848,17 @@ func (w *Writer) recordDrop(what string, attempts int, last error) {
 	w.markDegradedLocked(fmt.Sprintf("%s dropped: %s", what, last.Error()), class)
 	w.mtx.Unlock()
 	w.logger.Error(fmt.Sprintf("redis state: %s dropped after %d attempts, Redis is behind the source until the next resync: %s", what, attempts, last.Error()))
+}
+
+// recordPurgeCountInvalid marks deterministic local corruption visible without counting a transient failed round.
+// The caller logs the sanitized error and requests repair through errDropped.
+func (w *Writer) recordPurgeCountInvalid(last error) {
+	w.mtx.Lock()
+	w.stats.Healthy = false
+	w.stats.LastError = last.Error()
+	w.stats.ErrorClass = errorClassUnknown
+	w.markDegradedLocked(last.Error(), errorClassUnknown)
+	w.mtx.Unlock()
 }
 
 // recordRefused marks the writer unhealthy after a permanent rejection. It logs nothing: the caller logs the skipped entity.
@@ -2003,6 +2017,10 @@ func (w *Writer) newEntity(name string, cn int64, removed bool, dto interface{})
 // buildEntityArgs returns the leading ARGV of FlagScript and RuleBasedSegmentScript: fingerprint, retentionMs,
 // cursor field, cursor, count, then name, cn, removed (0|1), json for every entity. The send path appends expected,
 // owner and token. The script tests run these args against the scripts, so positions here and in script.go change together.
+func (w *Writer) writeArgs(args []interface{}, expected int64) []interface{} {
+	return append(args, expected, w.opts.Owner, w.opts.Token)
+}
+
 func buildEntityArgs(fingerprint string, retentionMs int64, cursorField string, cursor int64, ents []entity) []interface{} {
 	args := make([]interface{}, 0, 5+4*len(ents))
 	args = append(args, fingerprint, retentionMs, cursorField, cursor, len(ents))
@@ -2237,7 +2255,7 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 		if g.hasLast && !w.resyncPass {
 			expected = g.last
 		}
-		args := append(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), expected, w.opts.Owner, w.opts.Token)
+		args := w.writeArgs(buildEntityArgs(w.fingerprint, w.opts.Retention.Milliseconds(), cursorField, cur, part), expected)
 		if err := w.eval(what, script, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
@@ -2363,7 +2381,7 @@ func (w *Writer) writeSegment(name string, adds, rems []segmentKey, cursor int64
 		if g.hasLast && !w.resyncPass {
 			expected = g.last
 		}
-		args := append(buildSegmentArgs(w.fingerprint, w.opts.Retention.Milliseconds(), name, field, cur, a, r), expected, w.opts.Owner, w.opts.Token)
+		args := w.writeArgs(buildSegmentArgs(w.fingerprint, w.opts.Retention.Milliseconds(), name, field, cur, a, r), expected)
 		if err := w.eval(fmt.Sprintf("segment %q write", name), SegmentScript, append(keys[:len(keys):len(keys)], w.keys.Lease()), args); err != nil {
 			if errors.Is(err, errDropped) {
 				g.dropped()
