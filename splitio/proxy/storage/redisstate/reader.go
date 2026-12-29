@@ -320,8 +320,9 @@ func (r *Reader) read(ctx context.Context, sink RestoreSink, retain bool) (BootS
 	if m.status != BootValid {
 		return BootState{Status: m.status, Reason: m.reason, FlagCursor: noCursor, RuleBasedSegmentCursor: noCursor}, nil
 	}
-	// The cursors are read before the entity data on purpose: a write landing in between leaves cursor <= data, which
-	// only re-syncs a little extra and never skips a change.
+	// The cursors are read before entity data on purpose. For flags, a write landing in between only re-syncs a little
+	// extra. Rule-based segments reject nonempty state at cursor <=0; segments reject entries above the reread cursor
+	// as torn instead of accepting cursor-behind-data.
 	meta, flagCursor, rbsCursor, names := m.raw, m.flagCursor, m.rbsCursor, m.names
 
 	var flags []dtos.SplitDTO
@@ -348,7 +349,7 @@ func (r *Reader) read(ctx context.Context, sink RestoreSink, retain bool) (BootS
 	if err != nil {
 		return BootState{}, err
 	}
-	if rbsCursor == noCursor && len(rbs) > 0 {
+	if rbsCursor <= 0 && len(rbs) > 0 {
 		return BootState{}, corruptf("rule-based segments stored without a cursor")
 	}
 	// Neither group has a cursor and neither holds entities: nothing was ever stored, so the state is absent. Segment
@@ -383,6 +384,13 @@ func (r *Reader) read(ctx context.Context, sink RestoreSink, retain bool) (BootS
 	}
 	if err := r.readSegments(ctx, meta, toRead, sink, retain, &state); err != nil {
 		return BootState{}, err
+	}
+	final, err := r.readMeta(ctx)
+	if err != nil {
+		return BootState{}, err
+	}
+	if final.status != BootValid {
+		return BootState{Status: final.status, Reason: final.reason, FlagCursor: noCursor, RuleBasedSegmentCursor: noCursor}, nil
 	}
 	return state, nil
 }
@@ -496,10 +504,11 @@ func (r *Reader) deliverSegment(res segmentRead, sink RestoreSink, retain bool, 
 // after both scans; a change means a writer touched the segment meanwhile (torn read: retried, then skipped). It is
 // safe to run concurrently for different segments: it only reads meta and uses the redis client.
 //
-// Contract: the stored cursor is <= the data (a writer that lands between reading meta and scanning leaves cursor <=
-// data), and the data may be a mix of change N and N+1 when a writer overlaps the scans; the cursor re-check and the
-// cardinality check below detect most overlaps, the rest is repaired by the first sync because the cursor is never
-// ahead of the data.
+// Contract: a writer can land entries after the cursor was read, leaving data above the committed cursor. The cursor
+// re-check and cardinality checks detect concurrent changes; active or removed scores above the reread cursor are
+// also torn. Bounded retry gives a committing writer time to finish. A persistent mismatch skips the whole segment
+// without a cursor; online first sync refetches it from -1. Offline restart alone cannot repair stored data, although
+// a later writer commit can make it succeed.
 func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name string) segmentRead {
 	field := r.keys.SegmentCursorField(name)
 	cursor, err := storedCursorOf(meta, field)
@@ -529,7 +538,7 @@ func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name 
 			cursor = current
 			return tornf("segment %s cursor changed while it was read", name)
 		}
-		// Checked before resolveBothSets, which drops entries and would hide a size change.
+		// Check before resolveBothSets, which drops entries and would hide a size change or future score.
 		activeCard, err := r.scoreCard(ctx, r.keys.SegmentActive(name), "segment count")
 		if err != nil {
 			return err
@@ -540,6 +549,16 @@ func (r *Reader) fetchSegment(ctx context.Context, meta map[string]string, name 
 		}
 		if activeCard != int64(len(active)) || removedCard != int64(len(removed)) {
 			return tornf("segment %s changed size while it was read", name)
+		}
+		for _, score := range active {
+			if score > cursor {
+				return tornf("segment %s has active entries above cursor %d", name, cursor)
+			}
+		}
+		for _, score := range removed {
+			if score > cursor {
+				return tornf("segment %s has removed entries above cursor %d", name, cursor)
+			}
 		}
 		resolveBothSets(active, removed)
 		seg = SegmentState{Name: name, Active: active, Removed: removed, ChangeNumber: cursor}

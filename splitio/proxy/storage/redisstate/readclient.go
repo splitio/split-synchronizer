@@ -45,7 +45,7 @@ func (c *RedisReadClient) Prefix() string {
 func (c *RedisReadClient) ConfigGet(ctx context.Context, parameter string) (string, error) {
 	values, err := c.client.ConfigGet(ctx, parameter).Result()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("config get %s: %w", parameter, err)
 	}
 	return values[parameter], nil
 }

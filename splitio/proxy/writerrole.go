@@ -251,7 +251,7 @@ func (s *redisStateSupervisor) reportAcquireError(err error) {
 	case errors.Is(err, redisstate.ErrEnvironmentMismatch):
 		s.setFault("not writer: refused: foreign fingerprint; use a different redis-state-namespace, or, only if the stored state is no longer needed, start once with force-fresh-startup and then remove it", true, redisErrMismatch)
 	case errors.Is(err, redisstate.ErrSchemaUnsupported):
-		s.setFault("not writer: refused: unsupported state schema", true, redisErrMismatch)
+		s.setFault("not writer: refused: unsupported state schema; use a different redis-state-namespace or delete the keys of that namespace", true, redisErrMismatch)
 	case errors.Is(err, redisstate.ErrLeaseReadOnly):
 		s.setFault(fmt.Sprintf("not writer: configuration error: the Redis endpoint is a read only replica (READONLY), use the primary endpoint; trying again every %s", readOnlyAcquireInterval), false, redisErrReadOnly)
 	case errors.Is(err, errWriterFactory):

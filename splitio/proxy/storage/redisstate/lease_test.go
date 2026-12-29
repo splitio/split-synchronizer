@@ -66,15 +66,28 @@ func TestLeaseAcquireOnlyOneWins(t *testing.T) {
 }
 
 func TestSchemaMissingIsVersionOne(t *testing.T) {
-	lc, keys := newLeaseTestEnv(t)
-	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "fresh"},
+		{name: "legacy", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lc, keys := newLeaseTestEnv(t)
+			ctx := context.Background()
+			if tc.legacy {
+				require.NoError(t, lc.client.HSet(ctx, keys.Meta(), FingerprintField, "fp").Err())
+			}
 
-	token, err := lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, true, false)
-	require.NoError(t, err)
-	assert.Positive(t, token)
-	schema, err := lc.client.HGet(ctx, keys.Meta(), SchemaField).Result()
-	require.NoError(t, err)
-	assert.Equal(t, SchemaVersion, schema)
+			token, err := lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, true, false)
+			require.NoError(t, err)
+			assert.Positive(t, token)
+			schema, err := lc.client.HGet(ctx, keys.Meta(), SchemaField).Result()
+			require.NoError(t, err)
+			assert.Equal(t, SchemaVersion, schema)
+		})
+	}
 }
 
 func TestAcquireRefusesUnsupportedSchema(t *testing.T) {
@@ -96,6 +109,27 @@ func TestAcquireRefusesUnsupportedSchema(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestAcquireRefusesCombinedForeignStateWithForceFresh(t *testing.T) {
+	lc, keys := newLeaseTestEnv(t)
+	ctx := context.Background()
+	require.NoError(t, lc.client.HSet(ctx, keys.Meta(), FingerprintField, "foreign", SchemaField, "2").Err())
+	beforeKeys, beforeErr := lc.client.Keys(ctx, keys.prefix+".*").Result()
+	require.NoError(t, beforeErr)
+	beforeMeta := lc.client.HGetAll(ctx, keys.Meta()).Val()
+	unrelatedKey := "unrelated-" + t.Name()
+	require.NoError(t, lc.client.Set(ctx, unrelatedKey, "value", 0).Err())
+	t.Cleanup(func() { require.NoError(t, lc.client.Del(context.Background(), unrelatedKey).Err()) })
+
+	_, err := lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, true, true)
+
+	assert.ErrorIs(t, err, ErrSchemaUnsupported)
+	afterKeys, afterErr := lc.client.Keys(ctx, keys.prefix+".*").Result()
+	require.NoError(t, afterErr)
+	assert.ElementsMatch(t, beforeKeys, afterKeys, "acquisition must not change this test's keys")
+	assert.Equal(t, beforeMeta, lc.client.HGetAll(ctx, keys.Meta()).Val())
+	assert.Zero(t, lc.client.Exists(ctx, keys.Lease()).Val())
 }
 
 // TestLeaseCallBoundHungCall covers T3: a lease call against a server that accepts and never replies returns an error

@@ -379,20 +379,35 @@ func TestOpenRedisBootReadClient(t *testing.T) {
 
 // The foreign warning names the namespace, points to force-fresh-startup and never serves the state.
 func TestForeignWarningContent(t *testing.T) {
-	cfg := bootTestConfig("")
-	keys := bootTestKeys(t, cfg)
-	client := &bootFakeClient{keys: keys, meta: bootForeignMeta(cfg, keys)}
-	calls := 0
-	logger := &bootTestLogger{}
+	for _, tc := range []struct {
+		name   string
+		schema string
+	}{
+		{name: "foreign fingerprint"},
+		{name: "foreign fingerprint and unsupported schema", schema: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := bootTestConfig("")
+			keys := bootTestKeys(t, cfg)
+			client := &bootFakeClient{keys: keys, meta: bootForeignMeta(cfg, keys)}
+			if tc.schema != "" {
+				client.meta[redisstate.SchemaField] = tc.schema
+			}
+			calls := 0
+			logger := &bootTestLogger{}
 
-	decision, err := resolveRedisBoot(cfg, logger, bootOpener(client, &calls))
+			decision, err := resolveRedisBoot(cfg, logger, bootOpener(client, &calls))
 
-	require.NoError(t, err)
-	assert.Equal(t, 1, calls)
-	assert.NotEqual(t, BootSourceRedis, decision.Source)
-	assert.True(t, logger.has("warning", "namespace boot"))
-	assert.True(t, logger.has("warning", "force-fresh-startup"))
-	assert.False(t, logger.has("info", "starting from redis state"))
+			require.NoError(t, err)
+			assert.Equal(t, 1, calls)
+			assert.NotEqual(t, BootSourceRedis, decision.Source)
+			assert.Equal(t, "foreign redis state", decision.Reason, "fingerprint-first classification is intentional")
+			assert.True(t, logger.has("warning", "namespace boot"))
+			assert.True(t, logger.has("warning", "use a different redis-state-namespace or delete the keys of that namespace"))
+			assert.True(t, logger.has("warning", "use force-fresh-startup only when the stored schema is supported"))
+			assert.False(t, logger.has("info", "starting from redis state"))
+		})
+	}
 }
 
 // A valid state with no flags, rule-based segments or segments is treated as absent and never served.
@@ -823,23 +838,24 @@ func TestBootRestorePolicyGate(t *testing.T) {
 	t.Cleanup(func() { bootMetaTimeout = originalTimeout })
 
 	type policyCase struct {
-		name        string
-		policy      *string
-		probeErr    error
-		block       bool
-		proceed     bool
-		wantWarning bool
-		wantReason  string
-		raw         string
+		name         string
+		policy       *string
+		probeErr     error
+		block        bool
+		proceed      bool
+		wantCategory string
+		wantReason   string
+		raw          string
 	}
 	cases := []policyCase{
 		{name: "exact noeviction", policy: bootPolicyString("noeviction"), proceed: true},
 		{name: "unrecognized non-allkeys policy", policy: bootPolicyString("custom-secret-policy"), proceed: true, raw: "custom-secret-policy"},
-		{name: "empty", policy: bootPolicyString(""), proceed: true, wantWarning: true},
-		{name: "probe error", probeErr: errors.New("redis secret error"), proceed: true, wantWarning: true, raw: "redis secret error"},
-		{name: "NOPERM", probeErr: errors.New("NOPERM secret permission detail"), proceed: true, wantWarning: true, raw: "NOPERM secret permission detail"},
-		{name: "unknown command", probeErr: errors.New("ERR unknown command secret"), proceed: true, wantWarning: true, raw: "ERR unknown command secret"},
-		{name: "blocked probe", block: true, proceed: true, wantWarning: true},
+		{name: "empty", policy: bootPolicyString(""), proceed: true, wantCategory: "empty-response"},
+		{name: "probe error", probeErr: errors.New("redis secret error"), proceed: true, wantCategory: "error", raw: "redis secret error"},
+		{name: "NOPERM", probeErr: errors.New("NOPERM secret permission detail"), proceed: true, wantCategory: "permission-denied", raw: "NOPERM secret permission detail"},
+		{name: "unknown command", probeErr: errors.New("ERR unknown command secret"), proceed: true, wantCategory: "command-unavailable", raw: "ERR unknown command secret"},
+		{name: "unavailable transport", probeErr: errors.New("dial tcp: connection refused secret"), proceed: true, wantCategory: "unavailable", raw: "dial tcp: connection refused secret"},
+		{name: "blocked probe", block: true, proceed: true, wantCategory: "timeout"},
 	}
 	for _, policy := range []string{"volatile-lru", "volatile-random", "volatile-ttl", "volatile-lfu"} {
 		cases = append(cases, policyCase{name: policy, policy: bootPolicyString(policy), proceed: true})
@@ -891,14 +907,14 @@ func TestBootRestorePolicyGate(t *testing.T) {
 					require.NoError(t, got.err)
 					assert.Equal(t, 1, populated.closes)
 					assert.Equal(t, 1, populated.configCalls)
-					if tc.wantWarning {
+					if tc.wantCategory != "" {
 						assert.Equal(t, 1, logger.count("warning"))
 					} else {
 						assert.Zero(t, logger.count("warning"))
 					}
 					for _, entry := range logger.entries {
 						if entry.level == "warning" {
-							assert.Equal(t, "redis maxmemory-policy check inconclusive: policy unknown; attempting to read redis state without eviction-policy confirmation", entry.msg)
+							assert.Equal(t, fmt.Sprintf("redis maxmemory-policy check inconclusive: policy unknown; attempting to read redis state without eviction-policy confirmation; category=%s", tc.wantCategory), entry.msg)
 						}
 						if tc.raw != "" {
 							assert.NotContains(t, entry.msg, tc.raw)
@@ -925,6 +941,11 @@ func TestBootRestorePolicyGate(t *testing.T) {
 					assert.Zero(t, sinkWrites, "policy refusal must precede every sink write")
 					assert.Zero(t, populated.metaReads, "policy refusal must precede ReadMeta and full reads")
 					assert.Nil(t, got.decision.State)
+					logBootSummary(logger, cfg, got.decision.Summary())
+					assert.Equal(t, 1, logger.count("warning"), "normal startup must surface the allkeys refusal exactly once")
+					assert.True(t, logger.has("warning", "redis maxmemory-policy can evict state keys"))
+					assert.Zero(t, sinkWrites)
+					assert.Zero(t, populated.metaReads)
 				})
 			}
 		})
@@ -943,7 +964,7 @@ func TestBootRefusesUnsupportedSchema(t *testing.T) {
 					cfg := bootTestConfig(snapshot)
 					client := bootPopulatedRedis(t, cfg, 0)
 					keys := bootTestKeys(t, cfg)
-					client.hashes[keys.Meta()]["schema"] = schema
+					client.hashes[keys.Meta()][redisstate.SchemaField] = schema
 					sink := &bootRecordingSink{}
 					options := []bootOption{}
 					var snapshotCalls *int
@@ -975,11 +996,7 @@ func TestBootRefusesUnsupportedSchema(t *testing.T) {
 					assert.Zero(t, sink.flags+sink.rbs+len(sink.segments))
 					assert.Equal(t, 1, client.closes)
 					logBootSummary(logger, cfg, decision.Summary())
-					if withSnapshot {
-						assert.Equal(t, 1, logger.count("warning"), "schema refusal must not be warned again by the snapshot summary")
-					} else {
-						assert.Equal(t, 2, logger.count("warning"), "a cold summary must retain the schema warning")
-					}
+					assert.Equal(t, 1, logger.count("warning"), "schema refusal must not be warned again by the boot summary")
 				})
 			}
 		})
@@ -2310,6 +2327,87 @@ func TestLogBootSummaryColdWithConfiguredSnapshotStaysInfo(t *testing.T) {
 
 		logger = &bootTestLogger{}
 		logBootSummary(logger, bootTestConfig(""), BootSummary{Source: BootSourceCold, Reason: reason})
-		assert.Equal(t, 1, logger.count("warning"), "no snapshot configured: "+reason)
+		wantWarnings := 1
+		if reason == redisstate.ReasonUnsupportedSchema {
+			wantWarnings = 0
+		}
+		assert.Equal(t, wantWarnings, logger.count("warning"), "no snapshot configured: "+reason)
 	}
+}
+
+type bootFinalMetaClient struct {
+	*bootPopulatedClient
+	meta         string
+	reads        int
+	secondSchema string
+	secondErr    error
+}
+
+func (c *bootFinalMetaClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
+	out, err := c.bootPopulatedClient.HGetAll(ctx, key)
+	if key == c.meta && err == nil {
+		c.reads++
+		if c.reads > 1 {
+			if c.secondErr != nil {
+				return nil, c.secondErr
+			}
+			if c.secondSchema != "" {
+				out[redisstate.SchemaField] = c.secondSchema
+			}
+		}
+	}
+	return out, err
+}
+
+func TestBootRefusesSchemaChangedDuringRestore(t *testing.T) {
+	cfg := bootTestConfig("")
+	keys := bootTestKeys(t, cfg)
+	client := &bootFinalMetaClient{
+		bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+		meta:                keys.Meta(),
+		secondSchema:        "2",
+	}
+	client.hashes[keys.Meta()][redisstate.SchemaField] = redisstate.SchemaVersion
+	sink := &bootRecordingSink{}
+
+	decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, func(*pconf.Main) (bootReadClient, error) {
+		return client, nil
+	}, sink)
+	require.NoError(t, err)
+	assert.Equal(t, 2, client.reads)
+	assert.Equal(t, BootSourceCold, decision.Source)
+	assert.Equal(t, redisstate.ReasonUnsupportedSchema, decision.Reason)
+	require.NotNil(t, decision.State)
+	assert.Equal(t, redisstate.BootForeign, decision.State.Status)
+	assert.Equal(t, int64(-1), decision.State.FlagCursor)
+	assert.Equal(t, int64(-1), decision.State.RuleBasedSegmentCursor)
+	assert.False(t, decision.Restore.Known)
+	assert.Zero(t, decision.Restore.Flags+decision.Restore.RuleBasedSegments+decision.Restore.Segments)
+	assert.Equal(t, 1, client.closes)
+}
+
+func TestBootDiscardsCandidateWhenFinalMetaReadFails(t *testing.T) {
+	cfg := bootTestConfig("")
+	keys := bootTestKeys(t, cfg)
+	client := &bootFinalMetaClient{
+		bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+		meta:                keys.Meta(),
+		secondErr:           errors.New("final metadata sentinel"),
+	}
+	sink := &bootRecordingSink{}
+
+	decision, err := resolveRedisBootInto(cfg, &bootTestLogger{}, func(*pconf.Main) (bootReadClient, error) {
+		return client, nil
+	}, sink)
+	require.NoError(t, err)
+	assert.Equal(t, 2, client.reads)
+	assert.Equal(t, BootSourceCold, decision.Source)
+	assert.Equal(t, "redis unreachable at boot", decision.Reason)
+	require.NotNil(t, decision.State)
+	assert.Equal(t, redisstate.BootUnreachable, decision.State.Status)
+	assert.Equal(t, int64(-1), decision.State.FlagCursor)
+	assert.Equal(t, int64(-1), decision.State.RuleBasedSegmentCursor)
+	assert.False(t, decision.Restore.Known)
+	assert.Zero(t, decision.Restore.Flags+decision.Restore.RuleBasedSegments+decision.Restore.Segments)
+	assert.Equal(t, 1, client.closes)
 }

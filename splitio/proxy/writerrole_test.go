@@ -1562,13 +1562,14 @@ func TestForeignFingerprintRefusalLogsRemedy(t *testing.T) {
 func TestSchemaUnsupportedRefusalReportsFault(t *testing.T) {
 	h := newRoleHarness(t, false, false)
 	eventually(t, func() bool { return h.sup.Status().LastError == "not writer: waiting for first cloud sync" }, "initial waiting state")
-	reason := "not writer: refused: unsupported state schema"
+	reason := "not writer: refused: unsupported state schema; use a different redis-state-namespace or delete the keys of that namespace"
 
 	h.sup.reportAcquireError(redisstate.ErrSchemaUnsupported)
 	h.sup.reportAcquireError(redisstate.ErrSchemaUnsupported)
 
 	status := h.sup.Status()
 	assert.Equal(t, reason, status.LastError)
+	assert.NotContains(t, status.LastError, "force-fresh-startup")
 	assert.True(t, status.EnvironmentMismatch)
 	assert.Equal(t, redisErrMismatch, h.sup.Snapshot().ErrorCode)
 	assert.Equal(t, 1, h.logCount("redis state: "+reason), "the schema refusal is logged once per state change")

@@ -316,6 +316,7 @@ func TestRedisReadClientConfigGetCommandAndContext(t *testing.T) {
 				cancel()
 				got, err := rc.ConfigGet(ctx, "maxmemory-policy")
 				assert.Empty(t, got)
+				assert.Contains(t, err.Error(), "config get maxmemory-policy")
 				assert.ErrorIs(t, err, context.Canceled)
 			})
 
@@ -359,10 +360,11 @@ const configHelloRESP3 = "%7\r\n" +
 	"$7\r\nmodules\r\n*0\r\n"
 
 type configRESPserver struct {
-	ln       net.Listener
-	commands chan []string
-	done     chan struct{}
-	stall    bool
+	ln           net.Listener
+	commands     chan []string
+	done         chan struct{}
+	stall        bool
+	connCloseErr error
 }
 
 func newConfigRESPserver(t *testing.T, reply string, stall bool) *configRESPserver {
@@ -372,9 +374,14 @@ func newConfigRESPserver(t *testing.T, reply string, stall bool) *configRESPserv
 	s := &configRESPserver{ln: ln, commands: make(chan []string, 8), done: make(chan struct{}), stall: stall}
 	go s.serve(reply)
 	t.Cleanup(func() {
-		_ = ln.Close()
+		if err := ln.Close(); err != nil {
+			t.Errorf("close CONFIG RESP listener: %v", err)
+		}
 		select {
 		case <-s.done:
+			if s.connCloseErr != nil {
+				t.Errorf("close accepted CONFIG RESP connection: %v", s.connCloseErr)
+			}
 		case <-time.After(2 * time.Second):
 			t.Error("CONFIG RESP server did not stop")
 		}
@@ -388,7 +395,7 @@ func (s *configRESPserver) serve(reply string) {
 	if err != nil {
 		return
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() { s.connCloseErr = conn.Close() }()
 	reader := bufio.NewReader(conn)
 	for {
 		cmd, err := readRESPcommand(reader)
@@ -475,6 +482,10 @@ func newConfigRESPclient(t *testing.T, addr string, protocol int) *RedisReadClie
 		WriteTimeout:          time.Second,
 		ContextTimeoutEnabled: true,
 	})}
-	t.Cleanup(func() { _ = rc.Close() })
+	t.Cleanup(func() {
+		if err := rc.Close(); err != nil {
+			t.Errorf("close CONFIG RESP client: %v", err)
+		}
+	})
 	return rc
 }
