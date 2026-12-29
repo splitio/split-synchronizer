@@ -22,15 +22,24 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
+	"github.com/stretchr/testify/assert"
 )
 
 type fullFlushRedisServer struct {
 	port     int
 	password string
 	admin    *goredis.Client
+	attempts int
 }
 
 func startFullFlushRedis(t *testing.T) *fullFlushRedisServer {
+	t.Helper()
+	return startFullFlushRedisWithFirstBind(t, nil)
+}
+
+// startFullFlushRedisWithFirstBind retries a fresh port when a child cannot bind or finish startup. firstBind can hold
+// the first reserved port to inject a real bind collision; it runs only for the first attempt.
+func startFullFlushRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *fullFlushRedisServer {
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	require.NoError(t, err, "redis-server is required on PATH for the full-flush recovery test")
@@ -38,39 +47,103 @@ func startFullFlushRedis(t *testing.T) *fullFlushRedisServer {
 	_, err = rand.Read(passwordBytes)
 	require.NoError(t, err, "generate private Redis password")
 	password := hex.EncodeToString(passwordBytes)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := listener.Addr().(*net.TCPAddr).Port
-	require.NoError(t, listener.Close())
-	require.NotEqual(t, 6379, port)
-	require.NotEqual(t, 6390, port)
 
-	cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", t.TempDir(), "--requirepass", password)
-	require.NoError(t, cmd.Start())
-	// G-1: process cleanup is best-effort because teardown cannot recover from kill or wait failures.
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	admin := goredis.NewClient(&goredis.Options{
-		Addr:        fmt.Sprintf("127.0.0.1:%d", port),
-		Password:    password,
-		MaxRetries:  -1,
-		ReadTimeout: 30 * time.Second,
-	})
-	// G-1: admin cleanup is best-effort because teardown cannot recover from a close failure.
-	t.Cleanup(func() { _ = admin.Close() })
-
-	// The authenticated ping proves that the responding server has this test's random identity.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		err := admin.Ping(ctx).Err()
-		cancel()
-		if err == nil {
-			break
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := listener.Addr().(*net.TCPAddr).Port
+		require.NoError(t, listener.Close())
+		require.NotEqual(t, 6379, port)
+		require.NotEqual(t, 6390, port)
+		var releaseCollision func() error
+		if attempt == 1 && firstBind != nil {
+			releaseCollision = firstBind(port)
 		}
-		require.True(t, time.Now().Before(deadline), "private redis-server did not start: %v", err)
-		time.Sleep(20 * time.Millisecond)
+
+		cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", t.TempDir(), "--requirepass", password)
+		if err := cmd.Start(); err != nil {
+			if releaseCollision != nil {
+				require.NoError(t, releaseCollision())
+			}
+			if attempt == maxAttempts {
+				require.NoError(t, err, "start private redis-server")
+			}
+			continue
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		reaped := false
+		// Every child has exactly one Wait. A failed attempt is reaped before retry; the live child is reaped at cleanup.
+		t.Cleanup(func() {
+			if reaped {
+				return
+			}
+			// G-1: process cleanup is best-effort because teardown cannot recover from kill or wait failures.
+			_ = cmd.Process.Kill()
+			<-done
+		})
+		admin := goredis.NewClient(&goredis.Options{
+			Addr:         fmt.Sprintf("127.0.0.1:%d", port),
+			Password:     password,
+			MaxRetries:   -1,
+			DialTimeout:  100 * time.Millisecond,
+			ReadTimeout:  100 * time.Millisecond,
+			WriteTimeout: 100 * time.Millisecond,
+		})
+		ready := false
+		var pingErr error
+		attemptDeadline := time.Now().Add(time.Second)
+		require.Eventually(t, func() bool {
+			if ready || reaped || !time.Now().Before(attemptDeadline) {
+				return true
+			}
+			select {
+			case <-done:
+				reaped = true
+				return true
+			default:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			pingErr = admin.Ping(ctx).Err()
+			cancel()
+			ready = pingErr == nil
+			return ready
+		}, 2*time.Second, 20*time.Millisecond, "private redis-server attempt %d did not reach a ready, exited, or bounded-timeout state", attempt)
+		if releaseCollision != nil {
+			require.NoError(t, releaseCollision())
+		}
+		if ready {
+			// G-1: admin cleanup is best-effort because teardown cannot recover from a close failure.
+			t.Cleanup(func() { _ = admin.Close() })
+			return &fullFlushRedisServer{port: port, password: password, admin: admin, attempts: attempt}
+		}
+		// G-1: closing a failed startup client is best-effort; the startup failure remains the actionable error.
+		_ = admin.Close()
+		if !reaped {
+			// G-1: failed-attempt cleanup is best-effort because teardown cannot recover from a kill failure.
+			_ = cmd.Process.Kill()
+			<-done
+			reaped = true
+		}
+		if attempt == maxAttempts {
+			require.FailNow(t, "private redis-server did not start", "last ping error: %v", pingErr)
+		}
 	}
-	return &fullFlushRedisServer{port: port, password: password, admin: admin}
+	return nil
+}
+
+func TestFullFlushRedisRetriesFirstBindCollision(t *testing.T) {
+	firstPort := 0
+	srv := startFullFlushRedisWithFirstBind(t, func(port int) func() error {
+		firstPort = port
+		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		require.NoError(t, err)
+		return listener.Close
+	})
+	assert.Equal(t, 2, srv.attempts, "the first occupied port is reaped and retried once on a fresh port")
+	assert.NotEqual(t, firstPort, srv.port)
+	require.NoError(t, srv.admin.Ping(context.Background()).Err(), "the retry responds to this test's random password")
 }
 
 func fullFlushTermCount(logger *startTestLogger) int {

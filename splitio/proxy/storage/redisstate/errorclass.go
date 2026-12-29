@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// errorClassUnknown is the fixed admin class used when no narrower classification is safe.
+const errorClassUnknown = "unknown"
+
 // errorClassOf maps an error to the fixed, admin-safe classes exposed in Status.
 func errorClassOf(err error) string {
 	if err == nil {
@@ -18,6 +21,8 @@ func errorClassOf(err error) string {
 	switch {
 	case head == "READONLY":
 		return "readonly"
+	case head == PurgeInvalidMarker:
+		return errorClassUnknown
 	case head == "NOAUTH", head == "WRONGPASS":
 		return "auth"
 	case head == "NOPERM", strings.Contains(msg, "ACL failure"), strings.Contains(msg, "has no permissions"):
@@ -27,6 +32,6 @@ func errorClassOf(err error) string {
 	case errors.As(err, &netErr) && netErr.Timeout(), errors.Is(err, context.DeadlineExceeded), msg == "redis: connection pool timeout":
 		return "timeout"
 	default:
-		return "unknown"
+		return errorClassUnknown
 	}
 }

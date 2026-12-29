@@ -74,9 +74,10 @@ end
 
 // luaExpire defines expireEntities, the one purge helper shared by the standalone purge (strict) and the inline expiry of
 // the entity script (lenient). It selects up to limit rows of the removal clock older than cutoff, then for every valid
-// row deletes the data, index and removal entries before writing max(existing watermark, row CN) into the purged zset,
-// all in the one script call. Deletes come first so Redis can free memory before the watermark write at maxmemory. A row
-// is valid when the index holds a numeric change number for it. Strict mode raises
+// row deletes the data, writes max(existing watermark, row CN) into the purged zset, and only then removes the index and
+// removal retry evidence, all in the one script call. The data delete comes first so Redis can free memory before the
+// watermark write at maxmemory; a refused watermark leaves enough evidence for a retry. A row is valid when the index
+// holds a numeric change number for it. Strict mode raises
 // PROXY_PURGE_INVALID with the safely quoted member before any write when a selected row is invalid. Lenient mode leaves an
 // invalid row untouched, so
 // a resync can rebuild its index entry. Lenient mode pages past invalid rows but inspects at most 10 x limit removal
@@ -114,11 +115,11 @@ const luaExpire = `local function expireEntities(dataKey, indexKey, removedKey, 
     local cn = cns[i]
     local cur = redis.call('ZSCORE', purgedKey, name)
     redis.call('HDEL', dataKey, name)
-    redis.call('ZREM', indexKey, name)
-    redis.call('ZREM', removedKey, name)
     if cur == false or cur == nil or tonumber(cur) < cn then
       redis.call('ZADD', purgedKey, cn, name)
     end
+    redis.call('ZREM', indexKey, name)
+    redis.call('ZREM', removedKey, name)
   end
   return #names
 end
@@ -158,12 +159,14 @@ checkType(KEYS[5], 'zset')
 local expected = tonumber(ARGV[#ARGV - 2])
 if expected >= 0 then
   local raw = redis.call('HGET', KEYS[1], ARGV[3])
-  if raw == false or raw == nil then
-    return redis.error_reply('PROXY_LOST_WRITE')
-  end
-  local stored = tonumber(raw)
-  if stored ~= nil and stored < expected then
-    return redis.error_reply('PROXY_LOST_WRITE')
+  if not isint(raw) or tonumber(raw) < expected then
+    local observed = raw
+    if raw == false or raw == nil then
+      observed = 'missing'
+    elseif not isint(raw) then
+      observed = 'invalid'
+    end
+    return redis.error_reply('PROXY_LOST_WRITE expected=' .. ARGV[#ARGV - 2] .. ' observed=' .. observed)
   end
 end
 if not fp then
@@ -208,7 +211,8 @@ end
 if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 0 then
   redis.call('HSET', KEYS[1], ARGV[3], '-1')
 end
-local till = tonumber(redis.call('HGET', KEYS[1], ARGV[3])) or -1
+local current = redis.call('HGET', KEYS[1], ARGV[3])
+local till = isint(current) and tonumber(current) or -1
 if tonumber(ARGV[4]) > till then
   redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
 end
@@ -255,12 +259,14 @@ checkType(KEYS[4], 'zset')
 local expected = tonumber(ARGV[#ARGV - 2])
 if expected >= 0 then
   local raw = redis.call('HGET', KEYS[1], ARGV[4])
-  if raw == false or raw == nil then
-    return redis.error_reply('PROXY_LOST_WRITE')
-  end
-  local stored = tonumber(raw)
-  if stored ~= nil and stored < expected then
-    return redis.error_reply('PROXY_LOST_WRITE')
+  if not isint(raw) or tonumber(raw) < expected then
+    local observed = raw
+    if raw == false or raw == nil then
+      observed = 'missing'
+    elseif not isint(raw) then
+      observed = 'invalid'
+    end
+    return redis.error_reply('PROXY_LOST_WRITE expected=' .. ARGV[#ARGV - 2] .. ' observed=' .. observed)
   end
 end
 if not fp then
@@ -300,7 +306,8 @@ for i = 0, nAdd - 1 do
     redis.call('ZREM', KEYS[4], key)
   end
 end
-local till = tonumber(redis.call('HGET', KEYS[1], ARGV[4])) or -1
+local current = redis.call('HGET', KEYS[1], ARGV[4])
+local till = isint(current) and tonumber(current) or -1
 if tonumber(ARGV[5]) > till then
   redis.call('HSET', KEYS[1], ARGV[4], ARGV[5])
 end

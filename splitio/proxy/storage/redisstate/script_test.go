@@ -91,6 +91,22 @@ func newScriptEnv(t *testing.T) *scriptEnv {
 	return e
 }
 
+// newPrivateScriptEnv uses the fixture's own redis-server for tests that change server-wide ACL or memory settings.
+func newPrivateScriptEnv(t *testing.T) (*scriptEnv, *ftServer) {
+	t.Helper()
+	srv := ftStartRedis(t)
+	prefix := "t-" + t.Name()
+	client, err := commonsredis.NewRedisClient(srv.cfg(prefix), logging.NewLogger(nil))
+	require.NoError(t, err)
+	keys, err := NewKeys(client.Prefix(), "test-api-key", "")
+	require.NoError(t, err)
+	e := &scriptEnv{t: t, client: client, prefix: prefix, keys: keys}
+	e.wipe()
+	e.seedLease(testOwner, testToken)
+	t.Cleanup(e.wipe)
+	return e, srv
+}
+
 func (e *scriptEnv) wipe() {
 	e.t.Helper()
 	require.Nil(e.t, e.client.Eval(wipeScript, nil, e.prefix+".*"))
@@ -857,24 +873,30 @@ func TestScriptEntityKeyWrongTypeWritesNothing(t *testing.T) {
 	}
 }
 
-// F3-01: a stored cursor that is not a number counts as -1, so a write repairs it and the check script reports a mismatch
+// F3-01: a stored cursor that is not a valid script integer counts as -1, so a no-expectation write repairs it.
 func TestScriptNonNumericStoredTillIsMinusOne(t *testing.T) {
-	e := newScriptEnv(t)
-	setTill := func(field string) {
-		t.Helper()
-		require.Nil(t, e.client.Eval(`return redis.call('HSET', KEYS[1], ARGV[1], 'abc')`, []string{e.keys.Meta()}, field))
+	for _, stored := range []string{"abc", "1e300"} {
+		t.Run(stored, func(t *testing.T) {
+			e := newScriptEnv(t)
+			setTill := func(field string) {
+				t.Helper()
+				require.Nil(t, e.client.Eval(`return redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])`, []string{e.keys.Meta()}, field, stored))
+			}
+			till := func(field string) string { return e.dump()[e.keys.Meta()].Fields[field] }
+
+			setTill(e.keys.FlagCursorField())
+			require.Nil(t, e.flags(testFp, 5, ent{"a", 5, false, `{}`}))
+			assert.Equal(t, "5", till(e.keys.FlagCursorField()), "the flag script replaces the corrupt cursor")
+
+			setTill(e.keys.SegmentCursorField("s"))
+			if stored == "abc" {
+				err := e.client.Eval(SegmentCheckScript, e.keys.SegmentKeys("s"), 0, "s", 0)
+				assert.True(t, ErrorHasMarker(err, countMismatchMarker), "the check script reports a mismatch, got %v", err)
+			}
+			require.Nil(t, e.segment(testFp, "s", 7, []segKey{{"k", 7}}, nil))
+			assert.Equal(t, "7", till(e.keys.SegmentCursorField("s")), "the segment script replaces the corrupt cursor")
+		})
 	}
-	till := func(field string) string { return e.dump()[e.keys.Meta()].Fields[field] }
-
-	setTill(e.keys.FlagCursorField())
-	require.Nil(t, e.flags(testFp, 5, ent{"a", 5, false, `{}`}))
-	assert.Equal(t, "5", till(e.keys.FlagCursorField()), "the flag script replaces the corrupt cursor")
-
-	setTill(e.keys.SegmentCursorField("s"))
-	err := e.client.Eval(SegmentCheckScript, e.keys.SegmentKeys("s"), 0, "s", 0)
-	assert.True(t, ErrorHasMarker(err, countMismatchMarker), "the check script reports a mismatch, got %v", err)
-	require.Nil(t, e.segment(testFp, "s", 7, []segKey{{"k", 7}}, nil))
-	assert.Equal(t, "7", till(e.keys.SegmentCursorField("s")), "the segment script replaces the corrupt cursor")
 }
 
 // F3-10: the check script checks the meta key type like the other scripts
@@ -1628,7 +1650,7 @@ func assertPurged(t *testing.T, e *scriptEnv, g entityGroup, name string, wantWa
 	assert.Equal(t, wantWatermark, d[k[4]].Scores[name], "watermark")
 }
 
-func TestExpireEntitiesDeletesBeforeWatermark(t *testing.T) {
+func TestExpireEntitiesPreservesRetryEvidenceUntilWatermark(t *testing.T) {
 	hdel := strings.Index(luaExpire, "redis.call('HDEL', dataKey, name)")
 	indexDelete := strings.Index(luaExpire, "redis.call('ZREM', indexKey, name)")
 	removedDelete := strings.Index(luaExpire, "redis.call('ZREM', removedKey, name)")
@@ -1638,15 +1660,68 @@ func TestExpireEntitiesDeletesBeforeWatermark(t *testing.T) {
 	require.NotEqual(t, -1, removedDelete)
 	require.NotEqual(t, -1, watermark)
 	assert.Less(t, hdel, watermark)
-	assert.Less(t, indexDelete, watermark)
-	assert.Less(t, removedDelete, watermark)
+	assert.Less(t, watermark, indexDelete)
+	assert.Less(t, watermark, removedDelete)
+}
+
+func TestPurgeDeniedWatermarkPreservesReadableState(t *testing.T) {
+	e, srv := newPrivateScriptEnv(t)
+	g := entityGroups[0]
+	k := g.keys(e)
+	const name = "expired"
+	const cn = int64(9)
+	require.NoError(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"status":"ARCHIVED"}`}))
+
+	ctx := context.Background()
+	require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", "purge-no-zadd", "on", ">pw", "~*", "&*", "+@all", "-zadd").Err())
+	limitedCfg := srv.cfg(e.prefix)
+	limitedCfg.Username, limitedCfg.Password = "purge-no-zadd", "pw"
+	limitedClient, err := commonsredis.NewRedisClient(limitedCfg, logging.NewLogger(nil))
+	require.NoError(t, err)
+	limited := &scriptEnv{t: t, client: limitedClient, prefix: e.prefix, keys: e.keys}
+	err = limited.purgeEntities(k, 0, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no permissions")
+	assert.Contains(t, err.Error(), "zadd")
+	rc, err := NewReadClient(srv.cfg(e.prefix))
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+	r, err := NewReader(rc, e.keys, testFp, withRetryPause(10*time.Millisecond))
+	require.NoError(t, err)
+	state, err := r.Read(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, BootValid, state.Status, state.Reason)
+	d := e.dump()
+	assert.Contains(t, d[k[1]].Fields, name, "a denied watermark must leave the readable entity unchanged")
+	assert.Contains(t, d[k[2]].Scores, name, "the index retry evidence survives")
+	assert.Contains(t, d[k[3]].Scores, name, "the removal retry evidence survives")
+	assert.NotContains(t, d[k[4]].Scores, name, "the denied watermark was not written")
+
+	require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", "purge-no-zadd", "+zadd").Err())
+	originalMaxmemory, err := srv.admin.ConfigGet(ctx, "maxmemory").Result()
+	require.NoError(t, err)
+	originalPolicy, err := srv.admin.ConfigGet(ctx, "maxmemory-policy").Result()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = srv.admin.ConfigSet(ctx, "maxmemory", originalMaxmemory["maxmemory"]).Err()
+		_ = srv.admin.ConfigSet(ctx, "maxmemory-policy", originalPolicy["maxmemory-policy"]).Err()
+	})
+	require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", "noeviction").Err())
+	require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", "1").Err())
+	require.NoError(t, limited.purgeEntities(k, 0, false), "the retry succeeds even though the first attempt already deleted the data")
+	assertPurged(t, e, g, name, float64(cn))
+
+	require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", originalMaxmemory["maxmemory"]).Err())
+	require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", originalPolicy["maxmemory-policy"]).Err())
+	require.NoError(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"status":"ARCHIVED"}`}))
+	assertPurged(t, e, g, name, float64(cn))
 }
 
 func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
 	if os.Getenv("PURGE_OOM_TEST") != "1" {
 		t.Skip("set PURGE_OOM_TEST=1 to run against a private Redis")
 	}
-	e := newScriptEnv(t)
+	e, srv := newPrivateScriptEnv(t)
 	g := entityGroups[0]
 	k := g.keys(e)
 	const name = "expired"
@@ -1654,7 +1729,7 @@ func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
 	require.Nil(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"status":"ARCHIVED"}`}))
 	require.NotContains(t, e.dump()[k[4]].Scores, name)
 
-	lease, err := NewLeaseClient(&conf.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp"})
+	lease, err := NewLeaseClient(srv.cfg(""))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lease.Close() })
 	originalMaxmemory, err := lease.ConfigGet("maxmemory")
