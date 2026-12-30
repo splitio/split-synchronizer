@@ -20,7 +20,7 @@ func errorClassOf(err error) string {
 		error
 		RedisError()
 	}
-	if errors.As(err, &reply) {
+	if errors.As(err, &reply) && errHead(msg) != PurgeInvalidMarker {
 		msg = reply.Error()
 	}
 	head := errHead(msg)

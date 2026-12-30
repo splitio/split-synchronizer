@@ -49,6 +49,8 @@ func TestErrorClassOf(t *testing.T) {
 		{name: "purge member ACL text is payload", err: errors.New(`ERR user_script:12: PROXY_PURGE_INVALID member="ACL failure"`), want: "unknown"},
 		{name: "purge member permission text is payload", err: errors.New(`ERR user_script:12: PROXY_PURGE_INVALID member="has no permissions"`), want: "unknown"},
 		{name: "purge member OOM text is payload", err: errors.New(`ERR user_script:12: PROXY_PURGE_INVALID member="OOM command not allowed"`), want: "unknown"},
+		{name: "purge marker wrapping wire OOM stays unknown", err: fmt.Errorf("ERR user_script:12: %s member=%q: %w", PurgeInvalidMarker, "member", redisWireError("OOM command not allowed when used memory > 'maxmemory'.")), want: "unknown"}, //nolint:revive // Redis wire text is intentionally capitalized.
+		{name: "purge marker wrapping wire NOPERM stays unknown", err: fmt.Errorf("ERR user_script:12: %s member=%q: %w", PurgeInvalidMarker, "member", redisWireError("NOPERM this user has no permissions")), want: "unknown"},
 	}
 
 	for _, tt := range tests {

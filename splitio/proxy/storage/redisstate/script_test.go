@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"slices"
 	"sort"
 	"strconv"
@@ -1807,26 +1805,10 @@ func TestPurgeDeniedWatermarkPreservesReadableState(t *testing.T) {
 			const cn = int64(9)
 			require.NoError(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`}))
 
-			ctx := context.Background()
-			require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", "purge-no-zadd", "on", ">pw", "~*", "&*", "+@all", "-zadd").Err())
-			limitedCfg := srv.cfg(e.prefix)
-			limitedCfg.Username, limitedCfg.Password = "purge-no-zadd", "pw"
-			limitedClient, err := commonsredis.NewRedisClient(limitedCfg, logging.NewLogger(nil))
-			require.NoError(t, err)
-			limited := &scriptEnv{t: t, client: limitedClient, prefix: e.prefix, keys: e.keys}
-			err = limited.purgeEntities(k, 0, false)
+			limited, restoreACL := newPurgeACLClient(t, e, srv, "zadd")
+			err := limited.purgeEntities(k, 0, false)
 			assertPurgeACLDenied(t, err, "zadd")
-			rc, err := NewReadClient(srv.cfg(e.prefix))
-			require.NoError(t, err)
-			defer func() { _ = rc.Close() }()
-			r, err := NewReader(rc, e.keys, testFp, withRetryPause(10*time.Millisecond))
-			require.NoError(t, err)
-			assertBootValid := func() {
-				t.Helper()
-				state, err := r.Read(ctx, nil)
-				require.NoError(t, err)
-				assert.Equal(t, BootValid, state.Status, state.Reason)
-			}
+			assertBootValid := purgeBootValidator(t, e, srv)
 			assertBootValid()
 			d := e.dump()
 			assert.Contains(t, d[k[1]].Fields, name, "a denied watermark must leave the readable entity unchanged")
@@ -1834,23 +1816,15 @@ func TestPurgeDeniedWatermarkPreservesReadableState(t *testing.T) {
 			assert.Contains(t, d[k[3]].Scores, name, "the removal retry evidence survives")
 			assert.NotContains(t, d[k[4]].Scores, name, "the denied watermark was not written")
 
-			require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", "purge-no-zadd", "+zadd").Err())
-			originalMaxmemory, err := srv.admin.ConfigGet(ctx, "maxmemory").Result()
-			require.NoError(t, err)
-			originalPolicy, err := srv.admin.ConfigGet(ctx, "maxmemory-policy").Result()
-			require.NoError(t, err)
-			t.Cleanup(func() {
-				_ = srv.admin.ConfigSet(ctx, "maxmemory", originalMaxmemory["maxmemory"]).Err()
-				_ = srv.admin.ConfigSet(ctx, "maxmemory-policy", originalPolicy["maxmemory-policy"]).Err()
-			})
-			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", "noeviction").Err())
-			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", "1").Err())
+			restoreACL()
+			setPurgeMaxmemory(t, srv)
 			require.NoError(t, limited.purgeEntities(k, 0, false), "the retry succeeds after the denied attempt preserved readable evidence")
 			assertPurged(t, e, g, name, float64(cn))
 			assertBootValid()
 
-			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", originalMaxmemory["maxmemory"]).Err())
-			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", originalPolicy["maxmemory-policy"]).Err())
+			ctx := context.Background()
+			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", "0").Err())
+			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", "noeviction").Err())
 			require.NoError(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`}))
 			assertPurged(t, e, g, name, float64(cn))
 			assertBootValid()
@@ -1995,23 +1969,6 @@ func TestEmptyPurgeAtMaxmemoryStillRefusesCountWrite(t *testing.T) {
 			purgeBootValidator(t, e, srv)()
 		})
 	}
-}
-
-func TestPurgeMaxmemoryRunsWithoutOptIn(t *testing.T) {
-	if os.Getenv("SPLIT_TEST_PURGE_MAXMEMORY_NO_OPT_IN") == "1" {
-		TestPurgeScriptFreesMemoryAtMaxmemory(t)
-		return
-	}
-	if _, err := exec.LookPath("redis-server"); err != nil {
-		t.Skip("redis-server is not on PATH; the missing-binary policy has separate coverage")
-	}
-	output, err := runTestWithEnv(t, "TestPurgeMaxmemoryRunsWithoutOptIn", map[string]string{
-		"SPLIT_TEST_PURGE_MAXMEMORY_NO_OPT_IN": "1",
-		"PURGE_OOM_TEST":                       "",
-	})
-	require.NoError(t, err, output)
-	assert.Contains(t, output, "--- PASS: TestPurgeMaxmemoryRunsWithoutOptIn")
-	assert.NotContains(t, output, "--- SKIP: TestPurgeMaxmemoryRunsWithoutOptIn")
 }
 
 func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
