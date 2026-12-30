@@ -357,6 +357,18 @@ func TestNewServerCellRoutesUseAdminAuthentication(t *testing.T) {
 	}
 }
 
+func TestNewServerCellSnapshotAccessMatchesLegacyWithoutAdminCredentials(t *testing.T) {
+	options := newTestServerOptions(&warningRecorder{}, "", "")
+	options.CellSnapshotProvider = adminCellSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+		return adminCommon.CellSnapshotSource{}, adminCommon.ErrUnknownCell
+	})
+	server, err := NewServer(options)
+	require.NoError(t, err)
+	response := httptest.NewRecorder()
+	server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+	require.Equal(t, http.StatusNotFound, response.Code, "with no admin login the route is reachable, as /admin/snapshot is")
+}
+
 func TestAdminServerShutdownDrainsRequests(t *testing.T) {
 	requestStarted := make(chan struct{})
 	releaseRequest := make(chan struct{})

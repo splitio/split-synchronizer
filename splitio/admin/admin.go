@@ -138,6 +138,7 @@ func NewServer(options *Options) (*AdminServer, error) {
 		snapshotController.Register(admin)
 		if options.CellSnapshotProvider != nil {
 			snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider)
+			// Same access rule as the legacy /snapshot export: the admin group, with no separate cell scope.
 			snapshotController.RegisterCellSnapshots(admin)
 		}
 	}

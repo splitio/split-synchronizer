@@ -33,6 +33,7 @@ func (c *ShutdownController) Register(router gin.IRouter) {
 func (c *ShutdownController) stopProcess(ctx *gin.Context) {
 	stopType := ctx.Param("stopType")
 	var toReturn string
+	var graceful bool
 
 	switch stopType {
 	case forcedShutdown:
@@ -43,18 +44,19 @@ func (c *ShutdownController) stopProcess(ctx *gin.Context) {
 			ctx.String(http.StatusOK, "Shutdown already in progress")
 			return
 		}
-		// Send the whole response first: the process may exit as soon as Shutdown completes.
-		body := "Signal has been sent: "
-		ctx.Header("Content-Length", strconv.Itoa(len(body)))
-		ctx.String(http.StatusOK, body)
-		ctx.Writer.Flush()
-		go c.runtime.Shutdown()
-		return
+		graceful = true
 	default:
 		ctx.String(http.StatusBadRequest, "Invalid sign type: %s", toReturn)
 		return
 	}
 
-	ctx.String(http.StatusOK, "%s: %s", "Signal has been sent", toReturn)
+	body := "Signal has been sent: " + toReturn
+	ctx.Header("Content-Length", strconv.Itoa(len(body)))
+	ctx.String(http.StatusOK, "%s", body)
+	if graceful {
+		// The whole response is sent first: the process may exit as soon as Shutdown completes.
+		ctx.Writer.Flush()
+		go c.runtime.Shutdown()
+	}
 
 }
