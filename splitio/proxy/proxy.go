@@ -1,17 +1,23 @@
 package proxy
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	stdlog "log"
+	"maps"
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/caching"
+	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/flagsets"
@@ -107,6 +113,13 @@ type Options struct {
 
 	// HTTP cache
 	Cache *gincache.Middleware
+
+	// CellResolver authenticates exact cell credentials when multi-environment routing is assembled internally.
+	CellResolver *middleware.RequestResolver
+	// CellAdmission applies the resolved cell's request and response limits.
+	CellAdmission *middleware.CellAdmission
+	// CellCoalescer shares only full cell, generation and request identities.
+	CellCoalescer *caching.Coalescer
 
 	// Proxy TLS configuration
 	TLSConfig *tls.Config
@@ -371,6 +384,84 @@ func (c *connectionBoundConn) Close() error {
 	return err
 }
 
+func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationPin, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pinned, err := s.generations.Pin()
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := pinned.Snapshot()
+	if err != nil {
+		return nil, errors.Join(err, pinned.Release())
+	}
+	if snapshot.Identity.Number < 0 {
+		return nil, errors.Join(errors.New("cell generation identity is negative"), pinned.Release())
+	}
+	dependencies := controllers.SDKDependencies{
+		Fetcher:        s.fetcher,
+		FlagSetMatcher: flagsets.NewMatcher(s.strict, snapshot.FlagSets),
+		SpecVersion:    snapshot.FlagSpecVersion,
+	}
+	var ok bool
+	if dependencies.SplitStorage, ok = snapshot.Stores["flags"].(storage.ProxySplitStorage); !ok {
+		return nil, errors.Join(errors.New("cell generation has no split store"), pinned.Release())
+	}
+	if dependencies.SegmentStorage, ok = snapshot.Stores["segments"].(storage.ProxySegmentStorage); !ok {
+		return nil, errors.Join(errors.New("cell generation has no segment store"), pinned.Release())
+	}
+	if dependencies.RuleBasedSegmentStorage, ok = snapshot.Stores["ruleBasedSegments"].(storage.ProxyRuleBasedSegmentsStorage); !ok {
+		return nil, errors.Join(errors.New("cell generation has no rule-based segment store"), pinned.Release())
+	}
+	if dependencies.LargeSegmentStorage, ok = snapshot.Stores["largeSegments"].(cmnStorage.LargeSegmentsStorage); !ok {
+		return nil, errors.Join(errors.New("cell generation has no large-segment store"), pinned.Release())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, pinned.Release())
+	}
+	return &cellGenerationPin{
+		pin:      pinned,
+		snapshot: snapshot,
+		identity: caching.GenerationIdentity{
+			Cell: snapshot.Identity.CellReference, Generation: uint64(snapshot.Identity.Number), Revision: 1, Spec: snapshot.FlagSpecVersion,
+		},
+		cursors:      caching.CursorBounds(snapshot.Cursors),
+		dependencies: dependencies,
+	}, nil
+}
+
+type cellGenerationPin struct {
+	pin          *GenerationPin
+	snapshot     GenerationSnapshot
+	identity     caching.GenerationIdentity
+	cursors      caching.CursorBounds
+	dependencies controllers.SDKDependencies
+}
+
+func (p *cellGenerationPin) Identity() caching.GenerationIdentity { return p.identity }
+func (p *cellGenerationPin) UpperCursors() caching.CursorBounds   { return maps.Clone(p.cursors) }
+func (p *cellGenerationPin) Responses() *caching.ResponseMap      { return p.pin.Responses() }
+func (p *cellGenerationPin) Release() error                       { return p.pin.Release() }
+func (p *cellGenerationPin) SDKDependencies() controllers.SDKDependencies {
+	return p.dependencies
+}
+
+func resolveCellCredentials(resolver *middleware.RequestResolver) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		path := ctx.FullPath()
+		scope := pconf.ScopeSDK
+		switch {
+		case strings.HasPrefix(path, "/api/metrics/"), strings.HasPrefix(path, "/api/v1/metrics/"),
+			strings.HasPrefix(path, "/api/keys/"), strings.HasPrefix(path, "/api/v1/keys/"):
+			scope = pconf.ScopeTelemetry
+		case strings.HasPrefix(path, "/api/testImpressions"), strings.HasPrefix(path, "/api/events"):
+			scope = pconf.ScopeEvents
+		}
+		resolver.ResolveCredentials(scope)(ctx)
+	}
+}
+
 // New instantiates a new Server
 func New(options *Options) *API {
 	if !options.DebugOn {
@@ -389,32 +480,66 @@ func New(options *Options) *API {
 	router.Use(middleware.SetEndpoint)
 	router.Use(middleware.NewProxyMetricsMiddleware(options.Telemetry).Track)
 
-	// split the main router into regular & beacon endpoints
-	regular := router.Group("/api")
-	regular.Use(apikeyValidator.AsMiddleware)
-	regular.Use(gzip.Gzip(gzip.DefaultCompression))
+	var cacheableRouter gin.IRouter
+	if options.CellResolver != nil {
+		regular := router.Group("/api")
+		regular.Use(resolveCellCredentials(options.CellResolver))
+		regular.Use(options.CellResolver.BindResolvedCell())
+		regular.Use(options.CellAdmission.Middleware())
+		regular.Use(gzip.Gzip(gzip.DefaultCompression))
+		beacon := router.Group("/api")
+		beacon.Use(resolveCellCredentials(options.CellResolver))
+		beacon.Use(options.CellResolver.BindResolvedCell())
+		beacon.Use(options.CellAdmission.Middleware())
 
-	// Beacon endpoints group
-	beacon := router.Group("/api")
-
-	var cacheableRouter gin.IRouter = regular
-	// If we got a cache in the options, fork the router, add the caching middleware,
-	// and pass it to Auth & Sdk controllers
-	if options.Cache != nil {
 		cacheableRouter = router.Group("/api")
-		cacheableRouter.Use(apikeyValidator.AsMiddleware)
-		cacheableRouter.Use(options.Cache.Handle)
-		cacheableRouter.Use(gzip.Gzip(gzip.DefaultCompression))
+		cacheableRouter.Use(options.CellResolver.ResolveCredentials(pconf.ScopeSDK))
+		cacheableRouter.Use(options.CellResolver.BindResolvedCell())
+		cacheableRouter.Use(options.CellAdmission.Middleware())
+		cacheableRouter.Use(controllers.PinResolvedGeneration(options.Logger))
+		cacheableRouter.Use(controllers.CacheGenerationResponses(options.CellCoalescer, options.Logger))
+		cacheableRouter.Use(func(ctx *gin.Context) {
+			ctx.Header("Harness-FME-Proxy-Version", splitio.Version)
+			if pin, ok := controllers.GenerationPinFromContext(ctx); ok {
+				ctx.Header("Harness-FME-FlagSpec", pin.Identity().Spec)
+			}
+			ctx.Next()
+		})
+		authController.Register(cacheableRouter)
+		sdkController.Register(cacheableRouter)
+		eventsController.Register(regular, beacon)
+		telemetryController.Register(regular, beacon)
+		router.NoRoute(options.CellResolver.ResolveCredentials(""), func(ctx *gin.Context) {
+			ctx.Status(http.StatusNotFound)
+		})
+	} else {
+		// split the main router into regular & beacon endpoints
+		regular := router.Group("/api")
+		regular.Use(apikeyValidator.AsMiddleware)
+		regular.Use(gzip.Gzip(gzip.DefaultCompression))
+
+		// Beacon endpoints group
+		beacon := router.Group("/api")
+
+		cacheableRouter = regular
+		// If we got a cache in the options, fork the router, add the caching middleware,
+		// and pass it to Auth & Sdk controllers
+		if options.Cache != nil {
+			cacheableRouter = router.Group("/api")
+			cacheableRouter.Use(apikeyValidator.AsMiddleware)
+			cacheableRouter.Use(options.Cache.Handle)
+			cacheableRouter.Use(gzip.Gzip(gzip.DefaultCompression))
+		}
+		cacheableRouter.Use(func(c *gin.Context) {
+			c.Header("Harness-FME-Proxy-Version", splitio.Version)
+			c.Header("Harness-FME-FlagSpec", options.SpecVersion)
+			c.Next()
+		})
+		authController.Register(cacheableRouter)
+		sdkController.Register(cacheableRouter)
+		eventsController.Register(regular, beacon)
+		telemetryController.Register(regular, beacon)
 	}
-	cacheableRouter.Use(func(c *gin.Context) {
-		c.Header("Harness-FME-Proxy-Version", splitio.Version)
-		c.Header("Harness-FME-FlagSpec", options.SpecVersion)
-		c.Next()
-	})
-	authController.Register(cacheableRouter)
-	sdkController.Register(cacheableRouter)
-	eventsController.Register(regular, beacon)
-	telemetryController.Register(regular, beacon)
 
 	maxConnections := options.OuterPreAuthMaxConnections
 	if maxConnections <= 0 {

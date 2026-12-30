@@ -1081,3 +1081,76 @@ func TestGenerationPublicationRejectsStaleAndForeignCandidates(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerationPublishDistinguishesPostPublicationCleanup(t *testing.T) {
+	closeErr := errors.New("previous store close failed")
+	generations := NewGenerationSet()
+	publishTestGeneration(t, generations, testGenerationSpec(1, map[string]*GenerationStore{
+		"flags": NewGenerationStore("previous", func() error { return closeErr }),
+	}))
+	candidate, err := generations.TryStartCandidate()
+	if err != nil {
+		t.Fatalf("TryStartCandidate: %v", err)
+	}
+	err = candidate.Publish(testGenerationSpec(2, map[string]*GenerationStore{
+		"flags": NewGenerationStore("next", nil),
+	}))
+	var cleanupErr *postPublicationCleanupError
+	if !errors.As(err, &cleanupErr) {
+		t.Fatalf("post-publication error = %T %v, want postPublicationCleanupError", err, err)
+	}
+	wantText := `generation: close store "flags": previous store close failed`
+	if !errors.Is(err, closeErr) || err.Error() != wantText {
+		t.Fatalf("post-publication error lost close identity or text: %v", err)
+	}
+	if errors.Is(err, ErrGenerationClosed) || errors.Is(err, ErrGenerationInvalidPublication) {
+		t.Fatalf("post-publication cleanup reused a pre-publication sentinel: %v", err)
+	}
+	pin, err := generations.Pin()
+	if err != nil {
+		t.Fatalf("Pin published generation: %v", err)
+	}
+	snapshot, err := pin.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot published generation: %v", err)
+	}
+	if snapshot.Identity.Number != 2 || snapshot.Stores["flags"] != "next" {
+		t.Fatalf("new generation is not usable: %+v", snapshot)
+	}
+	if err := pin.Release(); err != nil {
+		t.Fatalf("Release published generation: %v", err)
+	}
+
+	invalidCandidate, err := generations.TryStartCandidate()
+	if err != nil {
+		t.Fatalf("TryStartCandidate for invalid publication: %v", err)
+	}
+	err = invalidCandidate.Publish(testGenerationSpec(2, map[string]*GenerationStore{}))
+	if !errors.Is(err, ErrGenerationInvalidPublication) {
+		t.Fatalf("invalid publication error = %v, want ErrGenerationInvalidPublication", err)
+	}
+	cleanupErr = nil
+	if errors.As(err, &cleanupErr) {
+		t.Fatalf("pre-publication invalidity was misclassified as cleanup: %v", err)
+	}
+	if err := generations.Close(); err != nil {
+		t.Fatalf("Close generations: %v", err)
+	}
+
+	closed := NewGenerationSet()
+	closedCandidate, err := closed.TryStartCandidate()
+	if err != nil {
+		t.Fatalf("TryStartCandidate before close: %v", err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatalf("Close before publication: %v", err)
+	}
+	err = closedCandidate.Publish(testGenerationSpec(1, map[string]*GenerationStore{}))
+	if !errors.Is(err, ErrGenerationClosed) {
+		t.Fatalf("closed publication error = %v, want ErrGenerationClosed", err)
+	}
+	cleanupErr = nil
+	if errors.As(err, &cleanupErr) {
+		t.Fatalf("pre-publication close was misclassified as cleanup: %v", err)
+	}
+}

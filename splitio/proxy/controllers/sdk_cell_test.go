@@ -40,6 +40,7 @@ type testCellRuntime struct {
 	reads                      atomic.Int32
 	onRead                     func()
 	onPin                      func()
+	onRelease                  func()
 	releaseErr                 error
 	baseOnly                   bool
 	invalidGenerationSelection bool
@@ -107,7 +108,11 @@ func (p *testGenerationPin) Release() error {
 	p.once.Do(func() {
 		p.runtime.mu.Lock()
 		p.runtime.releases++
+		onRelease := p.runtime.onRelease
 		p.runtime.mu.Unlock()
+		if onRelease != nil {
+			onRelease()
+		}
 	})
 	p.runtime.mu.Lock()
 	defer p.runtime.mu.Unlock()
@@ -321,20 +326,38 @@ func TestUnknownRouteNotFound(t *testing.T) {
 
 type releaseCheckingWriter struct {
 	*httptest.ResponseRecorder
-	runtime   *testCellRuntime
-	admission *middleware.CellAdmission
-	t         *testing.T
-	writes    int
+	runtime        *testCellRuntime
+	admission      *middleware.CellAdmission
+	t              *testing.T
+	writes         int
+	releaseSeen    bool
+	readsAtRelease int32
 }
 
-func (w *releaseCheckingWriter) Write(body []byte) (int, error) {
+func (w *releaseCheckingWriter) checkRelease() {
 	_, releases, _ := w.runtime.counts()
 	requests, _ := w.admission.Usage("cell-a")
 	if releases != 1 || requests != 1 {
-		w.t.Errorf("final write pin/permit state: releases %d, admissions %d", releases, requests)
+		w.t.Errorf("client write pin/permit state: releases %d, admissions %d", releases, requests)
 	}
+	reads := w.runtime.reads.Load()
+	if !w.releaseSeen {
+		w.releaseSeen = true
+		w.readsAtRelease = reads
+	} else if reads != w.readsAtRelease {
+		w.t.Errorf("storage reads after pin release: before %d, after %d", w.readsAtRelease, reads)
+	}
+}
+
+func (w *releaseCheckingWriter) Write(body []byte) (int, error) {
+	w.checkRelease()
 	w.writes++
 	return w.ResponseRecorder.Write(body)
+}
+
+func (w *releaseCheckingWriter) WriteHeader(status int) {
+	w.checkRelease()
+	w.ResponseRecorder.WriteHeader(status)
 }
 
 type recordingLogger struct {
@@ -458,6 +481,140 @@ func TestGenerationPinReleasedBeforeSlowWrite(t *testing.T) {
 	requests, bytes := fixture.admission.Usage("cell-a")
 	require.Zero(t, requests)
 	require.Zero(t, bytes)
+}
+
+func newAllRouteCellRuntime() *testCellRuntime {
+	runtime := newSplitCellRuntime("cell-a", 1)
+	segments := &psmocks.ProxySegmentStorageMock{}
+	segments.On("SegmentsFor", "user").Return([]string{}, nil).
+		Run(func(mock.Arguments) { runtime.reads.Add(1) })
+	segments.On("ChangesSince", "segment", int64(-1)).Return(&dtos.SegmentChangesDTO{}, nil).
+		Run(func(mock.Arguments) { runtime.reads.Add(1) })
+	largeSegments := &psmocks.ProxyLargeSegmentStorageMock{}
+	largeSegments.On("LargeSegmentsForUser", "user").Return([]string{}).
+		Run(func(mock.Arguments) { runtime.reads.Add(1) })
+	ruleBased := &psmocks.MockProxyRuleBasedSegmentStorage{}
+	ruleBased.On("ChangesSince", int64(-1)).Return(&dtos.RuleBasedSegmentsDTO{}, nil).
+		Run(func(mock.Arguments) { runtime.reads.Add(1) })
+	runtime.deps.SegmentStorage = segments
+	runtime.deps.LargeSegmentStorage = largeSegments
+	runtime.deps.RuleBasedSegmentStorage = ruleBased
+	return runtime
+}
+
+func TestAllPinnedRoutesReleasePinBeforeWrite(t *testing.T) {
+	newFixture := func(t *testing.T) (*testCellRuntime, cellRouterFixture) {
+		runtime := newAllRouteCellRuntime()
+		return runtime, newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	}
+	warmBodySize := func(t *testing.T, acceptEncoding string) int64 {
+		t.Helper()
+		_, fixture := newFixture(t)
+		request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+		if acceptEncoding != "" {
+			request.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code)
+		require.NotEmpty(t, response.Body)
+		return int64(response.Body.Len())
+	}
+	responseSize := measuredIdentityGenerationResponseSize(t)
+	testCases := []struct {
+		name           string
+		target         string
+		acceptEncoding string
+		wantStatus     int
+		wantEmptyBody  bool
+		blockHeader    bool
+		setup          func(*testing.T) (*testCellRuntime, cellRouterFixture)
+	}{
+		{name: "splitChanges success", target: "/api/splitChanges?since=-1", wantStatus: http.StatusOK},
+		{name: "segmentChanges success", target: "/api/segmentChanges/segment?since=-1", wantStatus: http.StatusOK},
+		{name: "mySegments success", target: "/api/mySegments/user", wantStatus: http.StatusOK},
+		{name: "memberships success", target: "/api/memberships/user", wantStatus: http.StatusOK},
+		{name: "key error", target: "/api/splitChanges?since=-1&sets=a&sets=b", wantStatus: http.StatusBadRequest, wantEmptyBody: true, blockHeader: true},
+		{
+			name: "cache charge error", target: "/api/splitChanges?since=-1", wantStatus: http.StatusServiceUnavailable, wantEmptyBody: true, blockHeader: true,
+			setup: func(t *testing.T) (*testCellRuntime, cellRouterFixture) {
+				runtime, warmFixture := newFixture(t)
+				warm := httptest.NewRecorder()
+				warmFixture.router.ServeHTTP(warm, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+				require.Equal(t, http.StatusOK, warm.Code)
+				return runtime, newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, responseSize-1, logging.NewLogger(nil))
+			},
+		},
+		{
+			name: "coalescer insertion charge error", target: "/api/splitChanges?since=-1", wantStatus: http.StatusServiceUnavailable, wantEmptyBody: true, blockHeader: true,
+			setup: func(t *testing.T) (*testCellRuntime, cellRouterFixture) {
+				runtime := newAllRouteCellRuntime()
+				return runtime, newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, warmBodySize(t, ""), logging.NewLogger(nil))
+			},
+		},
+		{
+			name: "final response charge error", target: "/api/splitChanges?since=-1", acceptEncoding: "gzip;q=0", wantStatus: http.StatusServiceUnavailable, wantEmptyBody: true, blockHeader: true,
+			setup: func(t *testing.T) (*testCellRuntime, cellRouterFixture) {
+				runtime := newAllRouteCellRuntime()
+				return runtime, newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, warmBodySize(t, "gzip;q=0"), logging.NewLogger(nil))
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := newFixture
+			if tc.setup != nil {
+				setup = tc.setup
+			}
+			runtime, fixture := setup(t)
+			beforePins, beforeReleases, _ := runtime.counts()
+			beforeReads := runtime.reads.Load()
+			var readsAtRelease atomic.Int32
+			readsAtRelease.Store(beforeReads)
+			runtime.onRelease = func() { readsAtRelease.Store(runtime.reads.Load()) }
+			started := make(chan struct{}, 1)
+			releaseWrite := make(chan struct{})
+			writer := &channelBlockingWriter{ResponseRecorder: httptest.NewRecorder(), started: started, release: releaseWrite, blockHeader: tc.blockHeader}
+			request := cellRequest(http.MethodGet, tc.target, "sdk-a")
+			if tc.acceptEncoding != "" {
+				request.Header.Set("Accept-Encoding", tc.acceptEncoding)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				fixture.router.ServeHTTP(writer, request)
+			}()
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(releaseWrite) }) }
+			defer func() { unblock(); <-done }()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("client response did not reach its blocked write")
+			}
+			pins, releases, _ := runtime.counts()
+			require.Equal(t, beforePins+1, pins)
+			require.Equal(t, beforeReleases+1, releases, "pin must be released before the client write")
+			requests, _ := fixture.admission.Usage("cell-a")
+			require.Equal(t, int64(1), requests, "admission permit must remain held through the write")
+			require.Equal(t, readsAtRelease.Load(), runtime.reads.Load(), "storage read followed pin release")
+			unblock()
+			<-done
+			pins, releases, _ = runtime.counts()
+			require.Equal(t, beforePins+1, pins)
+			require.Equal(t, beforeReleases+1, releases, "deferred cleanup must be exact-once")
+			require.Equal(t, readsAtRelease.Load(), runtime.reads.Load(), "storage read followed the client write")
+			require.Equal(t, tc.wantStatus, writer.Code)
+			if tc.wantEmptyBody {
+				require.Empty(t, writer.Body.String())
+			} else {
+				require.NotEmpty(t, writer.Body.String())
+			}
+			requests, bytes := fixture.admission.Usage("cell-a")
+			require.Zero(t, requests)
+			require.Zero(t, bytes)
+		})
+	}
 }
 
 func TestNewGenerationSeesNoOldResponse(t *testing.T) {
@@ -906,16 +1063,28 @@ func measuredIdentityGenerationResponseSize(t *testing.T) int64 {
 
 type channelBlockingWriter struct {
 	*httptest.ResponseRecorder
-	started chan<- struct{}
-	release <-chan struct{}
-	once    sync.Once
+	started     chan<- struct{}
+	release     <-chan struct{}
+	blockHeader bool
+	once        sync.Once
 }
 
-func (w *channelBlockingWriter) Write(body []byte) (int, error) {
+func (w *channelBlockingWriter) block() {
 	w.once.Do(func() {
 		w.started <- struct{}{}
 		<-w.release
 	})
+}
+
+func (w *channelBlockingWriter) WriteHeader(status int) {
+	if w.blockHeader {
+		w.block()
+	}
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+func (w *channelBlockingWriter) Write(body []byte) (int, error) {
+	w.block()
 	return w.ResponseRecorder.Write(body)
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestSegmentPersistentStorage(t *testing.T) {
@@ -599,5 +600,140 @@ func TestFailedSaveAsLeavesSegmentsTillUnchanged(t *testing.T) {
 	}
 	if cn := segmentC.ChangeNumber("s1"); cn != 5 {
 		t.Errorf("segmentsTill must stay at 5 after a failed SaveAs, got %d", cn)
+	}
+}
+
+func TestSegmentChangesPruneUnreferencedRemovesBoltOrphan(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal("error creating bolt wrapper: ", err)
+	}
+	t.Cleanup(func() {
+		if err := dbw.Discard(); err != nil {
+			t.Errorf("error closing bolt: %v", err)
+		}
+	})
+	collection := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if err := collection.PruneUnreferenced(nil); err != nil {
+		t.Fatalf("prune with a missing top-level bucket must be a no-op: %v", err)
+	}
+	const indexedOrphan = "indexed-orphan"
+	servedTillCap := int64(6)
+	if err := collection.Restore(SegmentChangesItem{
+		Name: indexedOrphan, ChangeNumber: 7, ServedTillCap: &servedTillCap, HasServedTillCap: true,
+		Keys: map[string]SegmentKey{"key": {Name: "key", ChangeNumber: 7}},
+	}); err != nil {
+		t.Fatalf("seed indexed orphan: %v", err)
+	}
+	if got := collection.ChangeNumber(indexedOrphan); got != 7 {
+		t.Fatalf("indexed orphan cursor = %d, want 7", got)
+	}
+	caps := collection.ServedTillCaps()
+	if len(caps) != 1 || caps[indexedOrphan] != servedTillCap {
+		t.Fatalf("indexed orphan cap was not seeded: %v", caps)
+	}
+	const referenced = "referenced"
+	referencedServedTillCap := int64(9)
+	if err := collection.Restore(SegmentChangesItem{
+		Name: referenced, ChangeNumber: 13, ServedTillCap: &referencedServedTillCap, HasServedTillCap: true,
+		Keys: map[string]SegmentKey{"referenced-key": {Name: "referenced-key", ChangeNumber: 13}},
+	}); err != nil {
+		t.Fatalf("seed referenced segment: %v", err)
+	}
+	const orphan = "bolt-only"
+	if err := collection.saveRecord(orphan, &SegmentChangesItem{
+		Name: orphan, ChangeNumber: 11,
+		Keys: map[string]SegmentKey{"key": {Name: "key", ChangeNumber: 11}},
+	}); err != nil {
+		t.Fatalf("seed Bolt-only orphan: %v", err)
+	}
+	if _, ok := collection.segmentsTill[orphan]; ok {
+		t.Fatal("Bolt-only orphan must be absent from the in-memory index")
+	}
+	if err := collection.PruneUnreferenced([]string{referenced}); err != nil {
+		t.Fatalf("prune Bolt-only orphan: %v", err)
+	}
+	if err := dbw.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return errors.New("segment bucket was removed")
+		}
+		for _, name := range []string{orphan, indexedOrphan} {
+			if value := bucket.Get([]byte(name)); value != nil {
+				return fmt.Errorf("orphan %s remains: %x", name, value)
+			}
+		}
+		if value := bucket.Get([]byte(referenced)); value == nil {
+			return errors.New("referenced segment Bolt record was removed")
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
+	if len(collection.segmentsTill) != 1 || collection.segmentsTill[referenced] != 13 {
+		t.Errorf("segmentsTill after prune = %v, want only %s at 13", collection.segmentsTill, referenced)
+	}
+	caps = collection.ServedTillCaps()
+	if len(caps) != 1 || caps[referenced] != referencedServedTillCap {
+		t.Errorf("servedTillCaps after prune = %v, want only %s at %d", caps, referenced, referencedServedTillCap)
+	}
+}
+
+func TestSegmentChangesPruneUnreferencedRollbackPreservesIndexAndRecords(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal("error creating bolt wrapper: ", err)
+	}
+	t.Cleanup(func() {
+		if err := dbw.Discard(); err != nil {
+			t.Errorf("error closing bolt: %v", err)
+		}
+	})
+	collection := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	const orphan = "a-orphan"
+	const nested = "z-subbucket"
+	servedTillCap := int64(6)
+	if err := collection.Restore(SegmentChangesItem{
+		Name: orphan, ChangeNumber: 7, ServedTillCap: &servedTillCap, HasServedTillCap: true,
+		Keys: map[string]SegmentKey{"key": {Name: "key", ChangeNumber: 7}},
+	}); err != nil {
+		t.Fatalf("seed indexed orphan: %v", err)
+	}
+	if err := dbw.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return errors.New("segment bucket is missing")
+		}
+		_, err := bucket.CreateBucket([]byte(nested))
+		return err
+	}); err != nil {
+		t.Fatalf("seed nested bucket: %v", err)
+	}
+
+	err = collection.PruneUnreferenced(nil)
+	if !errors.Is(err, bolt.ErrIncompatibleValue) {
+		t.Fatalf("prune error = %v, want bbolt ErrIncompatibleValue", err)
+	}
+	if err := dbw.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return errors.New("segment bucket was removed")
+		}
+		if value := bucket.Get([]byte(orphan)); value == nil {
+			return errors.New("ordinary record deletion was not rolled back")
+		}
+		if bucket.Bucket([]byte(nested)) == nil {
+			return errors.New("nested bucket is missing after rollback")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := collection.ChangeNumber(orphan); got != 7 {
+		t.Fatalf("segmentsTill changed after rollback: got %d, want 7", got)
+	}
+	caps := collection.ServedTillCaps()
+	if len(caps) != 1 || caps[orphan] != servedTillCap {
+		t.Fatalf("servedTillCaps changed after rollback: %v", caps)
 	}
 }

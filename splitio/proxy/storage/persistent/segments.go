@@ -460,6 +460,47 @@ func (c *SegmentChangesCollectionImpl) deleteRecord(name string) error {
 	})
 }
 
+// PruneUnreferenced deletes candidate segment records whose names are no longer referenced.
+func (c *SegmentChangesCollectionImpl) PruneUnreferenced(referenced []string) error {
+	keep := make(map[string]struct{}, len(referenced))
+	for _, name := range referenced {
+		keep[name] = struct{}{}
+	}
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	deleted := make([]string, 0)
+	err := c.db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return nil
+		}
+		cursor := bucket.Cursor()
+		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+			name := string(key)
+			if _, ok := keep[name]; ok {
+				continue
+			}
+			deleted = append(deleted, name)
+		}
+		for _, name := range deleted {
+			if err := bucket.Delete([]byte(name)); err != nil {
+				return fmt.Errorf("error pruning unreferenced segment %s: %w", name, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for _, name := range deleted {
+		delete(c.segmentsTill, name)
+		delete(c.servedTillCaps, name)
+	}
+	return nil
+}
+
 // decodeSegmentItem decodes gob bytes returned by FetchBy. It does not touch shared state.
 func decodeSegmentItem(name string, item []byte) (*SegmentChangesItem, error) {
 	var decodeBuffer bytes.Buffer

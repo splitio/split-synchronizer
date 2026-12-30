@@ -39,6 +39,7 @@ import (
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	commonconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
@@ -2597,11 +2598,17 @@ func TestStartRejectsInvalidOuterPreAuthConfig(t *testing.T) {
 			cfg.Storage.Redis.Enabled = false
 			tt.configure(cfg)
 			logger := &startTestLogger{}
+			observed := observeStartupRejection(t)
 			err := start(logger, cfg)
 			assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("startup error = %v, want field %q", err, tt.wantErr)
 			}
+			require.Zero(t, observed.admissionCalls.Load(), "validation precedes admission construction")
+			require.Zero(t, observed.cacheCalls.Load(), "validation precedes cache construction")
+			require.Zero(t, observed.splitAPICalls.Load(), "validation precedes upstream construction")
+			require.Zero(t, observed.dbOpenCalls.Load(), "validation precedes durable boot work")
+			require.Zero(t, observed.afterRestoreCalls.Load(), "validation precedes restore work")
 		})
 	}
 }
@@ -4254,4 +4261,48 @@ func TestOuterPreAuthExcessCloseErrorDoesNotStopAcceptLoop(t *testing.T) {
 		t.Fatalf("Accept calls = %d, want the close failure followed by one retry", listener.accepts)
 	}
 	require.Equal(t, 1, strings.Count(logs.String(), "outer pre-auth connection limit reached"))
+}
+
+type recordingImpressionListener struct{ calls atomic.Int32 }
+
+func (l *recordingImpressionListener) Submit([]impressionlistener.ImpressionsForListener, *dtos.Metadata) error {
+	l.calls.Add(1)
+	return nil
+}
+func (l *recordingImpressionListener) Start() error { l.calls.Add(1); return nil }
+func (l *recordingImpressionListener) Stop(bool) error {
+	l.calls.Add(1)
+	return nil
+}
+
+func TestMultiEnvironmentImpressionListenerRefusedAtStartup(t *testing.T) {
+	cfg, _ := startMultiEnvironmentRejectionConfig(t, "listener-secret")
+	advancedByCell := advancedConfigByCell(cfg)
+
+	t.Run("a configured listener is refused before callbacks or workers", func(t *testing.T) {
+		listener := &recordingImpressionListener{}
+		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, listener, nil)
+		require.Nil(t, runtime, "no runtime and no cell worker may exist after the refusal")
+		var initErr *common.InitializationError
+		require.ErrorAs(t, err, &initErr)
+		require.Equal(t, common.ExitInvalidConfiguration, initErr.ExitCode())
+		require.Contains(t, err.Error(), impressionlistener.ErrMultiEnvironmentAttributionUnsupported.Error())
+		require.Zero(t, listener.calls.Load(), "Start, Submit and Stop callbacks never run")
+		require.NotContains(t, err.Error(), "listener-secret")
+	})
+
+	t.Run("no listener starts the runtime", func(t *testing.T) {
+		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, runtime)
+		require.NoError(t, runtime.Close())
+	})
+
+	t.Run("public enabled startup is still rejected", func(t *testing.T) {
+		err := startWithContext(context.Background(), logging.NewLogger(nil), cfg)
+		var initErr *common.InitializationError
+		require.ErrorAs(t, err, &initErr)
+		require.Equal(t, common.ExitInvalidConfiguration, initErr.ExitCode())
+		require.Contains(t, err.Error(), "multi-environment startup is not wired in this version")
+	})
 }

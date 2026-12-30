@@ -156,6 +156,7 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 		selection := prepareGenerationFlagSets(ctx, pin)
 		key, encoding, cacheable, err := generationKeyForRequest(ctx, pin, selection)
 		if err != nil {
+			releaseGenerationPin(ctx)
 			ctx.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
@@ -487,16 +488,21 @@ func encodeGenerationResponse(response caching.GenerationResponse, encoding stri
 	return response, caching.RetainedGenerationResponseSize(response) - int64(len(response.Body)), nil
 }
 
+func releaseGenerationPin(ctx *gin.Context) {
+	if pin, ok := GenerationPinFromContext(ctx); ok {
+		// The middleware defer reports release errors and keeps cleanup exact-once.
+		_ = pin.Release()
+	}
+}
+
 func writeGenerationResponse(ctx *gin.Context, response caching.GenerationResponse, charge int64) error {
 	if permit, ok := middleware.CellPermitFromContext(ctx); ok && charge > 0 {
 		if err := permit.Charge(charge); err != nil {
+			releaseGenerationPin(ctx)
 			return err
 		}
 	}
-	if pin, ok := GenerationPinFromContext(ctx); ok {
-		// The middleware defer reports release errors; client writes must not delay retirement.
-		_ = pin.Release()
-	}
+	releaseGenerationPin(ctx)
 	header := ctx.Writer.Header()
 	for name, values := range response.Header {
 		header[name] = append([]string(nil), values...)
@@ -515,6 +521,7 @@ func writeGenerationResponse(ctx *gin.Context, response caching.GenerationRespon
 }
 
 func serveGenerationError(ctx *gin.Context, err error, logger logging.LoggerInterface) {
+	releaseGenerationPin(ctx)
 	if errors.Is(err, middleware.ErrAdmissionOverloaded) || errors.Is(err, caching.ErrTooManyFlights) || errors.Is(err, caching.ErrTooManyWaiters) {
 		abortCellOverloaded(ctx)
 		return
