@@ -889,13 +889,12 @@ func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
 		}
 		t.Cleanup(func() { newBoltWrapper = previous })
 		require.Error(t, cell.runFlight(ctx))
-		newBoltWrapper = previous
 
 		health := cellHealth(t, runtime, "cell-a")
 		require.True(t, health.Degraded)
 		require.True(t, health.RestartRequired)
 		require.False(t, health.Ready)
-		require.Error(t, cell.runFlight(ctx), "a restart-required cell refuses later writes")
+		require.ErrorIs(t, cell.runFlight(ctx), errCellRestartRequired, "a restart-required cell refuses later writes")
 		require.Empty(t, upstreams["cell-a"].take(), "a restart-required cell fetches nothing")
 	})
 }
