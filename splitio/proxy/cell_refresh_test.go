@@ -1603,7 +1603,7 @@ func TestCellRefreshRejectsInvalidStateBeforePublishing(t *testing.T) {
 		t.Cleanup(func() {
 			cell.generations.mu.Lock()
 			defer cell.generations.mu.Unlock()
-			cell.generations.current.identity.Number = previousNumber
+			current.identity.Number = previousNumber
 		})
 
 		err = cell.refresh(context.Background())

@@ -19,6 +19,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
@@ -317,15 +318,21 @@ func requirePostPublicationCleanupSuccess(t *testing.T, runtime *MultiEnvironmen
 	require.Equal(t, manifest.Generation, uint64(serving.Identity.Number))
 }
 
+func newLoggedRefreshRuntime(t *testing.T, cfg *pconf.Main, advancedByCell map[string]conf.AdvancedConfig, logs *synchronizedLogBuffer) *MultiEnvironmentRuntime {
+	t.Helper()
+	options := &logging.LoggerOptions{LogLevel: logging.LevelInfo, ErrorWriter: logs, WarningWriter: logs, InfoWriter: logs, DebugWriter: logs, VerboseWriter: logs}
+	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
+	require.NotNil(t, runtime, "%+v", statuses)
+	t.Cleanup(func() { require.NoError(t, runtime.Close()) })
+	return runtime
+}
+
 func TestRefreshPostPublicationCleanupSucceeds(t *testing.T) {
 	t.Run("changed refresh", func(t *testing.T) {
 		var logs synchronizedLogBuffer
 		cfg, advancedByCell, upstreams := newRefreshConfig(t)
 		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
-		options := &logging.LoggerOptions{LogLevel: logging.LevelInfo, ErrorWriter: &logs, WarningWriter: &logs, InfoWriter: &logs, DebugWriter: &logs, VerboseWriter: &logs}
-		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
-		require.NotNil(t, runtime, "%+v", statuses)
-		t.Cleanup(func() { require.NoError(t, runtime.Close()) })
+		runtime := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
 		ctx := context.Background()
 		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
 		cell, err := runtime.resolve("cell-a")
@@ -350,10 +357,7 @@ func TestRefreshPostPublicationCleanupSucceeds(t *testing.T) {
 		var logs synchronizedLogBuffer
 		cfg, advancedByCell, upstreams := newRefreshConfig(t)
 		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
-		options := &logging.LoggerOptions{LogLevel: logging.LevelInfo, ErrorWriter: &logs, WarningWriter: &logs, InfoWriter: &logs, DebugWriter: &logs, VerboseWriter: &logs}
-		first, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
-		require.NotNil(t, first, "%+v", statuses)
-		t.Cleanup(func() { require.NoError(t, first.Close()) })
+		first := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
 		ctx := context.Background()
 		require.NoError(t, first.refreshCell(ctx, "cell-a"))
 		second := newRefreshRuntimeFrom(t, cfg, advancedByCell)
@@ -383,10 +387,7 @@ func TestRefreshPostPublicationCleanupSucceeds(t *testing.T) {
 		var logs synchronizedLogBuffer
 		cfg, advancedByCell, _ := newRefreshConfig(t)
 		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
-		options := &logging.LoggerOptions{LogLevel: logging.LevelInfo, ErrorWriter: &logs, WarningWriter: &logs, InfoWriter: &logs, DebugWriter: &logs, VerboseWriter: &logs}
-		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
-		require.NotNil(t, runtime, "%+v", statuses)
-		t.Cleanup(func() { require.NoError(t, runtime.Close()) })
+		runtime := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
 		ctx := context.Background()
 		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
 		cell, err := runtime.resolve("cell-a")
@@ -424,10 +425,7 @@ func TestRefreshPostPublicationCleanupSucceeds(t *testing.T) {
 		cfg.MultiEnvironment.Cells = cfg.MultiEnvironment.Cells[:1]
 		cfg.MultiEnvironment.Credentials = cfg.MultiEnvironment.Credentials[:1]
 		delete(advancedByCell, "cell-b")
-		options := &logging.LoggerOptions{LogLevel: logging.LevelInfo, ErrorWriter: &logs, WarningWriter: &logs, InfoWriter: &logs, DebugWriter: &logs, VerboseWriter: &logs}
-		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
-		require.NotNil(t, runtime, "%+v", statuses)
-		t.Cleanup(func() { require.NoError(t, runtime.Close()) })
+		runtime := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
 		require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
 		cell, err := runtime.resolve("cell-a")
 		require.NoError(t, err)

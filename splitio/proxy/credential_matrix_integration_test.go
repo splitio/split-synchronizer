@@ -32,6 +32,7 @@ func (s *countingGenerationSource) Pin(ctx context.Context) (controllers.Generat
 type cellProxyMount struct {
 	handler   http.Handler
 	pins      map[string]*atomic.Int32
+	resolves  map[string]*atomic.Int32
 	coalescer *caching.Coalescer
 }
 
@@ -61,11 +62,16 @@ func (t *countingRecordingTask) IsRunning() bool { return false }
 func mountCellProxy(t *testing.T, options *Options, runtime *MultiEnvironmentRuntime) cellProxyMount {
 	t.Helper()
 	pins := map[string]*atomic.Int32{}
+	resolves := map[string]*atomic.Int32{}
+	for _, reference := range runtime.order {
+		resolves[reference] = &atomic.Int32{}
+	}
 	resolver := middleware.NewRequestResolver(runtime.credentials, func(reference string) (any, bool) {
 		cell, ok := runtime.cells[reference]
 		if !ok {
 			return nil, false
 		}
+		resolves[reference].Add(1)
 		counter := pins[reference]
 		if counter == nil {
 			counter = &atomic.Int32{}
@@ -80,7 +86,7 @@ func mountCellProxy(t *testing.T, options *Options, runtime *MultiEnvironmentRun
 	options.CellResolver = resolver
 	options.CellAdmission = admission
 	options.CellCoalescer = coalescer
-	return cellProxyMount{handler: New(options).server.Handler, pins: pins, coalescer: coalescer}
+	return cellProxyMount{handler: New(options).server.Handler, pins: pins, resolves: resolves, coalescer: coalescer}
 }
 
 func TestCredentialFailureMatrixAcrossAllRoutes(t *testing.T) {
@@ -129,24 +135,29 @@ func TestCredentialFailureMatrixAcrossAllRoutes(t *testing.T) {
 		spec       string
 		contains   string
 		pinCell    string
+		cell       string
 	}{
-		{name: "auth cell a", method: http.MethodGet, path: "/api/auth", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, pinCell: "cell-a"},
-		{name: "auth cell b", method: http.MethodGet, path: "/api/auth", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, pinCell: "cell-b"},
-		{name: "splits cell a", method: http.MethodGet, path: "/api/splitChanges?since=-1", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, contains: "startFlag", pinCell: "cell-a"},
-		{name: "splits cell b", method: http.MethodGet, path: "/api/splitChanges?since=-1", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, contains: "startFlag", pinCell: "cell-b"},
-		{name: "membership cell a", method: http.MethodGet, path: "/api/memberships/alice", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, contains: "startSeg", pinCell: "cell-a"},
-		{name: "membership cell b", method: http.MethodGet, path: "/api/memberships/alice", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, contains: "startSeg", pinCell: "cell-b"},
-		{name: "segment cell a", method: http.MethodGet, path: "/api/segmentChanges/startSeg?since=-1", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, contains: "alice", pinCell: "cell-a"},
-		{name: "segment cell b", method: http.MethodGet, path: "/api/segmentChanges/startSeg?since=-1", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, contains: "alice", pinCell: "cell-b"},
-		{name: "events cell a", method: http.MethodPost, path: "/api/events/bulk", credential: "cell-a-events", body: eventBody},
-		{name: "events cell b", method: http.MethodPost, path: "/api/events/bulk", credential: "refresh-secret-events-credential", body: eventBody},
-		{name: "telemetry cell a", method: http.MethodPost, path: "/api/metrics/config", credential: "cell-a-events", body: configBody},
-		{name: "telemetry cell b", method: http.MethodPost, path: "/api/v1/metrics/config", credential: "refresh-secret-events-credential", body: configBody},
+		{name: "auth cell a", method: http.MethodGet, path: "/api/auth", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, pinCell: "cell-a", cell: "cell-a"},
+		{name: "auth cell b", method: http.MethodGet, path: "/api/auth", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, pinCell: "cell-b", cell: "cell-b"},
+		{name: "splits cell a", method: http.MethodGet, path: "/api/splitChanges?since=-1", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, contains: "startFlag", pinCell: "cell-a", cell: "cell-a"},
+		{name: "splits cell b", method: http.MethodGet, path: "/api/splitChanges?since=-1", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, contains: "startFlag", pinCell: "cell-b", cell: "cell-b"},
+		{name: "membership cell a", method: http.MethodGet, path: "/api/memberships/alice", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, contains: "startSeg", pinCell: "cell-a", cell: "cell-a"},
+		{name: "membership cell b", method: http.MethodGet, path: "/api/memberships/alice", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, contains: "startSeg", pinCell: "cell-b", cell: "cell-b"},
+		{name: "segment cell a", method: http.MethodGet, path: "/api/segmentChanges/startSeg?since=-1", credential: "refresh-secret-sdk-credential", spec: specs.FLAG_V1_3, contains: "alice", pinCell: "cell-a", cell: "cell-a"},
+		{name: "segment cell b", method: http.MethodGet, path: "/api/segmentChanges/startSeg?since=-1", credential: "cell-b-sdk", spec: specs.FLAG_V1_2, contains: "alice", pinCell: "cell-b", cell: "cell-b"},
+		{name: "events cell a", method: http.MethodPost, path: "/api/events/bulk", credential: "cell-a-events", body: eventBody, cell: "cell-a"},
+		{name: "events cell b", method: http.MethodPost, path: "/api/events/bulk", credential: "refresh-secret-events-credential", body: eventBody, cell: "cell-b"},
+		{name: "telemetry cell a", method: http.MethodPost, path: "/api/metrics/config", credential: "cell-a-events", body: configBody, cell: "cell-a"},
+		{name: "telemetry cell b", method: http.MethodPost, path: "/api/v1/metrics/config", credential: "refresh-secret-events-credential", body: configBody, cell: "cell-b"},
 	} {
 		t.Run("success "+test.name, func(t *testing.T) {
 			before := map[string]int32{}
 			for reference, counter := range mount.pins {
 				before[reference] = counter.Load()
+			}
+			resolvesBefore := map[string]int32{}
+			for reference, counter := range mount.resolves {
+				resolvesBefore[reference] = counter.Load()
 			}
 			request := httptest.NewRequest(test.method, test.path, bytes.NewReader(test.body))
 			request.Header.Set("Authorization", "Bearer "+test.credential)
@@ -166,6 +177,13 @@ func TestCredentialFailureMatrixAcrossAllRoutes(t *testing.T) {
 					want++
 				}
 				require.Equal(t, want, counter.Load(), "generation pin cell = %s", reference)
+			}
+			for reference, counter := range mount.resolves {
+				if reference == test.cell {
+					require.Greater(t, counter.Load(), resolvesBefore[reference], "credential did not resolve to %s", reference)
+				} else {
+					require.Equal(t, resolvesBefore[reference], counter.Load(), "credential resolved to %s", reference)
+				}
 			}
 		})
 	}

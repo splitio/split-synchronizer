@@ -56,7 +56,6 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 
 	for {
 		err := refresh(ctx)
-		c.mutex.Lock()
 		runAgain, contextErr := c.finishFlight(ctx)
 		if !runAgain {
 			if err != nil {
@@ -100,7 +99,6 @@ func (c *cellRefreshCoordinator) doImport(ctx context.Context, importFlight, ref
 
 	result := importFlight(ctx)
 	for {
-		c.mutex.Lock()
 		runAgain, contextErr := c.finishFlight(ctx)
 		if !runAgain {
 			if result != nil {
@@ -114,8 +112,9 @@ func (c *cellRefreshCoordinator) doImport(ctx context.Context, importFlight, ref
 	}
 }
 
-// finishFlight is called with the coordinator mutex held and releases it.
+// finishFlight ends the running flight unless a rerun was requested and the context is still live.
 func (c *cellRefreshCoordinator) finishFlight(ctx context.Context) (runAgain bool, contextErr error) {
+	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	contextErr = ctx.Err()
 	if contextErr != nil || !c.runAgain {
