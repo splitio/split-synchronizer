@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +19,10 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -265,6 +270,211 @@ func TestNextGenerationIsManifestPlusOneForBootRefreshImport(t *testing.T) {
 	})
 }
 
+func capturePostPublicationCandidate(t *testing.T, candidate **persistent.BoltDBWrapper) {
+	t.Helper()
+	previous := newBoltWrapper
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		db, err := previous(path, options)
+		if path == persistent.BoltInMemoryMode && err == nil {
+			*candidate = db
+		}
+		return db, err
+	}
+	t.Cleanup(func() { newBoltWrapper = previous })
+}
+
+func injectPostPublicationCleanupFailure(t *testing.T, cell *cellRuntime) error {
+	t.Helper()
+	closeErr := errors.New("injected retired store close failure")
+	cell.generations.mu.Lock()
+	previousStore := cell.generations.current.stores[cellDatabaseStore]
+	cell.generations.mu.Unlock()
+	require.NotNil(t, previousStore)
+	previousStore.mu.Lock()
+	originalClose := previousStore.closeFn
+	previousStore.closeFn = func() error { return errors.Join(originalClose(), closeErr) }
+	previousStore.mu.Unlock()
+	return closeErr
+}
+
+func requirePostPublicationCleanupSuccess(t *testing.T, runtime *MultiEnvironmentRuntime, cell *cellRuntime, logs *synchronizedLogBuffer, closeErr error, credential string, candidateDB *persistent.BoltDBWrapper) {
+	t.Helper()
+	health := cellHealth(t, runtime, "cell-a")
+	require.Empty(t, health.LastError)
+	require.False(t, health.RestartRequired)
+	require.False(t, cell.health.restartRequired())
+	require.Nil(t, cell.pending)
+	logOutput := logs.String()
+	require.Equal(t, 1, strings.Count(logOutput, `cell "cell-a" retired-store cleanup failed after publication`))
+	require.NotContains(t, logOutput, closeErr.Error())
+	require.NotContains(t, logOutput, cell.entry.BoltPath())
+	require.NotContains(t, logOutput, credential)
+	require.NotNil(t, candidateDB)
+	require.NoError(t, candidateDB.View(func(*bolt.Tx) error { return nil }), "the live candidate database remains readable")
+	serving := servingGeneration(t, runtime, "cell-a")
+	require.Same(t, candidateDB, serving.Stores[cellDatabaseStore])
+	manifest, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, manifest.Generation, uint64(serving.Identity.Number))
+}
+
+func newLoggedRefreshRuntime(t *testing.T, cfg *pconf.Main, advancedByCell map[string]conf.AdvancedConfig, logs *synchronizedLogBuffer) *MultiEnvironmentRuntime {
+	t.Helper()
+	options := &logging.LoggerOptions{LogLevel: logging.LevelInfo, ErrorWriter: logs, WarningWriter: logs, InfoWriter: logs, DebugWriter: logs, VerboseWriter: logs}
+	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, options)
+	require.NotNil(t, runtime, "%+v", statuses)
+	t.Cleanup(func() { require.NoError(t, runtime.Close()) })
+	return runtime
+}
+
+func TestRefreshPostPublicationCleanupSucceeds(t *testing.T) {
+	t.Run("changed refresh", func(t *testing.T) {
+		var logs synchronizedLogBuffer
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
+		runtime := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
+		ctx := context.Background()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		var candidateDB *persistent.BoltDBWrapper
+		capturePostPublicationCandidate(t, &candidateDB)
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		closeErr := injectPostPublicationCleanupFailure(t, cell)
+		before, ok := runtime.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+
+		require.NoError(t, runtime.runCellFlight(ctx, cell))
+
+		after, ok := runtime.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+		require.Equal(t, before.Refresh.Succeeded+1, after.Refresh.Succeeded)
+		require.Equal(t, before.Refresh.Rejected, after.Refresh.Rejected)
+		requirePostPublicationCleanupSuccess(t, runtime, cell, &logs, closeErr, credential, candidateDB)
+	})
+
+	t.Run("durable restore", func(t *testing.T) {
+		var logs synchronizedLogBuffer
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
+		first := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
+		ctx := context.Background()
+		require.NoError(t, first.refreshCell(ctx, "cell-a"))
+		second := newRefreshRuntimeFrom(t, cfg, advancedByCell)
+		require.NoError(t, second.refreshCell(ctx, "cell-a"))
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		require.NoError(t, second.refreshCell(ctx, "cell-a"))
+		require.Equal(t, int64(2), servingGeneration(t, second, "cell-a").Identity.Number)
+		require.Equal(t, int64(1), servingGeneration(t, first, "cell-a").Identity.Number)
+		cell, err := first.resolve("cell-a")
+		require.NoError(t, err)
+		var candidateDB *persistent.BoltDBWrapper
+		capturePostPublicationCandidate(t, &candidateDB)
+		closeErr := injectPostPublicationCleanupFailure(t, cell)
+		before, ok := first.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+
+		require.NoError(t, first.runCellFlight(ctx, cell))
+
+		after, ok := first.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+		require.Equal(t, before.Refresh.Succeeded+1, after.Refresh.Succeeded)
+		require.Equal(t, before.Refresh.Rejected, after.Refresh.Rejected)
+		requirePostPublicationCleanupSuccess(t, first, cell, &logs, closeErr, credential, candidateDB)
+	})
+
+	t.Run("pending reconciliation", func(t *testing.T) {
+		var logs synchronizedLogBuffer
+		cfg, advancedByCell, _ := newRefreshConfig(t)
+		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
+		runtime := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
+		ctx := context.Background()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		path := cellSnapshotFile(t, runtime, "cell-a", nil)
+		var candidateDB *persistent.BoltDBWrapper
+		capturePostPublicationCandidate(t, &candidateDB)
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: injected pending refresh", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, cell.restoreSnapshot(ctx, path), storage.ErrCandidatePersistenceStale)
+		require.NotNil(t, cell.pending)
+		require.NotNil(t, candidateDB)
+		cell.commit = commitCellCandidate
+		closeErr := injectPostPublicationCleanupFailure(t, cell)
+		before, ok := runtime.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+
+		require.NoError(t, runtime.runCellFlight(ctx, cell))
+
+		after, ok := runtime.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+		require.Equal(t, before.Refresh.Succeeded+1, after.Refresh.Succeeded)
+		require.Equal(t, before.Refresh.Rejected, after.Refresh.Rejected)
+		requirePostPublicationCleanupSuccess(t, runtime, cell, &logs, closeErr, credential, candidateDB)
+	})
+
+	t.Run("worker uses zero failure delay", func(t *testing.T) {
+		var logs synchronizedLogBuffer
+		cfg, advancedByCell, upstreams := newRefreshConfig(t)
+		credential := cfg.MultiEnvironment.Cells[0].UpstreamAPIKey
+		cfg.MultiEnvironment.Cells = cfg.MultiEnvironment.Cells[:1]
+		cfg.MultiEnvironment.Credentials = cfg.MultiEnvironment.Credentials[:1]
+		delete(advancedByCell, "cell-b")
+		runtime := newLoggedRefreshRuntime(t, cfg, advancedByCell, &logs)
+		require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		var candidateDB *persistent.BoltDBWrapper
+		capturePostPublicationCandidate(t, &candidateDB)
+		upstreams["cell-a"].update(func() { upstreams["cell-a"].addNewFlag = true })
+		closeErr := injectPostPublicationCleanupFailure(t, cell)
+		before, ok := runtime.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+		delays := make(chan time.Duration, 1)
+		ticks := make(chan time.Time)
+		schedule := CellSchedule{
+			Interval: 20 * time.Millisecond, MaxBackoff: 200 * time.Millisecond,
+			NewTimer: func(delay time.Duration) roleTimer {
+				delays <- delay
+				return channelRoleTimer{ticks: ticks}
+			},
+			Jitter: func(time.Duration) time.Duration { return 0 },
+		}
+		workerCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		require.NoError(t, runtime.Start(workerCtx, schedule))
+		var firstDelay time.Duration
+		select {
+		case firstDelay = <-delays:
+		case <-time.After(time.Second):
+			t.Fatal("worker did not schedule its first post-outcome delay")
+		}
+		require.Equal(t, schedule.delay(0), firstDelay)
+		require.NotEqual(t, schedule.delay(1), firstDelay)
+		after, ok := runtime.metrics.Snapshot("cell-a")
+		require.True(t, ok)
+		require.Equal(t, before.Refresh.Succeeded+1, after.Refresh.Succeeded)
+		require.Equal(t, before.Refresh.Rejected, after.Refresh.Rejected)
+		requirePostPublicationCleanupSuccess(t, runtime, cell, &logs, closeErr, credential, candidateDB)
+		cancel()
+		joined := make(chan struct{})
+		go func() {
+			runtime.workers.Wait()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Fatal("worker did not exit after cancellation")
+		}
+	})
+}
+
 func TestPublishImportFlightPublishOutcomeCleanup(t *testing.T) {
 	t.Run("pre-publication failure cleans up and requires restart", func(t *testing.T) {
 		runtime, _ := newRefreshRuntime(t)
@@ -367,6 +577,167 @@ func TestPublishImportFlightPublishOutcomeCleanup(t *testing.T) {
 	})
 }
 
+func newOfflineImportFailureFixture(t *testing.T) (*MultiEnvironmentRuntime, *cellRuntime, string, *snapshot.CellSnapshotMetadata) {
+	t.Helper()
+	runtime, _ := newRefreshRuntime(t)
+	require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	path := cellSnapshotFile(t, runtime, "cell-a", nil)
+	snap, err := snapshot.DecodeFromFile(path)
+	require.NoError(t, err)
+	return runtime, cell, path, snap.Meta().Cell
+}
+
+func requireCellGenerationOneState(t *testing.T, runtime *MultiEnvironmentRuntime, cell *cellRuntime) {
+	t.Helper()
+	require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number)
+	manifest, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), manifest.Generation)
+	require.Nil(t, cell.pending)
+}
+
+func newOfflineImportCandidate(t *testing.T) *persistent.BoltDBWrapper {
+	t.Helper()
+	db, err := newBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := db.Discard(); err != nil && !errors.Is(err, bolt.ErrDatabaseNotOpen) {
+			t.Errorf("discard import candidate cleanup: %v", err)
+		}
+	})
+	return db
+}
+
+func requireOfflineImportCandidateDiscarded(t *testing.T, db *persistent.BoltDBWrapper) {
+	t.Helper()
+	require.ErrorIs(t, db.View(func(*bolt.Tx) error { return nil }), bolt.ErrDatabaseNotOpen)
+}
+
+func TestOfflineImportFailureCleanup(t *testing.T) {
+	t.Run("malformed snapshot leaves state unchanged", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		path := filepath.Join(t.TempDir(), "malformed.snapshot")
+		require.NoError(t, os.WriteFile(path, []byte("not a snapshot"), 0o600))
+		err := cell.restoreSnapshot(context.Background(), path)
+		require.ErrorContains(t, err, "refresh failed at snapshot decode")
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("payload open failure leaves state unchanged", func(t *testing.T) {
+		runtime, cell, path, _ := newOfflineImportFailureFixture(t)
+		openErr := errors.New("injected snapshot payload open failure")
+		previousOpen := newBoltWrapper
+		newBoltWrapper = func(string, *bolt.Options) (*persistent.BoltDBWrapper, error) { return nil, openErr }
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+		err := cell.restoreSnapshot(context.Background(), path)
+		require.ErrorContains(t, err, "refresh failed at snapshot payload")
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("missing owner discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		owner := cell.owner
+		cell.owner = nil
+		t.Cleanup(func() { cell.owner = owner })
+		err := cell.publishImport(context.Background(), db, metadata)
+		cell.owner = owner
+		require.ErrorContains(t, err, "refresh failed at import registration")
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("canceled publish import discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := cell.publishImport(ctx, db, metadata)
+		require.ErrorIs(t, err, context.Canceled)
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("canceled flight discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := cell.publishImportFlight(ctx, db, metadata)
+		require.ErrorIs(t, err, context.Canceled)
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("restart required refuses the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		cell.health.markRestartRequired()
+		err := cell.publishImportFlight(context.Background(), db, metadata)
+		require.ErrorIs(t, err, errCellRestartRequired)
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("durable read failure discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		durableErr := errors.New("injected durable read failure")
+		previousOpen := newBoltWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			if path == cell.entry.BoltPath() {
+				return nil, durableErr
+			}
+			return previousOpen(path, options)
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+		err := cell.publishImportFlight(context.Background(), db, metadata)
+		require.ErrorIs(t, err, durableErr)
+		require.ErrorContains(t, err, "refresh failed at durable state")
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("active candidate conflict discards the import", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		candidate, err := cell.generations.TryStartCandidate()
+		require.NoError(t, err)
+		t.Cleanup(candidate.Abort)
+		db := newOfflineImportCandidate(t)
+		err = cell.publishImportFlight(context.Background(), db, metadata)
+		require.ErrorContains(t, err, "refresh failed at candidate")
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+}
+
+func TestDirectImportPostPublicationCleanupRetainsLiveStores(t *testing.T) {
+	runtime, cell, path, _ := newOfflineImportFailureFixture(t)
+	var candidateDB *persistent.BoltDBWrapper
+	capturePostPublicationCandidate(t, &candidateDB)
+	closeErr := injectPostPublicationCleanupFailure(t, cell)
+
+	err := cell.restoreSnapshot(context.Background(), path)
+	require.ErrorIs(t, err, closeErr)
+	var cleanupErr *postPublicationCleanupError
+	require.ErrorAs(t, err, &cleanupErr)
+	require.Nil(t, cell.pending)
+	require.False(t, cell.health.restartRequired())
+	health := cellHealth(t, runtime, "cell-a")
+	require.NotEmpty(t, health.LastError)
+	require.False(t, health.RestartRequired)
+	require.NotNil(t, candidateDB)
+	require.NoError(t, candidateDB.View(func(*bolt.Tx) error { return nil }))
+	serving := servingGeneration(t, runtime, "cell-a")
+	require.Equal(t, int64(2), serving.Identity.Number)
+	require.Same(t, candidateDB, serving.Stores[cellDatabaseStore])
+	manifest, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), manifest.Generation)
+}
+
 type malformedCorpusBody struct {
 	io.Reader
 	closes atomic.Int32
@@ -427,7 +798,7 @@ type malformedCorpusTransport struct {
 	bodies      []*malformedCorpusBody
 	started     chan struct{}
 	release     chan struct{}
-	stalledOnce sync.Once
+	stalledOnce *sync.Once
 }
 
 func (t *malformedCorpusTransport) setMode(mode string) (chan struct{}, chan struct{}) {
@@ -435,7 +806,7 @@ func (t *malformedCorpusTransport) setMode(mode string) (chan struct{}, chan str
 	defer t.mutex.Unlock()
 	t.mode = mode
 	t.bodies = nil
-	t.stalledOnce = sync.Once{}
+	t.stalledOnce = &sync.Once{}
 	t.started, t.release = nil, nil
 	if strings.HasPrefix(mode, "stalled") {
 		t.started, t.release = make(chan struct{}), make(chan struct{})
@@ -454,7 +825,7 @@ func (t *malformedCorpusTransport) RoundTrip(request *http.Request) (*http.Respo
 	}
 	var reader io.Reader = bytes.NewReader(payload)
 	if t.started != nil {
-		reader = &malformedCorpusGateReader{reader: reader, started: t.started, release: t.release, once: &t.stalledOnce}
+		reader = &malformedCorpusGateReader{reader: reader, started: t.started, release: t.release, once: t.stalledOnce}
 	}
 	if t.mode == "read-error" {
 		reader = &malformedCorpusReadError{data: payload}
@@ -640,6 +1011,55 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 		case <-started:
 		default:
 			t.Fatal("stalled responses did not signal the first read")
+		}
+		transport.assertBodiesClosed(t)
+	})
+
+	t.Run("old mode reader cannot consume new mode start gate", func(t *testing.T) {
+		oldStarted, oldRelease := transport.setMode("stalled")
+		request, err := http.NewRequest(http.MethodGet, "http://cell.test/splitChanges?since=-1", nil)
+		require.NoError(t, err)
+		oldResponse, err := transport.RoundTrip(request)
+		require.NoError(t, err)
+		oldReadDone := make(chan error, 1)
+		go func() {
+			_, err := io.ReadAll(oldResponse.Body)
+			oldReadDone <- err
+		}()
+		select {
+		case <-oldStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("old mode response body was not read")
+		}
+
+		newStarted, newRelease := transport.setMode("stalled")
+		close(oldRelease)
+		select {
+		case err := <-oldReadDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("old mode reader did not finish")
+		}
+		require.NoError(t, oldResponse.Body.Close())
+		close(newRelease)
+
+		readResponse := func() {
+			request, err := http.NewRequest(http.MethodGet, "http://cell.test/splitChanges?since=-1", nil)
+			require.NoError(t, err)
+			response, err := transport.RoundTrip(request)
+			require.NoError(t, err)
+			_, err = io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+		}
+		require.NotPanics(t, func() {
+			readResponse()
+			readResponse()
+		}, "two new-mode responses must share exactly one start-signal close")
+		select {
+		case <-newStarted:
+		default:
+			t.Fatal("old mode reader consumed the new mode start gate")
 		}
 		transport.assertBodiesClosed(t)
 	})

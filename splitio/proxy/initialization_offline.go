@@ -334,7 +334,7 @@ func (c *cellRuntime) restoreSnapshot(ctx context.Context, snapshotPath string) 
 	if err != nil {
 		return c.refreshFailure("snapshot payload", errors.New("snapshot payload cannot be read"))
 	}
-	if meta.Checksum != "" && meta.Checksum != snapshot.PayloadChecksum(payload) {
+	if meta.Checksum != snapshot.PayloadChecksum(payload) {
 		return c.refreshFailure("snapshot payload", errors.New("snapshot checksum does not match"))
 	}
 	db, err := c.cloneSnapshotPayload(payload)
@@ -388,12 +388,12 @@ func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWr
 }
 
 func (c *cellRuntime) handleImportPublishFailure(persistence *storage.CandidatePersistence, err error) error {
+	c.pending = nil
 	var cleanupErr *postPublicationCleanupError
 	if errors.As(err, &cleanupErr) {
-		c.pending = nil
+		// Durable and serving state both advanced; only retired-store cleanup failed.
 		return c.refreshFailure("publish", err)
 	}
-	c.pending = nil
 	c.health.markRestartRequired()
 	return errors.Join(c.refreshFailure("publish", err), persistence.Discard())
 }

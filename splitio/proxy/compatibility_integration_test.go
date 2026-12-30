@@ -147,9 +147,36 @@ func TestCellRestoreSnapshotRejectsMissingChecksum(t *testing.T) {
 	meta.Checksum = ""
 	missingChecksum, err := snapshot.New(meta, payload)
 	require.NoError(t, err)
-	encoded, err := missingChecksum.Encode()
+	requireSnapshotRejected(t, runtime, cell, missingChecksum, "snapshot checksum is required")
+}
+
+func TestCellRestoreSnapshotRejectsChecksumMismatch(t *testing.T) {
+	runtime, _ := newRefreshRuntime(t)
+	ctx := context.Background()
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	cell, err := runtime.resolve("cell-a")
 	require.NoError(t, err)
-	path := filepath.Join(t.TempDir(), "missing-checksum.snapshot")
+	validPath := cellSnapshotFile(t, runtime, "cell-a", nil)
+	validSnapshot, err := snapshot.DecodeFromFile(validPath)
+	require.NoError(t, err)
+	meta := validSnapshot.Meta()
+	payload, err := validSnapshot.Data()
+	require.NoError(t, err)
+	meta.Checksum = snapshot.PayloadChecksum([]byte("different cell snapshot payload"))
+	require.NotEmpty(t, meta.Checksum)
+	require.NotEqual(t, snapshot.PayloadChecksum(payload), meta.Checksum)
+	mismatchedChecksum, err := snapshot.New(meta, payload)
+	require.NoError(t, err)
+	requireSnapshotRejected(t, runtime, cell, mismatchedChecksum, "snapshot checksum does not match")
+}
+
+// requireSnapshotRejected restores rejected into cell-a and requires a payload failure that changes nothing.
+func requireSnapshotRejected(t *testing.T, runtime *MultiEnvironmentRuntime, cell *cellRuntime, rejected *snapshot.Snapshot, wantErr string) {
+	t.Helper()
+	ctx := context.Background()
+	encoded, err := rejected.Encode()
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "rejected.snapshot")
 	require.NoError(t, os.WriteFile(path, encoded, 0o600))
 
 	var privateOpens atomic.Int32
@@ -170,8 +197,8 @@ func TestCellRestoreSnapshotRejectsMissingChecksum(t *testing.T) {
 	var refreshErr *cellRefreshError
 	require.ErrorAs(t, err, &refreshErr)
 	require.Equal(t, "snapshot payload", refreshErr.stage)
-	require.EqualError(t, refreshErr.Unwrap(), "snapshot checksum is required")
-	require.Zero(t, privateOpens.Load(), "missing checksum is rejected before payload use")
+	require.EqualError(t, refreshErr.Unwrap(), wantErr)
+	require.Zero(t, privateOpens.Load(), "the checksum is rejected before payload use")
 	require.Equal(t, servingBefore.Identity, servingGeneration(t, runtime, "cell-a").Identity)
 	durableAfter, err := durableManifest(t, runtime, "cell-a")
 	require.NoError(t, err)

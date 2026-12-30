@@ -480,10 +480,12 @@ func (c *SegmentChangesCollectionImpl) PruneUnreferenced(referenced []string) er
 			if _, ok := keep[name]; ok {
 				continue
 			}
-			if err := cursor.Delete(); err != nil {
+			deleted = append(deleted, name)
+		}
+		for _, name := range deleted {
+			if err := bucket.Delete([]byte(name)); err != nil {
 				return fmt.Errorf("error pruning unreferenced segment %s: %w", name, err)
 			}
-			deleted = append(deleted, name)
 		}
 		return nil
 	})

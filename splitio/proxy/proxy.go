@@ -43,6 +43,7 @@ const (
 	outerPreAuthMaxHeaderBytes       = 1 << 20
 	outerPreAuthMaxConnections       = 1024
 	outerPreAuthRejectionLogInterval = time.Second
+	outerPreAuthLoggerJoinTimeout    = time.Second
 )
 
 // Options struct to set options for Proxy mode.
@@ -191,7 +192,7 @@ func (e *outerPreAuthAcceptError) Temporary() bool {
 }
 
 // connectionBoundListener bounds admitted connections and owns one rejection-logging goroutine.
-// Close prevents new log records, closes the underlying listener, and joins that goroutine.
+// Close prevents new log records, closes the underlying listener, and joins that goroutine within a bounded wait.
 type connectionBoundListener struct {
 	net.Listener
 	slots  chan struct{}
@@ -253,7 +254,11 @@ func (l *connectionBoundListener) Close() error {
 		l.closeErr = l.Listener.Close()
 		if l.logger != nil {
 			close(l.rejectionLogStop)
-			<-l.rejectionLogDone
+			select {
+			case <-l.rejectionLogDone:
+			case <-time.After(outerPreAuthLoggerJoinTimeout):
+				stdlog.Printf("outer pre-auth rejection logger did not stop within %s; pending warnings abandoned", outerPreAuthLoggerJoinTimeout)
+			}
 		}
 	})
 	return l.closeErr
@@ -346,11 +351,7 @@ func (l *connectionBoundListener) flushRejectionWarnings(state *outerPreAuthReje
 		if !final && state.loggedRejections > state.burstStart && now.Sub(state.lastWarning) < outerPreAuthRejectionLogInterval {
 			return
 		}
-		suppressed := rejections - state.burstStart - 1
-		if final {
-			suppressed = outerPreAuthRejectionTail(state, rejections)
-		}
-		l.logger.Warning(outerPreAuthRejectionWarning(suppressed))
+		l.logger.Warning(outerPreAuthRejectionWarning(outerPreAuthRejectionTail(state, rejections)))
 		state.loggedRejections = rejections
 		state.lastWarning = now
 	}

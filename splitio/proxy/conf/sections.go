@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -72,21 +71,25 @@ type Server struct {
 // maxHTTPCacheSize caps the number of cached responses, which bounds startup allocation.
 const maxHTTPCacheSize = 1 << 22
 
+// Upper bounds that keep a mistyped value from disabling the pre-auth protections.
+const (
+	maxServerConnections    = 1 << 20
+	maxServerWriteTimeoutMs = int64(10 * time.Minute / time.Millisecond)
+)
+
 // Validate rejects invalid HTTP cache and pre-auth resource bounds.
 func (s *Server) Validate() error {
 	if s.MaxConnections <= 0 {
 		return fmt.Errorf("server.maxConnections must be positive, got %d", s.MaxConnections)
 	}
-	maxInt := int64(^uint(0) >> 1)
-	if s.MaxConnections > maxInt {
-		return fmt.Errorf("server.maxConnections must not exceed platform int maximum %d, got %d", maxInt, s.MaxConnections)
+	if s.MaxConnections > maxServerConnections {
+		return fmt.Errorf("server.maxConnections must not exceed %d, got %d", maxServerConnections, s.MaxConnections)
 	}
 	if s.WriteTimeoutMs <= 0 {
 		return fmt.Errorf("server.writeTimeoutMs must be positive, got %d", s.WriteTimeoutMs)
 	}
-	maxWriteTimeoutMs := int64(math.MaxInt64) / int64(time.Millisecond)
-	if s.WriteTimeoutMs > maxWriteTimeoutMs {
-		return fmt.Errorf("server.writeTimeoutMs must not exceed %d, got %d", maxWriteTimeoutMs, s.WriteTimeoutMs)
+	if s.WriteTimeoutMs > maxServerWriteTimeoutMs {
+		return fmt.Errorf("server.writeTimeoutMs must not exceed %d, got %d", maxServerWriteTimeoutMs, s.WriteTimeoutMs)
 	}
 	if s.CacheSize < 0 {
 		return fmt.Errorf("server.httpCacheSize must not be negative, got %d", s.CacheSize)

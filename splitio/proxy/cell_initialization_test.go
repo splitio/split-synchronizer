@@ -287,6 +287,137 @@ func TestNewMultiEnvironmentRuntimeGlobalFailureDoesNotBlameCell(t *testing.T) {
 	})
 }
 
+func TestNewMultiEnvironmentRuntimeRejectsBeforeCellConstruction(t *testing.T) {
+	previousBoltWrapper := newBoltWrapper
+	boltCalls := 0
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		boltCalls++
+		return previousBoltWrapper(path, options)
+	}
+	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
+
+	t.Run("nil configuration", func(t *testing.T) {
+		boltCalls = 0
+		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), nil, nil, nil)
+		if runtime != nil {
+			t.Fatal("nil configuration returned a runtime")
+		}
+		want := []CellInitializationStatus{{Error: "multi-environment runtime initialization failed"}}
+		if !reflect.DeepEqual(statuses, want) {
+			t.Fatalf("nil configuration statuses = %+v, want %+v", statuses, want)
+		}
+		if boltCalls != 0 {
+			t.Fatal("nil configuration opened durable state")
+		}
+	})
+
+	t.Run("pre-canceled context", func(t *testing.T) {
+		boltCalls = 0
+		cfg, _ := startMultiEnvironmentRejectionConfig(t, "constructor-canceled")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		runtime, reference, err := newMultiEnvironmentRuntime(ctx, cfg, advancedConfigByCell(cfg), nil)
+		if runtime != nil || reference != "" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled construction = runtime %v reference %q error %v", runtime != nil, reference, err)
+		}
+		if boltCalls != 0 {
+			t.Fatal("canceled construction opened durable state")
+		}
+	})
+
+	t.Run("disabled runtime", func(t *testing.T) {
+		boltCalls = 0
+		cfg, _ := startMultiEnvironmentRejectionConfig(t, "constructor-disabled")
+		advancedByCell := advancedConfigByCell(cfg)
+		cfg.MultiEnvironment.Enabled = false
+		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
+		if runtime != nil || len(statuses) != len(cfg.MultiEnvironment.Cells)+1 {
+			t.Fatalf("disabled construction = runtime %v statuses %+v", runtime != nil, statuses)
+		}
+		if statuses[len(statuses)-1].CellReference != "" {
+			t.Fatalf("disabled construction blamed a cell: %+v", statuses)
+		}
+		if boltCalls != 0 {
+			t.Fatal("disabled construction opened durable state")
+		}
+	})
+
+	t.Run("advanced configuration mismatch", func(t *testing.T) {
+		boltCalls = 0
+		cfg, _ := startMultiEnvironmentRejectionConfig(t, "constructor-mismatch")
+		advancedByCell := advancedConfigByCell(cfg)
+		mismatched := advancedByCell["cell-b"]
+		mismatched.FlagSetsFilter = []string{"not-the-configured-set"}
+		advancedByCell["cell-b"] = mismatched
+		runtime, reference, err := newMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
+		if runtime != nil || reference != "cell-b" || err == nil || err.Error() != "cell advanced configuration does not match the registry entry" {
+			t.Fatalf("mismatched construction = runtime %v reference %q error %v", runtime != nil, reference, err)
+		}
+		if boltCalls != 0 {
+			t.Fatal("mismatched dependencies opened durable state")
+		}
+	})
+
+	t.Run("admission construction failure", func(t *testing.T) {
+		boltCalls = 0
+		cfg, _ := startMultiEnvironmentRejectionConfig(t, "constructor-admission-error")
+		admissionErr := errors.New("injected admission construction failure")
+		previousAdmission := newFetchAdmission
+		newFetchAdmission = func(pconf.ResourceConfig) (fetchAdmissionStarter, error) { return nil, admissionErr }
+		t.Cleanup(func() { newFetchAdmission = previousAdmission })
+		runtime, reference, err := newMultiEnvironmentRuntime(context.Background(), cfg, advancedConfigByCell(cfg), nil)
+		if runtime != nil || reference != "" || !errors.Is(err, admissionErr) {
+			t.Fatalf("admission failure = runtime %v reference %q error %v", runtime != nil, reference, err)
+		}
+		if boltCalls != 0 {
+			t.Fatal("admission failure opened durable state")
+		}
+	})
+
+	t.Run("admission lacks serial flights", func(t *testing.T) {
+		boltCalls = 0
+		cfg, _ := startMultiEnvironmentRejectionConfig(t, "constructor-admission-type")
+		previousAdmission := newFetchAdmission
+		newFetchAdmission = func(pconf.ResourceConfig) (fetchAdmissionStarter, error) {
+			return &observedRealStartupAdmission{}, nil
+		}
+		t.Cleanup(func() { newFetchAdmission = previousAdmission })
+		runtime, reference, err := newMultiEnvironmentRuntime(context.Background(), cfg, advancedConfigByCell(cfg), nil)
+		if runtime != nil || reference != "" || err == nil || err.Error() != "multi-environment runtime requires fetch admission with serial flights" {
+			t.Fatalf("admission type failure = runtime %v reference %q error %v", runtime != nil, reference, err)
+		}
+		if boltCalls != 0 {
+			t.Fatal("admission type failure opened durable state")
+		}
+	})
+}
+
+func TestNewMultiEnvironmentRuntimeCancellationClosesConstructedCells(t *testing.T) {
+	cfg, _ := startMultiEnvironmentRejectionConfig(t, "constructor-cancel-between-cells")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	previousBoltWrapper := newBoltWrapper
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		if path == cfg.MultiEnvironment.Cells[0].BoltPath {
+			cancel()
+		}
+		return previousBoltWrapper(path, options)
+	}
+	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
+
+	runtime, reference, err := newMultiEnvironmentRuntime(ctx, cfg, advancedConfigByCell(cfg), nil)
+	if runtime != nil || reference != "cell-b" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("between-cell cancellation = runtime %v reference %q error %v", runtime != nil, reference, err)
+	}
+	reopened, err := previousBoltWrapper(cfg.MultiEnvironment.Cells[0].BoltPath, nil)
+	if err != nil {
+		t.Fatalf("first cell Bolt DB remained open after canceled construction: %v", err)
+	}
+	if err := reopened.Discard(); err != nil {
+		t.Fatalf("close reopened first cell Bolt DB: %v", err)
+	}
+}
+
 func testCellUpstreamRequestLogMasking(t *testing.T) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

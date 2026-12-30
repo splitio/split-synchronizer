@@ -632,6 +632,14 @@ func TestSegmentChangesPruneUnreferencedRemovesBoltOrphan(t *testing.T) {
 	if len(caps) != 1 || caps[indexedOrphan] != servedTillCap {
 		t.Fatalf("indexed orphan cap was not seeded: %v", caps)
 	}
+	const referenced = "referenced"
+	referencedServedTillCap := int64(9)
+	if err := collection.Restore(SegmentChangesItem{
+		Name: referenced, ChangeNumber: 13, ServedTillCap: &referencedServedTillCap, HasServedTillCap: true,
+		Keys: map[string]SegmentKey{"referenced-key": {Name: "referenced-key", ChangeNumber: 13}},
+	}); err != nil {
+		t.Fatalf("seed referenced segment: %v", err)
+	}
 	const orphan = "bolt-only"
 	if err := collection.saveRecord(orphan, &SegmentChangesItem{
 		Name: orphan, ChangeNumber: 11,
@@ -642,25 +650,32 @@ func TestSegmentChangesPruneUnreferencedRemovesBoltOrphan(t *testing.T) {
 	if _, ok := collection.segmentsTill[orphan]; ok {
 		t.Fatal("Bolt-only orphan must be absent from the in-memory index")
 	}
-	if err := collection.PruneUnreferenced(nil); err != nil {
+	if err := collection.PruneUnreferenced([]string{referenced}); err != nil {
 		t.Fatalf("prune Bolt-only orphan: %v", err)
 	}
 	if err := dbw.View(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
 		if bucket == nil {
-			return nil
+			return errors.New("segment bucket was removed")
 		}
 		for _, name := range []string{orphan, indexedOrphan} {
 			if value := bucket.Get([]byte(name)); value != nil {
 				return fmt.Errorf("orphan %s remains: %x", name, value)
 			}
 		}
+		if value := bucket.Get([]byte(referenced)); value == nil {
+			return errors.New("referenced segment Bolt record was removed")
+		}
 		return nil
 	}); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
-	if len(collection.segmentsTill) != 0 || len(collection.servedTillCaps) != 0 {
-		t.Fatalf("prune changed unexpected in-memory entries: segments=%v caps=%v", collection.segmentsTill, collection.servedTillCaps)
+	if len(collection.segmentsTill) != 1 || collection.segmentsTill[referenced] != 13 {
+		t.Errorf("segmentsTill after prune = %v, want only %s at 13", collection.segmentsTill, referenced)
+	}
+	caps = collection.ServedTillCaps()
+	if len(caps) != 1 || caps[referenced] != referencedServedTillCap {
+		t.Errorf("servedTillCaps after prune = %v, want only %s at %d", caps, referenced, referencedServedTillCap)
 	}
 }
 

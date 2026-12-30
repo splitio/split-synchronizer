@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -251,26 +252,31 @@ func TestResponseMapBoundsAndConcurrency(t *testing.T) {
 func TestResponseMapGetChargedRefusalSkipsClone(t *testing.T) {
 	key := GenerationKey{}
 	response := GenerationResponse{Key: key, StatusCode: http.StatusOK, Body: []byte("body"), Successful: true}
-	responses := NewResponseMap(1, 4)
+	response.Body = make([]byte, 1<<20)
+	responses := NewResponseMap(1, 1<<20)
 	if !responses.Put(response) {
-		t.Fatal("four-byte response was not inserted")
+		t.Fatal("boundary response was not inserted")
 	}
 	var charged int64
 	got, hit, err := responses.GetCharged(key, func(size int64) error {
 		charged = size
 		return nil
 	})
-	if err != nil || !hit || charged != 4 || string(got.Body) != "body" {
-		t.Fatalf("charged lookup = %q, %v, %d, %v", got.Body, hit, charged, err)
+	if err != nil || !hit || charged != 1<<20 || len(got.Body) != 1<<20 {
+		t.Fatalf("charged lookup = %d bytes, %v, %d, %v", len(got.Body), hit, charged, err)
 	}
 	refused := errors.New("refused")
 	if _, hit, err = responses.GetCharged(key, func(int64) error { return refused }); !hit || !errors.Is(err, refused) {
 		t.Fatalf("refused lookup hit/error = %v/%v", hit, err)
 	}
-	allocations := testing.AllocsPerRun(100, func() {
+	// 100 clones would allocate 100 MiB; half of that leaves room for other goroutines and instrumentation.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 100; i++ {
 		_, _, _ = responses.GetCharged(key, func(int64) error { return refused })
-	})
-	if allocations != 0 {
-		t.Fatalf("refused charge allocated %.2f times; clone must be skipped", allocations)
+	}
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 50<<20 {
+		t.Fatalf("refused charges allocated %d bytes; clone must be skipped", allocated)
 	}
 }

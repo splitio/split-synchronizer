@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,17 +94,12 @@ func (r *testCellRuntime) responsesForGeneration(generation uint64) *caching.Res
 }
 
 func (f cellRouterFixture) cachedResponseCount(runtime *testCellRuntime) int {
-	_, keys := f.observer.snapshot()
-	seen := make(map[caching.GenerationKey]struct{}, len(keys))
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
 	count := 0
-	for _, key := range keys {
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		if _, hit := runtime.responsesForGeneration(key.Generation).Get(key); hit {
-			count++
-		}
+	for _, responses := range runtime.responses {
+		entries, _ := responses.Stats()
+		count += entries
 	}
 	return count
 }
@@ -412,6 +408,15 @@ func (l *recordingLogger) contains(value string) bool {
 	return strings.Contains(strings.Join(l.entries, "\n"), value)
 }
 
+// containsEntry reports whether one log entry holds every value.
+func (l *recordingLogger) containsEntry(values ...string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.ContainsFunc(l.entries, func(entry string) bool {
+		return !slices.ContainsFunc(values, func(value string) bool { return !strings.Contains(entry, value) })
+	})
+}
+
 func (l *recordingLogger) count(value string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -429,7 +434,7 @@ func assertGenerationDiagnostic(t *testing.T, logger *recordingLogger, cause str
 	if got := logger.count(cause); got != 1 {
 		t.Errorf("diagnostic cause %q logged %d times, want once; entries %v", cause, got, logger.entries)
 	}
-	if !logger.contains("/api/splitChanges") || !logger.contains("cell-a") {
+	if !logger.containsEntry(cause, "/api/splitChanges", "cell-a") {
 		t.Errorf("diagnostic lacks route or opaque cell identity: %v", logger.entries)
 	}
 	if logger.contains("sdk-a") || logger.contains("Authorization") || logger.contains("since=-1") {
@@ -2145,7 +2150,7 @@ func testOverloadPanicAndCancellationPromotion(t *testing.T) {
 		}
 		events, keys := fixture.observer.snapshot()
 		if ok != 2 || failed != 1 || runtime.reads.Load() != 2 || fixture.cachedResponseCount(runtime) != 1 {
-			t.Fatalf("panic promotion ok/failed/reads/inserts/entries = %d/%d/%d/%d/%d, events %v, keys %#v", ok, failed, runtime.reads.Load(), fixture.cachedResponseCount(runtime), fixture.cachedResponseCount(runtime), events, keys)
+			t.Fatalf("panic promotion ok/failed/reads/entries = %d/%d/%d/%d, events %v, keys %#v", ok, failed, runtime.reads.Load(), fixture.cachedResponseCount(runtime), events, keys)
 		}
 		pins, releases, _ := runtime.counts()
 		if pins != 3 || releases != 3 {
@@ -2190,8 +2195,8 @@ func testOverloadPanicAndCancellationPromotion(t *testing.T) {
 		}
 		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
 		cancelLeader()
-		if response := <-leaderResult; response.Body.Len() != 0 {
-			t.Fatalf("cancelled leader returned a success payload of %d bytes", response.Body.Len())
+		if response := <-leaderResult; response.Code != http.StatusOK || response.Body.Len() != 0 {
+			t.Fatalf("cancelled leader response = %d, body %d, want nothing written (recorder default 200)", response.Code, response.Body.Len())
 		}
 		for i := 0; i < 2; i++ {
 			response := <-waiterResults
@@ -2201,7 +2206,7 @@ func testOverloadPanicAndCancellationPromotion(t *testing.T) {
 		}
 		events, keys := fixture.observer.snapshot()
 		if runtime.reads.Load() != 2 || fixture.cachedResponseCount(runtime) != 1 {
-			t.Fatalf("cancellation promotion reads/inserts/entries = %d/%d/%d, events %v, keys %#v", runtime.reads.Load(), fixture.cachedResponseCount(runtime), fixture.cachedResponseCount(runtime), events, keys)
+			t.Fatalf("cancellation promotion reads/entries = %d/%d, events %v, keys %#v", runtime.reads.Load(), fixture.cachedResponseCount(runtime), events, keys)
 		}
 		pins, releases, _ := runtime.counts()
 		if pins != 3 || releases != 3 {
@@ -2632,8 +2637,7 @@ func TestSDKFailuresLogCellAndRoute(t *testing.T) {
 			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, tc.path, "sdk-a"))
 			require.Equal(t, tc.status, response.Code)
 			require.Equal(t, 1, logger.count(tc.cause), "underlying failure was not logged exactly once")
-			require.True(t, logger.contains(tc.route), "registered route was not logged")
-			require.True(t, logger.contains("cell-a"), "resolved cell was not logged")
+			require.True(t, logger.containsEntry(tc.cause, tc.route, "cell-a"), "cause, registered route and resolved cell were not logged together")
 			require.False(t, logger.contains("sdk-a"), "credential reached the log sink")
 			require.False(t, logger.contains("Authorization"), "credential header reached the log sink")
 		})
@@ -2661,8 +2665,7 @@ func TestSDKHandlersDoNotLogUserKey(t *testing.T) {
 			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, tc.path, "sdk-a"))
 			require.Equal(t, http.StatusInternalServerError, response.Code)
 			require.True(t, logger.contains("forced segment lookup failure"), "underlying error was not logged")
-			require.True(t, logger.contains(tc.route), "registered route was not logged")
-			require.True(t, logger.contains("cell-a"), "resolved cell was not logged")
+			require.True(t, logger.containsEntry(tc.route, "cell-a"), "registered route and resolved cell were not logged together")
 			require.False(t, logger.contains(userKey), "raw user key reached the log sink")
 			require.False(t, logger.contains("sdk-a"), "credential reached the log sink")
 			require.False(t, logger.contains("Authorization"), "credential header reached the log sink")

@@ -21,6 +21,10 @@ import (
 
 const maxBeaconJSONDepth = 64
 
+// maxLegacyBeaconJSONDepth keeps legacy beacons at the nesting json.Unmarshal accepted: 10000 levels
+// including the outer object.
+const maxLegacyBeaconJSONDepth = 9999
+
 var (
 	// ErrInvalidAttributedBeaconConfig reports incomplete strict beacon bounds or adapters.
 	ErrInvalidAttributedBeaconConfig = errors.New("invalid attributed beacon configuration")
@@ -100,9 +104,8 @@ func (e *beaconReadError) Unwrap() error { return e.err }
 
 func decodeBeaconMessage(ctx *gin.Context, limits BeaconLimits, strict bool) (beaconMessage, error) {
 	rejectDuplicates := strict
-	// Only strict beacons add the 64-level guard. Legacy keeps the accepted depth it had with
-	// json.Unmarshal, which is the standard library's own nesting limit.
-	maxDepth := 0
+	// The token scanner has no nesting limit of its own, so both modes need one to bound recursion.
+	maxDepth := maxLegacyBeaconJSONDepth
 	if strict {
 		maxDepth = maxBeaconJSONDepth
 	}

@@ -766,9 +766,8 @@ func TestFingerprintMissingMidRunRecreatedByNextWrite(t *testing.T) {
 	wtWaitUntil(t, "the startup resync", func() bool { return w.Status().PendingChanges == 0 })
 	wtWaitUntil(t, "the startup purge", func() bool { return client.reads.Load() >= startupPurgeReadCount })
 
-	_, err = e.client.Del(e.keys.MetaUnprefixed())
-	require.NoError(t, err)
-	e.seedLease(testOwner, testToken)
+	// delete and re-seed the lease fence atomically: the startup purge may still be running and must not see a missing fence
+	require.Nil(t, e.client.Eval(`redis.call('DEL', KEYS[2]) `+seedLeaseScript, []string{e.keys.Lease(), e.keys.Meta()}, testOwner, testToken))
 	w.PutFlags([]dtos.SplitDTO{wtFlag("f2", 2, "ACTIVE")}, nil, 2)
 	wtWaitUntil(t, "the write after the fingerprint loss", func() bool { return w.Status().PendingChanges == 0 })
 	w.Stop()
