@@ -316,6 +316,7 @@ func TestRedisReadClientConfigGetCommandAndContext(t *testing.T) {
 				cancel()
 				got, err := rc.ConfigGet(ctx, "maxmemory-policy")
 				assert.Empty(t, got)
+				require.Error(t, err)
 				assert.Contains(t, err.Error(), "config get maxmemory-policy")
 				assert.ErrorIs(t, err, context.Canceled)
 			})
