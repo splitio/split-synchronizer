@@ -48,8 +48,6 @@ const (
 
 	// noCursor is the cursor argument that makes a script leave the stored cursor untouched
 	noCursor = int64(-1)
-	// expectedCursorFromEnd locates the expected cursor before owner and token in write-script arguments.
-	expectedCursorFromEnd = 3
 )
 
 var (
@@ -2014,13 +2012,14 @@ func (w *Writer) newEntity(name string, cn int64, removed bool, dto interface{})
 	return entity{name: name, cn: cn, removed: removed, json: string(raw)}, true
 }
 
-// buildEntityArgs returns the leading ARGV of FlagScript and RuleBasedSegmentScript: fingerprint, retentionMs,
-// cursor field, cursor, count, then name, cn, removed (0|1), json for every entity. The send path appends expected,
-// owner and token. The script tests run these args against the scripts, so positions here and in script.go change together.
+// writeArgs appends the expected cursor, owner and token that the write scripts read as their last three ARGV.
 func (w *Writer) writeArgs(args []interface{}, expected int64) []interface{} {
 	return append(args, expected, w.opts.Owner, w.opts.Token)
 }
 
+// buildEntityArgs returns the leading ARGV of FlagScript and RuleBasedSegmentScript: fingerprint, retentionMs,
+// cursor field, cursor, count, then name, cn, removed (0|1), json for every entity. The send path appends expected,
+// owner and token. The script tests run these args against the scripts, so positions here and in script.go change together.
 func buildEntityArgs(fingerprint string, retentionMs int64, cursorField string, cursor int64, ents []entity) []interface{} {
 	args := make([]interface{}, 0, 5+4*len(ents))
 	args = append(args, fingerprint, retentionMs, cursorField, cursor, len(ents))

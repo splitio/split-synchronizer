@@ -563,6 +563,44 @@ func TestLateManagerStartAfterStopArmsNothing(t *testing.T) {
 	assert.Zero(t, inner.calls.Load())
 }
 
+// TestRealManagerStartReturnsAfterError pins the go-split-commons contract that startBGSync relies on: a real
+// ManagerImpl whose SyncAll fails sends Error and returns from Start, so the goroutine running Start finishes.
+func TestRealManagerStartReturnsAfterError(t *testing.T) {
+	status := make(chan int, 1)
+	manager, err := synchronizer.NewSynchronizerManager(&failingSyncAllSynchronizer{},
+		logging.NewLogger(nil), conf.AdvancedConfig{}, nil, nil, status, nil, dtos.Metadata{}, nil, nil)
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		manager.Start()
+	}()
+
+	select {
+	case st := <-status:
+		assert.Equal(t, synchronizer.Error, st)
+	case <-time.After(5 * time.Second):
+		t.Fatal("manager did not send Error after a failed SyncAll")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manager.Start did not return after sending Error")
+	}
+	assert.False(t, manager.IsRunning())
+}
+
+// failingSyncAllSynchronizer implements only SyncAll, which fails. The Error path calls nothing else.
+type failingSyncAllSynchronizer struct {
+	synchronizer.Synchronizer
+}
+
+func (s *failingSyncAllSynchronizer) SyncAll() error {
+	return errors.New("sync all failed")
+}
+
 type countingSynchronizer struct {
 	synchronizer.Synchronizer
 	calls atomic.Int64

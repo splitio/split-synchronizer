@@ -22,6 +22,8 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
 )
 
 type realRedisEnv struct {
@@ -43,7 +45,7 @@ func requireRedis(tb testing.TB) {
 	if err == nil {
 		return
 	}
-	if os.Getenv("CI") == "true" {
+	if testenv.CIEnabled(os.Getenv("CI")) {
 		tb.Fatalf("redis is required on localhost:6379 in CI: %v", err)
 	}
 	tb.Skipf("redis is not reachable on localhost:6379, skipping: %v", err)

@@ -21,8 +21,28 @@ func lostWriteTestError() error {
 	return errors.New("Error running script: @user_script:150: PROXY_LOST_WRITE")
 }
 
+// lostWriteCursorFromEnd is where writeArgs puts the expected cursor: the args end with expected, owner and token.
+const lostWriteCursorFromEnd = 3
+
 func lostWriteExpected(args []interface{}) interface{} {
-	return args[len(args)-expectedCursorFromEnd]
+	return args[len(args)-lostWriteCursorFromEnd]
+}
+
+func TestWriteArgsAppendsExpectedCursorOwnerToken(t *testing.T) {
+	w := &Writer{opts: wtOptions()}
+	for _, n := range []int{0, 1, 3} {
+		ents := make([]entity, 0, n)
+		for i := 0; i < n; i++ {
+			ents = append(ents, entity{name: "f" + strconv.Itoa(i), cn: int64(i + 1), json: "{}"})
+		}
+		args := w.writeArgs(buildEntityArgs("fp", 1000, "cursorField", 42, ents), 7)
+
+		require.Len(t, args, 5+4*n+3)
+		assert.Equal(t, int64(42), args[3], "the stored cursor stays at its position before the entities")
+		assert.Equal(t, int64(7), lostWriteExpected(args), "the expected cursor is the third arg from the end")
+		assert.Equal(t, w.opts.Owner, args[len(args)-2])
+		assert.Equal(t, w.opts.Token, args[len(args)-1])
+	}
 }
 
 func TestFlagScriptRefusesLostWrite(t *testing.T) {

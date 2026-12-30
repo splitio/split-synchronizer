@@ -16,20 +16,24 @@ func errorClassOf(err error) string {
 		return ""
 	}
 	msg := err.Error()
+	head := errHead(msg)
 	var reply interface {
 		error
 		RedisError()
 	}
-	if errors.As(err, &reply) {
+	// An outer purge-invalid marker is authoritative: its payload may echo ACL or OOM text from a wrapped
+	// Redis reply, so the wrapped reply is not unwrapped and the marker keeps the unknown class.
+	if errors.As(err, &reply) && head != PurgeInvalidMarker {
 		msg = reply.Error()
+		head = errHead(msg)
 	}
-	head := errHead(msg)
 	var netErr net.Error
 	switch {
 	case head == "READONLY":
 		return "readonly"
 	case head == PurgeInvalidMarker:
-		// Member payload can contain ACL/OOM text; the structural marker, not that payload, defines this class.
+		// Pins this marker to unknown ahead of the substring cases below ("ACL failure", "OOM command not allowed"),
+		// which would otherwise match its payload. Keep this case before them.
 		return errorClassUnknown
 	case head == "NOAUTH", head == "WRONGPASS":
 		return "auth"

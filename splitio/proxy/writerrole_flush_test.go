@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 	"github.com/stretchr/testify/assert"
@@ -44,7 +45,7 @@ func startFullFlushRedisWithFirstBind(t *testing.T, firstBind func(int) func() e
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	if err != nil {
-		if os.Getenv("PURGE_OOM_TEST") == "1" || os.Getenv("CI") != "" {
+		if os.Getenv("PURGE_OOM_TEST") == "1" || testenv.CIEnabled(os.Getenv("CI")) {
 			require.NoError(t, err, "redis-server is required in CI and by the isolated test runner")
 		}
 		t.Skip("redis-server is not on PATH; skipping the full-flush recovery test")

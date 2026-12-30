@@ -540,6 +540,9 @@ func (w *Writer) purge() error {
 				return err
 			}
 			removed, err := w.purgeLastCount()
+			if errors.Is(err, errPurgeCountInvalid) {
+				w.recordPurgeCountInvalid(errPurgeCountInvalid)
+			}
 			if err != nil {
 				return err
 			}
@@ -595,7 +598,8 @@ func (w *Writer) startupPurge() error {
 var errPurgeCountInvalid = errors.New("redis state: reading the purge count: invalid cursor")
 
 // purgeLastCount returns the count of the last PurgeScript call. It retries GET failures, but a deterministic parse
-// refusal is terminal and sanitized because ParseCursor includes the corrupt value in its error text.
+// refusal is terminal and sanitized because ParseCursor includes the corrupt value in its error text. It has no status
+// side effects: the purge loop records errPurgeCountInvalid once, when it receives that error.
 func (w *Writer) purgeLastCount() (int64, error) {
 	var raw string
 	err := w.retry("purge count read", func() error {
@@ -608,7 +612,6 @@ func (w *Writer) purgeLastCount() (int64, error) {
 	}
 	n, err := ParseCursor(raw)
 	if err != nil {
-		w.recordPurgeCountInvalid(errPurgeCountInvalid)
 		return 0, fmt.Errorf("%w: %w", errDropped, errPurgeCountInvalid)
 	}
 	return n, nil

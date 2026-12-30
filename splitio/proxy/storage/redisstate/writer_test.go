@@ -25,6 +25,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/dtos"
 	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -860,7 +861,7 @@ func TestWriterSuccess(t *testing.T) {
 	args := calls[0].args
 	assert.Equal(t, wtFingerprint, args[0])
 	assert.Len(t, args, 5+4+1+2, "ARGV carries no clock: the script reads Redis TIME; expected, owner and token are the last three args")
-	assert.Equal(t, noCursor, args[len(args)-expectedCursorFromEnd])
+	assert.Equal(t, noCursor, lostWriteExpected(args))
 	assert.Equal(t, testOwner, args[len(args)-2])
 	assert.Equal(t, testToken, args[len(args)-1])
 	assert.Equal(t, e.opts.Retention.Milliseconds(), args[1])
@@ -4458,6 +4459,8 @@ func TestStartupPurgeInvalidCountSanitizesControlMarkers(t *testing.T) {
 			status := e.w.Status()
 			assert.False(t, e.w.Dead(), "purge-count text must not fence or stop the writer")
 			assert.Equal(t, "unknown", status.ErrorClass)
+			assert.False(t, status.Healthy)
+			assert.Zero(t, status.FailedRounds, "a local parse refusal is not a transient failed round")
 			assert.NotContains(t, status.LastError, raw)
 			assert.NotContains(t, e.log.errorText(), raw)
 			assert.Contains(t, status.LastError, "reading the purge count")
@@ -4496,13 +4499,11 @@ func TestPurgeCountInvalidIsNotRetried(t *testing.T) {
 	e.w.client = client
 	n, err := e.w.purgeLastCount()
 	require.ErrorIs(t, err, errDropped)
+	require.ErrorIs(t, err, errPurgeCountInvalid)
 	assert.Zero(t, n)
 	assert.Equal(t, int64(1), calls.Load(), "a deterministic parse failure must not cause another GET")
-	status := e.w.Status()
-	assert.False(t, status.Healthy)
-	assert.Equal(t, errorClassUnknown, status.ErrorClass)
-	assert.Zero(t, status.FailedRounds, "a local parse refusal is not a transient failed round")
-	assert.NotContains(t, status.LastError, raw, "the corrupt value is never echoed")
+	assert.NotContains(t, err.Error(), raw, "the corrupt value is never echoed")
+	assert.True(t, e.w.Status().Healthy, "the getter has no status side effect; the purge loop records the error")
 
 	client.get = func() (string, error) { calls.Add(1); return "1", nil }
 	n, err = e.w.purgeLastCount()
@@ -5045,7 +5046,7 @@ func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	if err != nil {
-		if os.Getenv("PURGE_OOM_TEST") == "1" || os.Getenv("CI") != "" {
+		if os.Getenv("PURGE_OOM_TEST") == "1" || testenv.CIEnabled(os.Getenv("CI")) {
 			require.NoError(t, err, "redis-server is required in CI and by the isolated test runner")
 		}
 		t.Skip("redis-server is not on PATH; skipping private Redis tests")
@@ -5132,14 +5133,37 @@ func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *
 	return nil
 }
 
+// runTestWithEnv re-runs the named test in a child process. The overrides apply only to the child's cmd.Env, so the
+// parent's environment is never mutated. An empty value still overrides an inherited key.
 func runTestWithEnv(t *testing.T, name string, env map[string]string) (string, error) {
 	t.Helper()
-	for key, value := range env {
-		t.Setenv(key, value)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	merged := map[string]string{}
+	for _, kv := range os.Environ() {
+		key, value, _ := strings.Cut(kv, "=")
+		merged[key] = value
 	}
-	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^"+name+"$")
+	for key, value := range env {
+		merged[key] = value
+	}
+	childEnv := make([]string, 0, len(merged))
+	for key, value := range merged {
+		childEnv = append(childEnv, key+"="+value)
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^"+name+"$")
+	cmd.Env = childEnv
 	output, err := cmd.CombinedOutput()
 	return string(output), err
+}
+
+func TestRunTestWithEnvLeavesParentEnvUnchanged(t *testing.T) {
+	t.Setenv("PATH", "/parent-path-sentinel")
+	t.Setenv("CI", "parent-ci-sentinel")
+	wantPath, wantCI := os.Getenv("PATH"), os.Getenv("CI")
+	_, _ = runTestWithEnv(t, "TestRunTestWithEnvNoSuchChildTest", map[string]string{"PATH": "", "CI": ""})
+	assert.Equal(t, wantPath, os.Getenv("PATH"))
+	assert.Equal(t, wantCI, os.Getenv("CI"))
 }
 
 func TestPrivateRedisMissingBinaryPolicy(t *testing.T) {
