@@ -40,6 +40,9 @@ const (
 // ReasonUnsupportedSchema identifies metadata written with a schema this reader cannot safely interpret.
 const ReasonUnsupportedSchema = "unsupported state schema"
 
+// ReasonForeignUnsupportedSchema identifies a foreign fingerprint whose metadata also has an unsupported schema.
+const ReasonForeignUnsupportedSchema = "fingerprint differs and unsupported state schema"
+
 // String returns the status name for logs.
 func (s BootStatus) String() string {
 	switch s {
@@ -296,7 +299,11 @@ func (r *Reader) readMeta(ctx context.Context) (parsedMeta, error) {
 		return parsedMeta{}, corruptf("meta has no fingerprint")
 	}
 	if fingerprint != r.fingerprint {
-		return parsedMeta{status: BootForeign, reason: "fingerprint differs", flagCursor: noCursor, rbsCursor: noCursor}, nil
+		reason := "fingerprint differs"
+		if schema, ok := meta[SchemaField]; ok && schema != SchemaVersion {
+			reason = ReasonForeignUnsupportedSchema
+		}
+		return parsedMeta{status: BootForeign, reason: reason, flagCursor: noCursor, rbsCursor: noCursor}, nil
 	}
 	if schema, ok := meta[SchemaField]; ok && schema != SchemaVersion {
 		return parsedMeta{status: BootForeign, reason: ReasonUnsupportedSchema, flagCursor: noCursor, rbsCursor: noCursor}, nil

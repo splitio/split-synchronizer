@@ -370,6 +370,11 @@ func decideFromState(cfg *pconf.Main, logger logging.LoggerInterface, state redi
 			logger.Warning(fmt.Sprintf("redis state in namespace %s has %s, nothing restored from redis; use a different redis-state-namespace or delete the keys of that namespace", namespace, redisstate.ReasonUnsupportedSchema))
 			return fallbackBootDecision(cfg, &state, state.Reason), nil
 		}
+		if state.Reason == redisstate.ReasonForeignUnsupportedSchema {
+			logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration and has %s, nothing restored from redis; choose one: (1) set a different redis-state-namespace, or (2) delete the keys of that namespace",
+				namespace, redisstate.ReasonUnsupportedSchema))
+			return fallbackBootDecision(cfg, &state, "foreign redis state"), nil
+		}
 		logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration (%s), nothing restored from redis. Choose one: (1) set a different redis-state-namespace, (2) delete the keys of that namespace, or (3) set force-fresh-startup, which replaces the foreign state",
 			namespace, state.Reason))
 		return fallbackBootDecision(cfg, &state, "foreign redis state"), nil

@@ -1221,6 +1221,20 @@ func TestReadMetaAgreesWithRead(t *testing.T) {
 	}
 }
 
+// A foreign fingerprint with an unsupported schema reports the combined reason from both read paths.
+func TestForeignFingerprintUnsupportedSchemaReason(t *testing.T) {
+	s := newRdFixture(t)
+	s.hash(s.keys.Meta(), map[string]string{FingerprintField: "other-fp", s.keys.FlagCursorField(): "10", SchemaField: "2"})
+	meta, err := s.reader().ReadMeta(context.Background())
+	require.NoError(t, err)
+	full, err := s.reader().Read(context.Background(), func(SegmentState) error { return nil })
+	require.NoError(t, err)
+	assert.Equal(t, BootForeign, meta.Status)
+	assert.Equal(t, BootForeign, full.Status)
+	assert.Equal(t, ReasonForeignUnsupportedSchema, meta.Reason)
+	assert.Equal(t, ReasonForeignUnsupportedSchema, full.Reason)
+}
+
 type rdCommitClient struct {
 	*rdFake
 	key       string

@@ -405,7 +405,11 @@ func TestForeignWarningContent(t *testing.T) {
 			assert.True(t, logger.has("warning", "namespace boot"))
 			assert.True(t, logger.has("warning", "set a different redis-state-namespace"))
 			assert.True(t, logger.has("warning", "(2) delete the keys of that namespace"))
-			assert.True(t, logger.has("warning", "(3) set force-fresh-startup, which replaces the foreign state"))
+			if tc.schema == "" {
+				assert.True(t, logger.has("warning", "(3) set force-fresh-startup, which replaces the foreign state"))
+			} else {
+				assert.False(t, logger.has("warning", "force-fresh-startup"))
+			}
 			assert.False(t, logger.has("warning", "stored schema is supported"))
 			assert.False(t, logger.has("info", "starting from redis state"))
 		})
