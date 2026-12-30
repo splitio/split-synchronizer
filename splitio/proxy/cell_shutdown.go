@@ -47,10 +47,12 @@ func (r *MultiEnvironmentRuntime) Shutdown(ctx context.Context) error {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		// closeCells closes done under the same lock, so it either sees abandoned or its result is returned here.
+		r.lifecycleMu.Lock()
 		select {
 		case <-done: // a completed result does not depend on the caller's context
+			r.lifecycleMu.Unlock()
 		default:
-			r.lifecycleMu.Lock()
 			r.abandoned = true
 			r.lifecycleMu.Unlock()
 			if r.logger != nil {
