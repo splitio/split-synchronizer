@@ -327,6 +327,9 @@ func (c *cellRuntime) restoreSnapshot(ctx context.Context, snapshotPath string) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if c.beforeRestoreWait != nil {
+		c.beforeRestoreWait()
+	}
 	select {
 	case c.restoreSlot <- struct{}{}:
 	case <-ctx.Done():

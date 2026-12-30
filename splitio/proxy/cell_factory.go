@@ -50,25 +50,26 @@ type cellGenerationSource struct {
 }
 
 type cellRuntime struct {
-	coordinator    cellRefreshCoordinator
-	owner          *MultiEnvironmentRuntime
-	restoreSlot    chan struct{} // holds one token while a restore runs, so a queued one can still be cancelled
-	entry          *CellEntry
-	advanced       conf.AdvancedConfig
-	upstream       *api.SplitAPI
-	generations    *GenerationSet
-	source         *cellGenerationSource
-	credentials    *middleware.CredentialRegistry
-	fetchAdmission *FetchAdmission
-	logger         logging.LoggerInterface
-	flagSets       []string
-	specVersion    string
-	now            func() time.Time
-	health         cellHealthState
-	flight         SerialFetchFlight
-	maxFlight      time.Duration
-	commit         cellCommitFunc
-	pending        *cellPendingCommit
+	coordinator       cellRefreshCoordinator
+	owner             *MultiEnvironmentRuntime
+	restoreSlot       chan struct{} // holds one token while a restore runs, so a queued one can still be cancelled
+	beforeRestoreWait func()        // test hook, nil outside tests: runs just before a restore asks for the slot
+	entry             *CellEntry
+	advanced          conf.AdvancedConfig
+	upstream          *api.SplitAPI
+	generations       *GenerationSet
+	source            *cellGenerationSource
+	credentials       *middleware.CredentialRegistry
+	fetchAdmission    *FetchAdmission
+	logger            logging.LoggerInterface
+	flagSets          []string
+	specVersion       string
+	now               func() time.Time
+	health            cellHealthState
+	flight            SerialFetchFlight
+	maxFlight         time.Duration
+	commit            cellCommitFunc
+	pending           *cellPendingCommit
 
 	status CellInitializationStatus
 }

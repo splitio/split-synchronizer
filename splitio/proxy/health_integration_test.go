@@ -8,8 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	goruntime "runtime"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,19 +29,6 @@ const (
 type cellCrashFixture struct {
 	Config   *pconf.Main
 	Advanced map[string]conf.AdvancedConfig
-}
-
-// restoreParkedOnSlot reports whether a restore is blocked in its own select, which is the wait for the slot.
-func restoreParkedOnSlot() bool {
-	stacks := make([]byte, 1<<20)
-	stacks = stacks[:goruntime.Stack(stacks, true)]
-	for _, goroutine := range strings.Split(string(stacks), "\n\n") {
-		lines := strings.SplitN(goroutine, "\n", 3)
-		if len(lines) > 1 && strings.Contains(lines[0], "[select") && strings.Contains(lines[1], "(*cellRuntime).restoreSnapshot(") {
-			return true
-		}
-	}
-	return false
 }
 
 func TestCellRestoreWithEndedContextDoesNotStart(t *testing.T) {
@@ -125,26 +110,27 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 
 	opensBeforeSecond := payloadOpens.Load()
 	secondDone := make(chan error, 1)
+	queued := make(chan struct{})
+	cell.beforeRestoreWait = func() { close(queued) } // the first restore is past this point
 	go func() { secondDone <- cell.restoreSnapshot(ctx, secondPath) }()
 	var secondErr error
 	earlyReason := ""
 	secondFinished := false
-	deadline := time.After(2 * time.Second)
-	for waiting := true; waiting; {
+	select {
+	case <-queued:
+		// Give a restore that is not really blocked time to show it.
 		select {
 		case secondErr = <-secondDone:
-			secondFinished, waiting = true, false
+			secondFinished = true
 			earlyReason = "second restore returned while the first was active"
 		case <-secondCommit:
-			waiting = false
 			earlyReason = "second restore entered commit while the first was active"
-		case <-deadline:
-			waiting = false
-			earlyReason = "second restore never queued behind the first"
-		case <-time.After(5 * time.Millisecond):
-			waiting = !restoreParkedOnSlot()
+		case <-time.After(100 * time.Millisecond):
 		}
+	case <-time.After(2 * time.Second):
+		earlyReason = "second restore never queued behind the first"
 	}
+	slotFull := len(cell.restoreSlot) == cap(cell.restoreSlot)
 	opensDuringSecond := payloadOpens.Load()
 	close(releaseFirst)
 	firstErr := await(firstDone)
@@ -153,6 +139,7 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 	}
 
 	require.ErrorIs(t, cancelledErr, context.Canceled, "a queued restore gives up when its context ends")
+	require.True(t, slotFull, "the active restore holds the only slot")
 	require.Empty(t, earlyReason)
 	require.NoError(t, firstErr)
 	require.NoError(t, secondErr)
