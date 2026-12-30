@@ -720,6 +720,7 @@ const (
 	coldStartMaxAttempts = 5
 	coldStartBackoffBase = time.Second
 	coldStartBackoffCap  = 30 * time.Second
+	warmStartBackoffCap  = 10 * time.Minute
 )
 
 // coldStartSleep waits between cold start attempts. Tests replace it to avoid real sleeps.
@@ -735,10 +736,17 @@ func coldStartBackoff(attempt int) time.Duration {
 }
 
 func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, onReady func()) (*initialSyncRetry, error) {
-	launch := func() { go m.Start() }
+	launch := func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.Start()
+		}()
+		return done
+	}
 	// await waits for the manager's verdict. A nil cancel waits for it alone. The warm retry passes its cancel channel so
 	// a shutdown during an in-flight attempt does not leave this goroutine parked on mstatus.
-	await := func(cancel <-chan struct{}) bool {
+	await := func(cancel <-chan struct{}, done <-chan struct{}) bool {
 		var status int
 		select {
 		case status = <-mstatus:
@@ -750,13 +758,21 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 			onReady()
 			return true
 		case synchronizer.Error:
+			// Contract (go-split-commons v10 ManagerImpl.Start, pinned by TestRealManagerStartReturnsAfterError): on a
+			// SyncAll failure it sends Error and returns right after, which closes done. Waiting for done here keeps the
+			// next Start from overlapping the previous one (see TestColdRetryJoinsPreviousManagerStart). No timeout is
+			// applied: an implementation that never returns from Start blocks this retry by design.
+			select {
+			case <-done:
+			case <-cancel:
+			}
 			return false
 		}
 		return false // should not reach here TODO:LOG!
 	}
 	attemptInit := func() bool {
-		launch()
-		return await(nil)
+		done := launch()
+		return await(nil, done)
 	}
 
 	if attemptInit() { // succeeded at first try
@@ -775,7 +791,13 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 	}
 
 	retry := &initialSyncRetry{cancel: make(chan struct{})}
-	retry.attempt = func() bool { return retry.unlessStopped(launch) && await(retry.cancel) }
+	retry.attempt = func() bool {
+		var done <-chan struct{}
+		if !retry.unlessStopped(func() { done = launch() }) {
+			return false
+		}
+		return await(retry.cancel, done)
+	}
 	return retry, errRetrying
 }
 
@@ -803,7 +825,7 @@ func (r *initialSyncRetry) unlessStopped(launch func()) bool {
 
 func (r *initialSyncRetry) Start() {
 	go func() {
-		boff := backoff.New(2, 10*time.Minute)
+		boff := backoff.New(2, warmStartBackoffCap)
 		for {
 			select {
 			case <-r.cancel:

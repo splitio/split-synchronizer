@@ -25,7 +25,8 @@ type SegmentState struct {
 
 // Source gives the Writer access to the proxy's complete current state, wherever it is held (an in-memory store filled
 // from the Split cloud, or any other store). The Writer assumes nothing about the backing store.
-// Implementations must read the cursor no later than the data it returns (cursor behind data is safe).
+// Implementations must read the cursor no later than the data it returns. Cursor-behind-data is safe as resync input,
+// but for segments it denotes an uncommitted write: boot rejects scores above the cursor until the writer commits it.
 type Source interface {
 	Flags() ([]dtos.SplitDTO, int64, error)                        // all flags incl. ARCHIVED, and the flag cursor
 	RuleBasedSegments() ([]dtos.RuleBasedSegmentDTO, int64, error) // same for rule-based segments
@@ -85,11 +86,14 @@ func (w *Writer) resync(source Source) error {
 	all, removals := withRemovals(flags, gone)
 	ents, skipped := w.flagEntities(all, removals)
 	skipped = append(skipped, goneSkipped...)
-	released := w.releaseGroup(w.keys.FlagCursorField())
-	if _, err := w.writeEntities("flag resync", FlagScript, w.keys.FlagScriptKeys(), w.keys.FlagCursorField(), ents, flagsCn, skipped); err != nil {
-		w.restoreGroup(w.keys.FlagCursorField(), released)
+	flagField := w.keys.FlagCursorField()
+	released := w.releaseGroup(flagField)
+	refused, err := w.writeEntities("flag resync", FlagScript, w.keys.FlagScriptKeys(), flagField, ents, flagsCn, skipped)
+	if err != nil {
+		w.restoreGroup(flagField, released)
 		return fmt.Errorf("writing flags: %w", err)
 	}
+	w.recordResyncCursor(flagField, fields, flagsCn, refused)
 
 	var rbs []dtos.RuleBasedSegmentDTO
 	var rbsCn int64
@@ -120,11 +124,14 @@ func (w *Writer) resync(source Source) error {
 	allRBS, rbsRemovals := withRemovals(rbs, goneRBS)
 	rbsEnts, rbsSkipped := w.rbsEntities(allRBS, rbsRemovals)
 	rbsSkipped = append(rbsSkipped, goneRBSSkipped...)
-	releasedRBS := w.releaseGroup(w.keys.RuleBasedSegmentCursorField())
-	if _, err := w.writeEntities("rule-based segment resync", RuleBasedSegmentScript, w.keys.RuleBasedSegmentScriptKeys(), w.keys.RuleBasedSegmentCursorField(), rbsEnts, rbsCn, rbsSkipped); err != nil {
-		w.restoreGroup(w.keys.RuleBasedSegmentCursorField(), releasedRBS)
+	rbsField := w.keys.RuleBasedSegmentCursorField()
+	releasedRBS := w.releaseGroup(rbsField)
+	refusedRBS, err := w.writeEntities("rule-based segment resync", RuleBasedSegmentScript, w.keys.RuleBasedSegmentScriptKeys(), rbsField, rbsEnts, rbsCn, rbsSkipped)
+	if err != nil {
+		w.restoreGroup(rbsField, releasedRBS)
 		return fmt.Errorf("writing rule-based segments: %w", err)
 	}
+	w.recordResyncCursor(rbsField, fields, rbsCn, refusedRBS)
 
 	if err := w.resyncSegments(source, fields); err != nil {
 		return fmt.Errorf("resyncing segments: %w", err)
@@ -137,6 +144,26 @@ func (w *Writer) resync(source Source) error {
 // that the entities Redis holds were removed, so the pass deletes nothing in that group.
 func sourceEmpty(n int, cn int64) bool {
 	return n == 0 && cn <= 0
+}
+
+// recordResyncCursor certifies the cursor only after a clean entity resync. The script may have retained a higher valid
+// pre-read Redis cursor, so the next live expectation is the maximum of that value and the source cursor. A skipped or
+// refused pass proves nothing about the stored cursor and keeps its existing frozen state.
+func (w *Writer) recordResyncCursor(cursorField string, fields map[string]string, sourceCursor int64, refused bool) {
+	g := w.freezeOf(cursorField)
+	if refused || g.whole || len(g.names) > 0 {
+		stored := storedCursor(fields, cursorField)
+		if g.hasLast && stored >= 0 {
+			g.last = max(g.last, stored)
+		}
+		return
+	}
+	cursor := max(sourceCursor, storedCursor(fields, cursorField))
+	if cursor < 0 {
+		g.hasLast = false
+		return
+	}
+	g.last, g.hasLast = cursor, true
 }
 
 // overflowEpochOf returns the overflow epoch under mtx
@@ -160,7 +187,7 @@ func (w *Writer) overflowFrozen() bool {
 // clearOverflowIfUnchanged ends the overflow freeze after a resync with a source completed with no skip in any group,
 // and no overflow happened since the resync started. A skip keeps the overflow, so the frozen groups stay frozen.
 func (w *Writer) clearOverflowIfUnchanged(epoch uint64) {
-	if w.skipsSeen {
+	if w.skipsSeen || w.purgeRepairPending {
 		return
 	}
 	w.mtx.Lock()
@@ -169,7 +196,17 @@ func (w *Writer) clearOverflowIfUnchanged(epoch uint64) {
 		w.overflow = false
 		w.degraded = false
 		w.degradedReason = ""
+		w.degradedClass = ""
 	}
+}
+
+// clearPurgeRepairDegraded clears the refusal retained through a repair resync only after its purge recheck succeeds.
+func (w *Writer) clearPurgeRepairDegraded() {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	w.degraded = false
+	w.degradedReason = ""
+	w.degradedClass = ""
 }
 
 // readMeta reads the meta hash once per resync. Errors are retried like a failed script call. A WRONGTYPE reply means
@@ -380,6 +417,7 @@ func segmentAhead(s SegmentState, field string, fields map[string]string) bool {
 // cursor over a partial segment.
 func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]string, frozen bool) error {
 	if segmentAhead(s, field, fields) {
+		w.recordStoredCursor(field, fields)
 		return nil
 	}
 	if !frozen && storedCursor(fields, field) >= s.ChangeNumber {
@@ -388,6 +426,7 @@ func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]str
 			return fmt.Errorf("checking segment %q: %w", s.Name, err)
 		}
 		if intact {
+			w.recordStoredCursor(field, fields)
 			return nil
 		}
 		w.logger.Warning(fmt.Sprintf("redis state: segment %s has a current cursor but a different key count in Redis, rewriting it", s.Name))
@@ -402,9 +441,30 @@ func (w *Writer) syncSegment(s SegmentState, field string, fields map[string]str
 	return nil
 }
 
-// storedCursor parses a cursor field of the meta hash; absent or unparsable means missingCursor
+// recordStoredCursor retains the cursor Redis actually acknowledged for an intact segment.
+// Missing or invalid cursors must not manufacture a lost-write expectation.
+func (w *Writer) recordStoredCursor(field string, fields map[string]string) {
+	stored := storedCursor(fields, field)
+	if stored < 0 {
+		return
+	}
+	g := w.freezeOf(field)
+	g.last, g.hasLast = stored, true
+}
+
+// storedCursor parses only the decimal integer grammar accepted by the Lua isint guard; anything else means missingCursor.
 func storedCursor(fields map[string]string, field string) int64 {
-	v, err := ParseCursor(fields[field])
+	raw := fields[field]
+	digits := strings.TrimPrefix(raw, "-")
+	if digits == "" || len(digits) > maxIntDigits {
+		return missingCursor
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return missingCursor
+		}
+	}
+	v, err := ParseCursor(raw)
 	if err != nil {
 		return missingCursor
 	}
@@ -480,6 +540,9 @@ func (w *Writer) purge() error {
 				return err
 			}
 			removed, err := w.purgeLastCount()
+			if errors.Is(err, errPurgeCountInvalid) {
+				w.recordPurgeCountInvalid(errPurgeCountInvalid)
+			}
 			if err != nil {
 				return err
 			}
@@ -492,10 +555,14 @@ func (w *Writer) purge() error {
 }
 
 // startupPurge is the expiry pass at writer start and every purgeInterval: meta gives the fingerprint check, then purge.
-// A purge that fails is logged and reruns at the next purge or start. It returns errStopped so the worker exits.
+// A purge that fails is logged and reruns at the next purge or start. A transient drop also requests a resync so the
+// writer can clear degradation after Redis recovers. It returns errStopped so the worker exits.
 func (w *Writer) startupPurge() error {
 	fields, err := w.readMeta()
 	if err != nil {
+		if errors.Is(err, errDropped) {
+			w.RequestResync()
+		}
 		// READONLY is already logged by enterReadOnly, as in the purge branch below
 		if !errors.Is(err, errReadOnly) {
 			w.logger.Error(fmt.Sprintf("redis state: reading meta for the expiry purge failed, it reruns at the next purge or start: %v", err))
@@ -507,6 +574,17 @@ func (w *Writer) startupPurge() error {
 		return ErrEnvironmentMismatch
 	}
 	err = w.purge()
+	if errors.Is(err, errChunkRejected) && errorChainHasHead(err, PurgeInvalidMarker) {
+		// The purge cannot pass its invalid row. Rebuild from Source on the bounded slow schedule instead of spinning,
+		// then recheck the orphan before allowing the clean resync to clear degradation.
+		w.purgeRepairPending = true
+		w.armSlowResync()
+	} else if err == nil {
+		w.purgeRepairPending = false
+	}
+	if errors.Is(err, errDropped) {
+		w.RequestResync()
+	}
 	switch {
 	case errors.Is(err, errStopped):
 		w.logger.Info("redis state: expiry purge cut short by Stop, it reruns at the next purge or start")
@@ -517,7 +595,11 @@ func (w *Writer) startupPurge() error {
 	return nil
 }
 
-// purgeLastCount returns the count of the last PurgeScript call. It uses GET, never HGETALL: the meta hash grows with segments.
+var errPurgeCountInvalid = errors.New("redis state: reading the purge count: invalid cursor")
+
+// purgeLastCount returns the count of the last PurgeScript call. It retries GET failures, but a deterministic parse
+// refusal is terminal and sanitized because ParseCursor includes the corrupt value in its error text. It has no status
+// side effects: the purge loop records errPurgeCountInvalid once, when it receives that error.
 func (w *Writer) purgeLastCount() (int64, error) {
 	var raw string
 	err := w.retry("purge count read", func() error {
@@ -530,7 +612,7 @@ func (w *Writer) purgeLastCount() (int64, error) {
 	}
 	n, err := ParseCursor(raw)
 	if err != nil {
-		return 0, fmt.Errorf("redis state: reading the purge count: %w", err)
+		return 0, fmt.Errorf("%w: %w", errDropped, errPurgeCountInvalid)
 	}
 	return n, nil
 }

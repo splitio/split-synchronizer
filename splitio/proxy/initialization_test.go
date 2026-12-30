@@ -31,6 +31,7 @@ import (
 	commonconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
@@ -538,7 +539,7 @@ func startRequireRedis(t *testing.T) {
 	if err == nil {
 		return
 	}
-	if os.Getenv("CI") == "true" {
+	if testenv.CIEnabled(os.Getenv("CI")) {
 		t.Fatalf("redis is required on localhost:6379 in CI: %v", err)
 	}
 	t.Skipf("redis is not reachable on localhost:6379, skipping: %v", err)
@@ -1669,7 +1670,7 @@ func TestStartAdminAnswersDuringSlowBootRead(t *testing.T) {
 func TestStartSDKPortInUseFailsAndReleasesAdmin(t *testing.T) {
 	startRequireRedis(t)
 	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
-	occupied, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port))
+	occupied, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.Server.Port))
 	require.NoError(t, err)
 	logger := &startTestLogger{}
 	done := make(chan error, 1)

@@ -1,6 +1,7 @@
 package redisstate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,22 @@ func newScriptEnv(t *testing.T) *scriptEnv {
 	e.seedLease(testOwner, testToken)
 	t.Cleanup(e.wipe)
 	return e
+}
+
+// newPrivateScriptEnv uses the fixture's own redis-server for tests that change server-wide ACL or memory settings.
+func newPrivateScriptEnv(t *testing.T) (*scriptEnv, *ftServer) {
+	t.Helper()
+	srv := ftStartRedis(t)
+	prefix := "t-" + t.Name()
+	client, err := commonsredis.NewRedisClient(srv.cfg(prefix), logging.NewLogger(nil))
+	require.NoError(t, err)
+	keys, err := NewKeys(client.Prefix(), "test-api-key", "")
+	require.NoError(t, err)
+	e := &scriptEnv{t: t, client: client, prefix: prefix, keys: keys}
+	e.wipe()
+	e.seedLease(testOwner, testToken)
+	t.Cleanup(e.wipe)
+	return e, srv
 }
 
 func (e *scriptEnv) wipe() {
@@ -210,17 +227,17 @@ type ent = entity
 type segKey = segmentKey
 
 func entityArgs(fp string, retention int64, cursorField string, cursor int64, ents ...ent) []interface{} {
-	return buildEntityArgs(fp, retention, cursorField, cursor, ents)
+	return append(buildEntityArgs(fp, retention, cursorField, cursor, ents), noCursor)
 }
 
 func segmentArgs(fp string, retention int64, name, cursorField string, cursor int64, adds, rems []segKey) []interface{} {
-	return buildSegmentArgs(fp, retention, name, cursorField, cursor, adds, rems)
+	return append(buildSegmentArgs(fp, retention, name, cursorField, cursor, adds, rems), noCursor)
 }
 
 func TestBuiltArgsRunAgainstScripts(t *testing.T) {
 	e := newScriptEnv(t)
 	ents := []ent{{"a", 5, false, `{"v":1}`}, {"b", 6, true, `{"v":2}`}}
-	require.Nil(t, e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(buildEntityArgs(testFp, testRetention, e.keys.FlagCursorField(), 7, ents))))
+	require.Nil(t, e.client.Eval(FlagScript, e.fenceKeys(e.keys.FlagScriptKeys()), fenceArgs(append(buildEntityArgs(testFp, testRetention, e.keys.FlagCursorField(), 7, ents), noCursor))))
 
 	d := e.dump()
 	assert.Equal(t, map[string]string{"a": `{"v":1}`, "b": `{"v":2}`}, d[e.keys.FlagData()].Fields)
@@ -230,7 +247,7 @@ func TestBuiltArgsRunAgainstScripts(t *testing.T) {
 
 	adds := []segKey{{"k1", 3}}
 	rems := []segKey{{"k2", 4}}
-	require.Nil(t, e.client.Eval(SegmentScript, e.fenceKeys(e.keys.SegmentKeys("s")), fenceArgs(buildSegmentArgs(testFp, testRetention, "s", e.keys.SegmentCursorField("s"), 9, adds, rems))))
+	require.Nil(t, e.client.Eval(SegmentScript, e.fenceKeys(e.keys.SegmentKeys("s")), fenceArgs(append(buildSegmentArgs(testFp, testRetention, "s", e.keys.SegmentCursorField("s"), 9, adds, rems), noCursor))))
 
 	d = e.dump()
 	assert.Equal(t, map[string]float64{"k1": 3}, d[e.keys.SegmentActive("s")].Scores)
@@ -855,24 +872,30 @@ func TestScriptEntityKeyWrongTypeWritesNothing(t *testing.T) {
 	}
 }
 
-// F3-01: a stored cursor that is not a number counts as -1, so a write repairs it and the check script reports a mismatch
+// F3-01: a stored cursor that is not a valid script integer counts as -1, so a no-expectation write repairs it.
 func TestScriptNonNumericStoredTillIsMinusOne(t *testing.T) {
-	e := newScriptEnv(t)
-	setTill := func(field string) {
-		t.Helper()
-		require.Nil(t, e.client.Eval(`return redis.call('HSET', KEYS[1], ARGV[1], 'abc')`, []string{e.keys.Meta()}, field))
+	for _, stored := range []string{"abc", "1e300"} {
+		t.Run(stored, func(t *testing.T) {
+			e := newScriptEnv(t)
+			setTill := func(field string) {
+				t.Helper()
+				require.Nil(t, e.client.Eval(`return redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])`, []string{e.keys.Meta()}, field, stored))
+			}
+			till := func(field string) string { return e.dump()[e.keys.Meta()].Fields[field] }
+
+			setTill(e.keys.FlagCursorField())
+			require.Nil(t, e.flags(testFp, 5, ent{"a", 5, false, `{}`}))
+			assert.Equal(t, "5", till(e.keys.FlagCursorField()), "the flag script replaces the corrupt cursor")
+
+			setTill(e.keys.SegmentCursorField("s"))
+			if stored == "abc" {
+				err := e.client.Eval(SegmentCheckScript, e.keys.SegmentKeys("s"), 0, "s", 0)
+				assert.True(t, ErrorHasMarker(err, countMismatchMarker), "the check script reports a mismatch, got %v", err)
+			}
+			require.Nil(t, e.segment(testFp, "s", 7, []segKey{{"k", 7}}, nil))
+			assert.Equal(t, "7", till(e.keys.SegmentCursorField("s")), "the segment script replaces the corrupt cursor")
+		})
 	}
-	till := func(field string) string { return e.dump()[e.keys.Meta()].Fields[field] }
-
-	setTill(e.keys.FlagCursorField())
-	require.Nil(t, e.flags(testFp, 5, ent{"a", 5, false, `{}`}))
-	assert.Equal(t, "5", till(e.keys.FlagCursorField()), "the flag script replaces the corrupt cursor")
-
-	setTill(e.keys.SegmentCursorField("s"))
-	err := e.client.Eval(SegmentCheckScript, e.keys.SegmentKeys("s"), 0, "s", 0)
-	assert.True(t, ErrorHasMarker(err, countMismatchMarker), "the check script reports a mismatch, got %v", err)
-	require.Nil(t, e.segment(testFp, "s", 7, []segKey{{"k", 7}}, nil))
-	assert.Equal(t, "7", till(e.keys.SegmentCursorField("s")), "the segment script replaces the corrupt cursor")
 }
 
 // F3-10: the check script checks the meta key type like the other scripts
@@ -929,6 +952,15 @@ func TestScriptRejectsInvalidNumbers(t *testing.T) {
 	segCount := segmentArgs(testFp, testRetention, "seg.one", e.keys.SegmentCursorField("seg.one"), 1, []segKey{{"k1", 1}}, nil)
 	segCount[5] = "1.5"
 	rejected(e.client.Eval(SegmentScript, e.fenceKeys(sk), fenceArgs(segCount)))
+
+	flagExpected := append(buildEntityArgs(testFp, testRetention, cf, 6, []entity{{name: "a", cn: 5, json: `{}`}}), "1.5")
+	rejected(e.client.Eval(FlagScript, e.fenceKeys(fk), fenceArgs(flagExpected)))
+
+	segExpected := append(buildSegmentArgs(testFp, testRetention, "seg.one", e.keys.SegmentCursorField("seg.one"), 1, []segKey{{"k1", 1}}, nil), "1.5")
+	rejected(e.client.Eval(SegmentScript, e.fenceKeys(sk), fenceArgs(segExpected)))
+
+	validExpected := append(buildEntityArgs(testFp, testRetention, cf, 6, []entity{{name: "a", cn: 5, json: `{}`}}), noCursor)
+	require.NoError(t, e.client.Eval(FlagScript, e.fenceKeys(fk), fenceArgs(validExpected)))
 }
 
 func TestSegmentRegisteredOnFirstChunk(t *testing.T) {
@@ -1603,7 +1635,8 @@ var entityGroups = []entityGroup{
 // seedPurged leaves name purged at cn: archived with a long retention, then standalone purge with retention 0
 func seedPurged(t *testing.T, e *scriptEnv, g entityGroup, name string, cn int64) {
 	t.Helper()
-	require.Nil(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"status":"ARCHIVED"}`}))
+	payload := fmt.Sprintf(`{"name":%q,"changeNumber":%d,"status":"ARCHIVED"}`, name, cn)
+	require.Nil(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, payload}))
 	require.Nil(t, e.purgeEntities(g.keys(e), 0, false))
 }
 
@@ -1615,6 +1648,362 @@ func assertPurged(t *testing.T, e *scriptEnv, g entityGroup, name string, wantWa
 	assert.NotContains(t, d[k[2]].Scores, name, "index entry gone")
 	assert.NotContains(t, d[k[3]].Scores, name, "removal entry gone")
 	assert.Equal(t, wantWatermark, d[k[4]].Scores[name], "watermark")
+}
+
+func newPurgeACLClient(t *testing.T, e *scriptEnv, srv *ftServer, command string) (*scriptEnv, func()) {
+	t.Helper()
+	user := "purge-no-" + command
+	ctx := context.Background()
+	require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", user, "on", ">pw", "~*", "&*", "+@all", "-"+command).Err())
+	cfg := srv.cfg(e.prefix)
+	cfg.Username, cfg.Password = user, "pw"
+	// The toolkit's PrefixedRedisClient has no Close method, so this client cannot be closed in t.Cleanup. Its pooled
+	// connections end when the test's private redis-server is killed at cleanup.
+	client, err := commonsredis.NewRedisClient(cfg, logging.NewLogger(nil))
+	require.NoError(t, err)
+	limited := &scriptEnv{t: t, client: client, prefix: e.prefix, keys: e.keys}
+	return limited, func() {
+		t.Helper()
+		require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", user, "+"+command).Err())
+	}
+}
+
+func assertPurgeACLDenied(t *testing.T, err error, command string) {
+	t.Helper()
+	require.Error(t, err)
+	if strings.Contains(err.Error(), "can't run this command or subcommand") {
+		return // Redis 6.2 hides the denied command inside script errors.
+	}
+	assert.Contains(t, err.Error(), "no permissions")
+	assert.Contains(t, err.Error(), command)
+}
+
+func purgeBootValidator(t *testing.T, e *scriptEnv, srv *ftServer) func() {
+	t.Helper()
+	rc, err := NewReadClient(srv.cfg(e.prefix))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rc.Close() })
+	r, err := NewReader(rc, e.keys, testFp, withRetryPause(10*time.Millisecond))
+	require.NoError(t, err)
+	return func() {
+		t.Helper()
+		state, err := r.Read(context.Background(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, BootValid, state.Status, state.Reason)
+	}
+}
+
+func setPurgeMaxmemory(t *testing.T, srv *ftServer) {
+	t.Helper()
+	ctx := context.Background()
+	originalMaxmemory, err := srv.admin.ConfigGet(ctx, "maxmemory").Result()
+	require.NoError(t, err)
+	originalPolicy, err := srv.admin.ConfigGet(ctx, "maxmemory-policy").Result()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = srv.admin.ConfigSet(ctx, "maxmemory", originalMaxmemory["maxmemory"]).Err()
+		_ = srv.admin.ConfigSet(ctx, "maxmemory-policy", originalPolicy["maxmemory-policy"]).Err()
+	})
+	require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", "noeviction").Err())
+	require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", "1").Err())
+}
+
+func assertPurgeSurvivor(t *testing.T, e *scriptEnv, g entityGroup, before map[string]dumped) {
+	t.Helper()
+	after := e.dumpWithoutClock()
+	k := g.keys(e)
+	assert.Equal(t, before[k[1]].Fields["survivor"], after[k[1]].Fields["survivor"], "unrelated entity payload")
+	assert.Equal(t, before[k[2]].Scores["survivor"], after[k[2]].Scores["survivor"], "unrelated entity index")
+	assert.Equal(t, before[k[3]].Scores["survivor"], after[k[3]].Scores["survivor"], "unrelated entity removal evidence")
+}
+
+func TestPurgeDeniedIndexRemovalPreservesReadableState(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			k := g.keys(e)
+			const name = "expired"
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+				ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`},
+				ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+			before := e.dumpWithoutClock()
+			assertBootValid := purgeBootValidator(t, e, srv)
+			limited, restore := newPurgeACLClient(t, e, srv, "zrem")
+
+			err := limited.purgeEntities(k, 0, false)
+			assertPurgeACLDenied(t, err, "zrem")
+			assertBootValid()
+			d := e.dump()
+			assert.Contains(t, d[k[1]].Fields, name, "entity data survives denied index removal")
+			assert.Contains(t, d[k[2]].Scores, name, "index evidence survives")
+			assert.Contains(t, d[k[3]].Scores, name, "removal evidence survives")
+			assert.Equal(t, float64(cn), d[k[4]].Scores[name], "the watermark can precede destructive removal")
+			assertPurgeSurvivor(t, e, g, before)
+
+			restore()
+			setPurgeMaxmemory(t, srv)
+			require.NoError(t, limited.purgeEntities(k, 0, false), "retry skips the existing watermark and completes")
+			assertPurged(t, e, g, name, float64(cn))
+			assertBootValid()
+			assertPurgeSurvivor(t, e, g, before)
+		})
+	}
+}
+
+func TestPurgeDeniedDataDeleteWritesNothing(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			k := g.keys(e)
+			const name = "expired"
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+				ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`},
+				ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+			before := e.dumpWithoutClock()
+			assertBootValid := purgeBootValidator(t, e, srv)
+			limited, _ := newPurgeACLClient(t, e, srv, "hdel")
+
+			err := limited.purgeEntities(k, 0, false)
+			assertPurgeACLDenied(t, err, "hdel")
+			assert.Equal(t, before, e.dumpWithoutClock(), "denying the first write leaves all purge evidence untouched")
+			assertBootValid()
+		})
+	}
+}
+
+func TestPurgeWithExistingWatermarkDoesNotNeedZADD(t *testing.T) {
+	for _, g := range entityGroups {
+		for _, mark := range []int64{9, 20} {
+			t.Run(fmt.Sprintf("%s mark %d", g.name, mark), func(t *testing.T) {
+				e, srv := newPrivateScriptEnv(t)
+				k := g.keys(e)
+				const name = "expired"
+				const cn = int64(9)
+				require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+					ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`},
+					ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+				require.NoError(t, e.client.Eval(zaddRawScript, []string{k[4]}, mark, name))
+				before := e.dumpWithoutClock()
+				assertBootValid := purgeBootValidator(t, e, srv)
+				limited, _ := newPurgeACLClient(t, e, srv, "zadd")
+
+				require.NoError(t, limited.purgeEntities(k, 0, false), "an equal or higher watermark skips ZADD")
+				assertPurged(t, e, g, name, float64(mark))
+				assertBootValid()
+				assertPurgeSurvivor(t, e, g, before)
+			})
+		}
+	}
+}
+
+func TestPurgeDeniedWatermarkPreservesReadableState(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			k := g.keys(e)
+			const name = "expired"
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`}))
+
+			limited, restoreACL := newPurgeACLClient(t, e, srv, "zadd")
+			err := limited.purgeEntities(k, 0, false)
+			assertPurgeACLDenied(t, err, "zadd")
+			assertBootValid := purgeBootValidator(t, e, srv)
+			assertBootValid()
+			d := e.dump()
+			assert.Contains(t, d[k[1]].Fields, name, "a denied watermark must leave the readable entity unchanged")
+			assert.Contains(t, d[k[2]].Scores, name, "the index retry evidence survives")
+			assert.Contains(t, d[k[3]].Scores, name, "the removal retry evidence survives")
+			assert.NotContains(t, d[k[4]].Scores, name, "the denied watermark was not written")
+
+			restoreACL()
+			setPurgeMaxmemory(t, srv)
+			require.NoError(t, limited.purgeEntities(k, 0, false), "the retry succeeds after the denied attempt preserved readable evidence")
+			assertPurged(t, e, g, name, float64(cn))
+			assertBootValid()
+
+			ctx := context.Background()
+			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory", "0").Err())
+			require.NoError(t, srv.admin.ConfigSet(ctx, "maxmemory-policy", "noeviction").Err())
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`}))
+			assertPurged(t, e, g, name, float64(cn))
+			assertBootValid()
+		})
+	}
+}
+
+func TestPurgeMultiRowDeniedWatermarkStopsBeforeDestructiveDelete(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			k := g.keys(e)
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+				ent{"a-expired", cn, true, `{"name":"a-expired","changeNumber":9,"status":"ARCHIVED"}`},
+				ent{"b-expired", cn, true, `{"name":"b-expired","changeNumber":9,"status":"ARCHIVED"}`},
+				ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+			require.NoError(t, e.client.Eval(zaddRawScript, []string{k[4]}, cn, "a-expired"))
+			before := e.dumpWithoutClock()
+			assertBootValid := purgeBootValidator(t, e, srv)
+			limited, restore := newPurgeACLClient(t, e, srv, "zadd")
+
+			err := limited.purgeEntities(k, 0, false)
+			assertPurgeACLDenied(t, err, "zadd")
+			assertBootValid()
+			assertPurged(t, e, g, "a-expired", float64(cn))
+			d := e.dump()
+			assert.Contains(t, d[k[1]].Fields, "b-expired", "the row needing a denied watermark is untouched")
+			assert.Contains(t, d[k[2]].Scores, "b-expired")
+			assert.Contains(t, d[k[3]].Scores, "b-expired")
+			assert.NotContains(t, d[k[4]].Scores, "b-expired")
+			assertPurgeSurvivor(t, e, g, before)
+
+			restore()
+			require.NoError(t, limited.purgeEntities(k, 0, false))
+			assertPurged(t, e, g, "a-expired", float64(cn))
+			assertPurged(t, e, g, "b-expired", float64(cn))
+			assertBootValid()
+			assertPurgeSurvivor(t, e, g, before)
+		})
+	}
+}
+
+func TestPurgeRepairsLegacyTornStateAtMaxmemory(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			k := g.keys(e)
+			const name = "expired"
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+				ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`},
+				ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+			require.NoError(t, e.client.Eval(`redis.call('HDEL', KEYS[1], ARGV[1]) return 1`, []string{k[1]}, name))
+			before := e.dumpWithoutClock()
+			require.NotContains(t, before[k[1]].Fields, name)
+			require.Contains(t, before[k[2]].Scores, name)
+			require.Contains(t, before[k[3]].Scores, name)
+
+			setPurgeMaxmemory(t, srv)
+			require.NoError(t, e.purgeEntities(k, 0, false))
+			assertPurged(t, e, g, name, float64(cn))
+			purgeBootValidator(t, e, srv)()
+			assertPurgeSurvivor(t, e, g, before)
+		})
+	}
+}
+
+func TestInlinePurgeCommandDenialPreservesReadableState(t *testing.T) {
+	for _, g := range entityGroups {
+		for _, command := range []string{"zadd", "zrem"} {
+			t.Run(g.name+" denied "+command, func(t *testing.T) {
+				e, srv := newPrivateScriptEnv(t)
+				k := g.keys(e)
+				const name = "expired"
+				const cn = int64(9)
+				require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+					ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`},
+					ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+				before := e.dumpWithoutClock()
+				assertBootValid := purgeBootValidator(t, e, srv)
+				limited, restore := newPurgeACLClient(t, e, srv, command)
+
+				err := g.write(limited, testFp, 0, cn+1)
+				assertPurgeACLDenied(t, err, command)
+				assertBootValid()
+				d := e.dump()
+				assert.Contains(t, d[k[1]].Fields, name)
+				assert.Contains(t, d[k[2]].Scores, name)
+				assert.Contains(t, d[k[3]].Scores, name)
+				if command == "zrem" {
+					assert.Equal(t, float64(cn), d[k[4]].Scores[name])
+				} else {
+					assert.NotContains(t, d[k[4]].Scores, name)
+				}
+				assertPurgeSurvivor(t, e, g, before)
+
+				restore()
+				require.NoError(t, g.write(limited, testFp, 0, cn+1))
+				assertPurged(t, e, g, name, float64(cn))
+				assertBootValid()
+				assertPurgeSurvivor(t, e, g, before)
+			})
+		}
+	}
+}
+
+func TestInlinePurgeAtMaxmemoryWritesNothing(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+				ent{"expired", cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`},
+				ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+			before := e.dumpWithoutClock()
+			setPurgeMaxmemory(t, srv)
+
+			err := g.write(e, testFp, 0, cn+1)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "OOM")
+			assert.Equal(t, before, e.dumpWithoutClock(), "the entity write is refused before inline expiry")
+			purgeBootValidator(t, e, srv)()
+		})
+	}
+}
+
+func TestEmptyPurgeAtMaxmemoryStillRefusesCountWrite(t *testing.T) {
+	for _, g := range entityGroups {
+		t.Run(g.name, func(t *testing.T) {
+			e, srv := newPrivateScriptEnv(t)
+			const cn = int64(9)
+			require.NoError(t, g.write(e, testFp, testLongRetention, cn,
+				ent{"survivor", cn, false, `{"name":"survivor","changeNumber":9,"status":"ACTIVE"}`}))
+			before := e.dumpWithoutClock()
+			setPurgeMaxmemory(t, srv)
+
+			err := e.purgeEntities(g.keys(e), 0, true)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "OOM")
+			assert.Equal(t, before, e.dumpWithoutClock(), "an empty purge must not dirty the script before its count write")
+			purgeBootValidator(t, e, srv)()
+		})
+	}
+}
+
+func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
+	e, srv := newPrivateScriptEnv(t)
+	g := entityGroups[0]
+	k := g.keys(e)
+	const name = "expired"
+	const cn = int64(9)
+	require.Nil(t, g.write(e, testFp, testLongRetention, cn, ent{name, cn, true, `{"name":"expired","changeNumber":9,"status":"ARCHIVED"}`}))
+	require.NotContains(t, e.dump()[k[4]].Scores, name)
+
+	lease, err := NewLeaseClient(srv.cfg(""))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lease.Close() })
+	originalMaxmemory, err := lease.ConfigGet("maxmemory")
+	require.NoError(t, err)
+	originalPolicy, err := lease.ConfigGet("maxmemory-policy")
+	require.NoError(t, err)
+	setConfig := func(parameter, value string) {
+		t.Helper()
+		ctx, cancel := withBound(context.Background())
+		defer cancel()
+		require.NoError(t, lease.client.ConfigSet(ctx, parameter, value).Err())
+	}
+	t.Cleanup(func() {
+		setConfig("maxmemory", originalMaxmemory)
+		setConfig("maxmemory-policy", originalPolicy)
+	})
+	setConfig("maxmemory-policy", "noeviction")
+	setConfig("maxmemory", "1")
+
+	require.NoError(t, e.purgeEntities(k, 0, false))
+	assertPurged(t, e, g, name, float64(cn))
 }
 
 func TestScriptPurgeStoresFlagWatermarkAndBlocksArchivedReplay(t *testing.T) {
