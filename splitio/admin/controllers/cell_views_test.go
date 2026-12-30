@@ -453,6 +453,11 @@ func TestRepeatedGracefulStopShutsDownOnce(t *testing.T) {
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/shutdown/stop/graceful", nil))
 		require.Equal(t, http.StatusOK, response.Code)
+		want := "Signal has been sent: "
+		if i > 0 {
+			want = "Shutdown already in progress"
+		}
+		require.Equal(t, want, response.Body.String())
 	}
 	waitForCellViewSignal(t, runtime.shutdowns, "runtime shutdown")
 	select {
