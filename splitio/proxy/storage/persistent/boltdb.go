@@ -102,8 +102,11 @@ func proxyOwnershipEvidence(db *bolt.DB) (bool, error) {
 	return owned, err
 }
 
-// SetLogger routes the wrapper's warnings to logger. It must be called before concurrent use.
+// SetLogger routes the wrapper's warnings to logger, ignoring nil. It must be called before concurrent use.
 func (b *BoltDBWrapper) SetLogger(logger logging.LoggerInterface) {
+	if logger == nil {
+		return
+	}
 	b.logger = logger
 }
 

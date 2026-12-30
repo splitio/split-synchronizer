@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -535,9 +536,21 @@ func TestMoveToReopenLockHelperDoesNotReturnBeforeMoveToCompletion(t *testing.T)
 		timeoutObserved: make(chan struct{}),
 	}
 	returned := make(chan helperOutcome, 1)
+	release := sync.OnceFunc(func() { close(control.blockRename) })
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		_, _, destination, _, helperErr := moveToWithReopenLockControlled(t, control)
 		returned <- helperOutcome{destination: destination, helperErr: helperErr}
+	}()
+	// Unblocks the helper when the test aborts early, so it cannot outlive the test.
+	defer func() {
+		release()
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Error("helper did not finish after the rename hook was released")
+		}
 	}()
 	timeout <- time.Now()
 	select {
@@ -553,7 +566,7 @@ func TestMoveToReopenLockHelperDoesNotReturnBeforeMoveToCompletion(t *testing.T)
 		returnedEarly = true
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(control.blockRename)
+	release()
 	if !returnedEarly {
 		outcome = <-returned
 	}
@@ -573,6 +586,18 @@ func TestMoveToReopenLockHelperDoesNotReturnBeforeMoveToCompletion(t *testing.T)
 		t.Errorf("late competitor still holds the destination lock: %v", err)
 	} else if err := reopened.Close(); err != nil {
 		t.Errorf("close destination verification handle: %v", err)
+	}
+}
+
+func TestSetLoggerIgnoresNil(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	logger := &recordingMoveLogger{}
+	db.SetLogger(logger)
+
+	db.SetLogger(nil)
+
+	if db.logger != logger {
+		t.Errorf("logger = %v, want the previously set logger", db.logger)
 	}
 }
 
