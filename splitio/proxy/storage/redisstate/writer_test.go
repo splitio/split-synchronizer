@@ -25,6 +25,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/dtos"
 	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -4498,6 +4499,7 @@ func TestPurgeCountInvalidIsNotRetried(t *testing.T) {
 	e.w.client = client
 	n, err := e.w.purgeLastCount()
 	require.ErrorIs(t, err, errDropped)
+	require.ErrorIs(t, err, errPurgeCountInvalid)
 	assert.Zero(t, n)
 	assert.Equal(t, int64(1), calls.Load(), "a deterministic parse failure must not cause another GET")
 	assert.NotContains(t, err.Error(), raw, "the corrupt value is never echoed")
@@ -5044,7 +5046,7 @@ func ftStartRedisWithFirstBind(t *testing.T, firstBind func(int) func() error) *
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	if err != nil {
-		if os.Getenv("PURGE_OOM_TEST") == "1" || ciEnvEnabled(os.Getenv("CI")) {
+		if os.Getenv("PURGE_OOM_TEST") == "1" || testenv.CIEnabled(os.Getenv("CI")) {
 			require.NoError(t, err, "redis-server is required in CI and by the isolated test runner")
 		}
 		t.Skip("redis-server is not on PATH; skipping private Redis tests")
@@ -5153,30 +5155,6 @@ func runTestWithEnv(t *testing.T, name string, env map[string]string) (string, e
 	cmd.Env = childEnv
 	output, err := cmd.CombinedOutput()
 	return string(output), err
-}
-
-// ciEnvEnabled reports whether a CI environment value means CI. Empty, "0" and "false" (any case, surrounding
-// whitespace ignored) mean not CI.
-func ciEnvEnabled(value string) bool {
-	v := strings.ToLower(strings.TrimSpace(value))
-	return v != "" && v != "0" && v != "false"
-}
-
-func TestCIEnvEnabledPolicy(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		want  bool
-	}{
-		{value: "", want: false},
-		{value: "true", want: true},
-		{value: "1", want: true},
-		{value: "false", want: false},
-		{value: "0", want: false},
-		{value: "FALSE", want: false},
-		{value: " 0 ", want: false},
-	} {
-		assert.Equal(t, tc.want, ciEnvEnabled(tc.value), "CI=%q", tc.value)
-	}
 }
 
 func TestRunTestWithEnvLeavesParentEnvUnchanged(t *testing.T) {

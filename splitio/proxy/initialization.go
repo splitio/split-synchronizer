@@ -758,8 +758,10 @@ func startBGSync(m synchronizer.Manager, mstatus chan int, haveLocalState bool, 
 			onReady()
 			return true
 		case synchronizer.Error:
-			// The production ManagerImpl returns after sending Error. Join done before retrying so an alternate
-			// implementation that outlives its Error notification cannot overlap the next Start.
+			// Contract (go-split-commons v10 ManagerImpl.Start, pinned by TestRealManagerStartReturnsAfterError): on a
+			// SyncAll failure it sends Error and returns right after, which closes done. Waiting for done here keeps the
+			// next Start from overlapping the previous one (see TestColdRetryJoinsPreviousManagerStart). No timeout is
+			// applied: an implementation that never returns from Start blocks this retry by design.
 			select {
 			case <-done:
 			case <-cancel:

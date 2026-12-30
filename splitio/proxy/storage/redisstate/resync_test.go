@@ -1876,14 +1876,3 @@ func TestResyncAfterRestartDoesNotRecreatePurgedArchivedEntities(t *testing.T) {
 		}
 	}
 }
-
-func TestPurgeCountGetterReturnsInvalidCountError(t *testing.T) {
-	opts := wtOptions()
-	opts.MaxAttempts = 1
-	e := newWtEnv(t, opts)
-	e.w.client = &purgeCountGetClient{wtClient: e.client, get: func() (string, error) { return "corrupt-cursor", nil }}
-
-	_, err := e.w.purgeLastCount()
-	require.ErrorIs(t, err, errDropped)
-	require.ErrorIs(t, err, errPurgeCountInvalid)
-}
