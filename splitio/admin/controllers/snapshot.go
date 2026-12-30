@@ -16,7 +16,8 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
 )
 
-// snapshotExportGate allows one cell export at a time. The single-environment export is not limited.
+// snapshotExportGate allows one export at a time when cell exports are mounted. Without them the
+// single-environment export is not limited.
 var snapshotExportGate atomic.Bool
 
 func acquireSnapshotExport() bool {
@@ -84,6 +85,13 @@ func (c *SnapshotController) rawSnapshot(db storage.Snapshotter, flagSpecVersion
 
 func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
 	// curl http://localhost:3010/admin/proxy/snapshot --output split.proxy.0001.snapshot.gz
+	if c.cellSnapshotProvider != nil {
+		if !acquireSnapshotExport() {
+			rejectSnapshotOverlap(ctx)
+			return
+		}
+		defer snapshotExportGate.Store(false)
+	}
 	snapshotName := fmt.Sprintf("split.proxy.%d.snapshot", time.Now().UnixNano())
 	b, contentID, err := c.rawSnapshot(c.db, c.flagSpecVersion, c.flagSets, func(err error) {
 		c.logger.Warning("content id unavailable, serving snapshot without X-Snapshot-Content-Id header: ", err)

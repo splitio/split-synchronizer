@@ -357,16 +357,29 @@ func TestNewServerCellRoutesUseAdminAuthentication(t *testing.T) {
 	}
 }
 
-func TestNewServerCellSnapshotAccessMatchesLegacyWithoutAdminCredentials(t *testing.T) {
-	options := newTestServerOptions(&warningRecorder{}, "", "")
-	options.CellSnapshotProvider = adminCellSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
-		return adminCommon.CellSnapshotSource{}, adminCommon.ErrUnknownCell
-	})
-	server, err := NewServer(options)
-	require.NoError(t, err)
-	response := httptest.NewRecorder()
-	server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
-	require.Equal(t, http.StatusNotFound, response.Code, "with no admin login the route is reachable, as /admin/snapshot is")
+func TestNewServerCellSnapshotRequiresAdminCredentials(t *testing.T) {
+	for name, credentials := range map[string][2]string{
+		"both empty":    {"", ""},
+		"only username": {"admin", ""},
+		"only password": {"", "password"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logger := &warningRecorder{}
+			options := newTestServerOptions(logger, credentials[0], credentials[1])
+			options.CellSnapshotProvider = adminCellSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+				t.Error("cell snapshot provider must not be called")
+				return adminCommon.CellSnapshotSource{}, adminCommon.ErrUnknownCell
+			})
+			server, err := NewServer(options)
+			require.NoError(t, err)
+			response := httptest.NewRecorder()
+			server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+
+			require.Equal(t, http.StatusNotFound, response.Code)
+			require.Equal(t, "404 page not found", response.Body.String(), "want the router 404, not the handler's unknown-cell body")
+			require.Contains(t, strings.Join(logger.warnings, "\n"), "Cell snapshot export is disabled")
+		})
+	}
 }
 
 func TestAdminServerShutdownDrainsRequests(t *testing.T) {

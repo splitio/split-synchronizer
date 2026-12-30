@@ -161,47 +161,19 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		assert.JSONEq(t, `[{"cell":"cell-a","ready":true,"serving":false,"degraded":true,"restartRequired":true,"lastError":"refresh flags failed","lastSuccess":{"flags":"2026-12-28T10:00:00Z","ruleBasedSegments":"2026-12-28T10:01:00Z","segments":"2026-12-28T10:01:00Z"}}]`, response.Body.String())
 	})
 
-	t.Run("legacy export is not limited and unknown cells are not found", func(t *testing.T) {
-		blocking := &cellViewBlockingSnapshotter{started: make(chan struct{}), unblock: make(chan struct{})}
-		var providerCalls atomic.Int32
+	t.Run("unknown cells are not found", func(t *testing.T) {
 		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
-			providerCalls.Add(1)
 			return adminCommon.CellSnapshotSource{}, fmt.Errorf("source: %w", adminCommon.ErrUnknownCell)
 		})
-		controller := NewSnapshotController(logging.NewLogger(nil), blocking, "legacy-hash", "1.3", nil).
-			WithCellSnapshotProvider(provider)
-		router := cellViewSnapshotRouter(controller)
-
-		legacyResponse := httptest.NewRecorder()
-		legacyDone := make(chan struct{})
-		go func() {
-			router.ServeHTTP(legacyResponse, httptest.NewRequest(http.MethodGet, "/admin/snapshot", nil))
-			close(legacyDone)
-		}()
-		var unblockOnce sync.Once
-		unblock := func() { unblockOnce.Do(func() { close(blocking.unblock) }) }
-		defer unblock()
-
-		select {
-		case <-blocking.started:
-		case <-time.After(5 * time.Second):
-			unblock()
-			waitForCellViewSignal(t, legacyDone, "legacy request cleanup")
-			t.Fatal("timed out waiting for legacy source materialization")
-		}
+		router := cellViewSnapshotRouter(NewSnapshotController(logging.NewLogger(nil), nil, "", "", nil).
+			WithCellSnapshotProvider(provider))
 
 		unknown := httptest.NewRecorder()
 		router.ServeHTTP(unknown, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-b/snapshot", nil))
-
-		unblock()
-		waitForCellViewSignal(t, legacyDone, "legacy response")
-
-		assert.Equal(t, http.StatusOK, legacyResponse.Code)
-		assert.Equal(t, http.StatusNotFound, unknown.Code, "a running legacy export must not limit cell exports")
-		assert.Equal(t, int32(1), providerCalls.Load())
+		assert.Equal(t, http.StatusNotFound, unknown.Code)
 	})
 
-	t.Run("one cell export at a time and legacy is unaffected", func(t *testing.T) {
+	t.Run("one export at a time when cell exports are mounted", func(t *testing.T) {
 		legacy := &cellViewSnapshotter{raw: []byte("legacy state")}
 		blocking := &cellViewBlockingSnapshotter{started: make(chan struct{}), unblock: make(chan struct{})}
 		var providerCalls atomic.Int32
@@ -233,8 +205,55 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 
 		assert.Equal(t, http.StatusTooManyRequests, overlap.Code)
 		assert.Equal(t, "1", overlap.Header().Get("Retry-After"))
-		assert.Equal(t, http.StatusOK, legacyResponse.Code)
+		assert.Equal(t, http.StatusTooManyRequests, legacyResponse.Code)
+		assert.Equal(t, "1", legacyResponse.Header().Get("Retry-After"))
+		assert.Equal(t, int32(0), legacy.calls.Load())
 		assert.Equal(t, int32(1), providerCalls.Load())
+	})
+
+	t.Run("legacy export holds the same gate when cell exports are mounted", func(t *testing.T) {
+		blocking := &cellViewBlockingSnapshotter{started: make(chan struct{}), unblock: make(chan struct{})}
+		var providerCalls atomic.Int32
+		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+			providerCalls.Add(1)
+			return adminCommon.CellSnapshotSource{}, adminCommon.ErrUnknownCell
+		})
+		router := cellViewSnapshotRouter(NewSnapshotController(logging.NewLogger(nil), blocking, "legacy-hash", "1.3", nil).
+			WithCellSnapshotProvider(provider))
+
+		legacyResponse := httptest.NewRecorder()
+		legacyDone := make(chan struct{})
+		go func() {
+			router.ServeHTTP(legacyResponse, httptest.NewRequest(http.MethodGet, "/admin/snapshot", nil))
+			close(legacyDone)
+		}()
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(blocking.unblock) }) }
+		defer unblock()
+		waitForCellViewSignal(t, blocking.started, "legacy export")
+
+		overlap := httptest.NewRecorder()
+		router.ServeHTTP(overlap, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+		unblock()
+		waitForCellViewSignal(t, legacyDone, "legacy export to finish")
+
+		assert.Equal(t, http.StatusTooManyRequests, overlap.Code)
+		assert.Equal(t, int32(0), providerCalls.Load())
+		assert.Equal(t, http.StatusOK, legacyResponse.Code)
+
+		after := httptest.NewRecorder()
+		router.ServeHTTP(after, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+		assert.Equal(t, http.StatusNotFound, after.Code, "the legacy export must free the gate")
+	})
+
+	t.Run("legacy export is not limited without cell exports", func(t *testing.T) {
+		require.True(t, acquireSnapshotExport())
+		defer snapshotExportGate.Store(false)
+		router := cellViewSnapshotRouter(NewSnapshotController(logging.NewLogger(nil), &cellViewSnapshotter{raw: []byte("raw state")}, "hash", "1.3", nil))
+
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/snapshot", nil))
+		assert.Equal(t, http.StatusOK, response.Code)
 	})
 
 	t.Run("cell export writes metadata and releases before streaming", func(t *testing.T) {

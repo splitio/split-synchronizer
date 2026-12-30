@@ -50,7 +50,7 @@ type Options struct {
 	FlagSetsFilter []string
 	// CellHealthProvider enables cell health on the existing authenticated admin group.
 	CellHealthProvider adminCommon.CellHealthProvider
-	// CellSnapshotProvider enables selected-cell exports on the authenticated admin group.
+	// CellSnapshotProvider enables selected-cell exports on the admin group, only when admin basic auth is configured.
 	CellSnapshotProvider adminCommon.CellSnapshotProvider
 }
 
@@ -137,9 +137,15 @@ func NewServer(options *Options) (*AdminServer, error) {
 		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter)
 		snapshotController.Register(admin)
 		if options.CellSnapshotProvider != nil {
-			snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider)
-			// Same access rule as the legacy /snapshot export: the admin group, with no separate cell scope.
-			snapshotController.RegisterCellSnapshots(admin)
+			// A cell export can read every cell, so unlike the legacy /snapshot it is never served without admin auth.
+			if options.Username == "" || options.Password == "" {
+				if options.Logger != nil {
+					options.Logger.Warning("Cell snapshot export is disabled: set both admin-username and admin-password to enable it.")
+				}
+			} else {
+				snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider)
+				snapshotController.RegisterCellSnapshots(admin)
+			}
 		}
 	}
 
