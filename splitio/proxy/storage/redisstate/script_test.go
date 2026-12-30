@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"sort"
 	"strconv"
@@ -2027,10 +2028,24 @@ func TestEmptyPurgeAtMaxmemoryStillRefusesCountWrite(t *testing.T) {
 	}
 }
 
-func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
-	if os.Getenv("PURGE_OOM_TEST") != "1" {
-		t.Skip("set PURGE_OOM_TEST=1 to run against a private Redis")
+func TestPurgeMaxmemoryRunsWithoutOptIn(t *testing.T) {
+	if os.Getenv("SPLIT_TEST_PURGE_MAXMEMORY_NO_OPT_IN") == "1" {
+		TestPurgeScriptFreesMemoryAtMaxmemory(t)
+		return
 	}
+	if _, err := exec.LookPath("redis-server"); err != nil {
+		t.Skip("redis-server is not on PATH; the missing-binary policy has separate coverage")
+	}
+	output, err := runTestWithEnv(t, "TestPurgeMaxmemoryRunsWithoutOptIn", map[string]string{
+		"SPLIT_TEST_PURGE_MAXMEMORY_NO_OPT_IN": "1",
+		"PURGE_OOM_TEST":                       "",
+	})
+	require.NoError(t, err, output)
+	assert.Contains(t, output, "--- PASS: TestPurgeMaxmemoryRunsWithoutOptIn")
+	assert.NotContains(t, output, "--- SKIP: TestPurgeMaxmemoryRunsWithoutOptIn")
+}
+
+func TestPurgeScriptFreesMemoryAtMaxmemory(t *testing.T) {
 	e, srv := newPrivateScriptEnv(t)
 	g := entityGroups[0]
 	k := g.keys(e)

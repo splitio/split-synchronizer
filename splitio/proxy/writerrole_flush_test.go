@@ -44,8 +44,8 @@ func startFullFlushRedisWithFirstBind(t *testing.T, firstBind func(int) func() e
 	t.Helper()
 	bin, err := exec.LookPath("redis-server")
 	if err != nil {
-		if os.Getenv("PURGE_OOM_TEST") == "1" {
-			require.NoError(t, err, "redis-server is required by the isolated test runner")
+		if os.Getenv("PURGE_OOM_TEST") == "1" || os.Getenv("CI") != "" {
+			require.NoError(t, err, "redis-server is required in CI and by the isolated test runner")
 		}
 		t.Skip("redis-server is not on PATH; skipping the full-flush recovery test")
 	}
@@ -136,6 +136,39 @@ func startFullFlushRedisWithFirstBind(t *testing.T, firstBind func(int) func() e
 		}
 	}
 	return nil
+}
+
+func TestFullFlushMissingBinaryPolicy(t *testing.T) {
+	if os.Getenv("SPLIT_TEST_FULL_FLUSH_MISSING_BINARY") == "1" {
+		startFullFlushRedis(t)
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		ci       string
+		isolated string
+		wantSkip bool
+	}{
+		{name: "local skip", wantSkip: true},
+		{name: "CI requires binary", ci: "1"},
+		{name: "isolated runner requires binary", isolated: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SPLIT_TEST_FULL_FLUSH_MISSING_BINARY", "1")
+			t.Setenv("PATH", "")
+			t.Setenv("CI", tc.ci)
+			t.Setenv("PURGE_OOM_TEST", tc.isolated)
+			cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestFullFlushMissingBinaryPolicy$")
+			output, err := cmd.CombinedOutput()
+			if tc.wantSkip {
+				require.NoError(t, err, string(output))
+				assert.Contains(t, string(output), "--- SKIP: TestFullFlushMissingBinaryPolicy")
+				return
+			}
+			require.Error(t, err, string(output))
+			assert.Contains(t, string(output), "redis-server is required")
+		})
+	}
 }
 
 func TestFullFlushRedisRetriesFirstBindCollision(t *testing.T) {
