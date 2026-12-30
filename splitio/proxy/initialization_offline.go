@@ -238,6 +238,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		}
 	}()
 	if cfg.Storage.Persistent.Filename != "" {
+		dbInstance.SetLogger(logger)
 		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
 			return common.NewInitError(
 				fmt.Errorf("moving boot database to configured persistent file %q: %w", cfg.Storage.Persistent.Filename, err),

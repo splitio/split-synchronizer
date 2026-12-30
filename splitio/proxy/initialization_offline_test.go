@@ -364,12 +364,15 @@ func TestStartOfflinePersistentMoveFailureUsesDBExit(t *testing.T) {
 			cfg.Offline = true
 			cfg.Apikey = ""
 			cfg.Storage.Persistent.Filename = destination
+			// A broken overrides file makes start return, rather than serve, if the move ever succeeds.
 			overridesPath := filepath.Join(t.TempDir(), "overrides.json")
 			require.NoError(t, os.WriteFile(overridesPath, []byte("{"), 0o600))
 			cfg.Initialization.OverridesFile = overridesPath
 			logger := &startTestLogger{}
 
-			assertStartExit(t, start(logger, cfg), common.ExitErrorDB, logger)
+			startErr := start(logger, cfg)
+			assertStartExit(t, startErr, common.ExitErrorDB, logger)
+			assert.ErrorContains(t, startErr, "moving boot database to configured persistent file")
 			after, err := os.ReadFile(destination)
 			require.NoError(t, err)
 			assert.Equal(t, foreign, after, "foreign destination bytes changed")

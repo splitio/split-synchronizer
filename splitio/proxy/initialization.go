@@ -257,6 +257,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		return err
 	}
 	if cfg.Storage.Persistent.Filename != "" {
+		dbInstance.SetLogger(logger)
 		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
 			peek.keep = false
 			discardBootDB()

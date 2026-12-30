@@ -540,7 +540,11 @@ func TestMoveToReopenLockHelperDoesNotReturnBeforeMoveToCompletion(t *testing.T)
 		returned <- helperOutcome{destination: destination, helperErr: helperErr}
 	}()
 	timeout <- time.Now()
-	<-control.timeoutObserved
+	select {
+	case <-control.timeoutObserved:
+	case <-time.After(10 * time.Second):
+		t.Fatal("helper did not observe the controlled timeout")
+	}
 
 	var outcome helperOutcome
 	returnedEarly := false
@@ -575,7 +579,7 @@ func TestMoveToReopenLockHelperDoesNotReturnBeforeMoveToCompletion(t *testing.T)
 func TestMoveToSourceRemovalFailurePublishesDestination(t *testing.T) {
 	db := newMoveTestWrapper(t)
 	logger := &recordingMoveLogger{}
-	db.logger = logger
+	db.SetLogger(logger)
 	putMoveTestValue(t, db, "candidate")
 	source := db.path
 	destination := filepath.Join(t.TempDir(), "proxy.db")
@@ -694,10 +698,13 @@ func TestMoveToSourceRecoveryFailureJoinsCause(t *testing.T) {
 
 	err := db.MoveTo(destination)
 	if !errors.Is(err, bolt.ErrTimeout) {
-		t.Errorf("MoveTo error = %v, want destination lock timeout", err)
+		t.Fatalf("MoveTo error = %v, want destination lock timeout", err)
 	}
 	if !strings.Contains(err.Error(), "reopening boot source database") {
 		t.Errorf("MoveTo error = %q, want source recovery failure", err)
+	}
+	if competitor == nil {
+		t.Fatal("rename hook did not lock the destination")
 	}
 	if err := competitor.Close(); err != nil {
 		t.Errorf("release destination competitor: %v", err)

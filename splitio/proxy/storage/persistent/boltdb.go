@@ -102,6 +102,11 @@ func proxyOwnershipEvidence(db *bolt.DB) (bool, error) {
 	return owned, err
 }
 
+// SetLogger routes the wrapper's warnings to logger. It must be called before concurrent use.
+func (b *BoltDBWrapper) SetLogger(logger logging.LoggerInterface) {
+	b.logger = logger
+}
+
 // MoveTo atomically replaces path with the current database and reopens it there.
 // It must be called before concurrent use. A zero-length existing file is an empty placeholder, so it is replaced
 // without Bolt validation. A non-empty Bolt destination must contain a proxy-owned collection bucket.
