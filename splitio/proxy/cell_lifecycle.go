@@ -57,19 +57,13 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 	for {
 		err := refresh(ctx)
 		c.mutex.Lock()
-		if ctx.Err() != nil || !c.runAgain {
-			c.running = false
-			c.runAgain = false
-			close(c.done)
-			c.done = nil
-			c.mutex.Unlock()
+		runAgain, contextErr := c.finishFlight(ctx)
+		if !runAgain {
 			if err != nil {
 				return err
 			}
-			return ctx.Err()
+			return contextErr
 		}
-		c.runAgain = false
-		c.mutex.Unlock()
 	}
 }
 
@@ -107,23 +101,31 @@ func (c *cellRefreshCoordinator) doImport(ctx context.Context, importFlight, ref
 	result := importFlight(ctx)
 	for {
 		c.mutex.Lock()
-		if ctx.Err() != nil || !c.runAgain {
-			c.running = false
-			c.runAgain = false
-			close(c.done)
-			c.done = nil
-			c.mutex.Unlock()
+		runAgain, contextErr := c.finishFlight(ctx)
+		if !runAgain {
 			if result != nil {
 				return result
 			}
-			return ctx.Err()
+			return contextErr
 		}
-		c.runAgain = false
-		c.mutex.Unlock()
 		if err := refreshFlight(ctx); result == nil {
 			result = err
 		}
 	}
+}
+
+func (c *cellRefreshCoordinator) finishFlight(ctx context.Context) (runAgain bool, contextErr error) {
+	defer c.mutex.Unlock()
+	contextErr = ctx.Err()
+	if contextErr != nil || !c.runAgain {
+		c.running = false
+		c.runAgain = false
+		close(c.done)
+		c.done = nil
+		return false, contextErr
+	}
+	c.runAgain = false
+	return true, nil
 }
 
 // cellRefreshError names the failed stage and keeps the cause for classification only, so a diagnostic never carries
@@ -174,6 +176,7 @@ func (c *cellRuntime) readDurable() (state cellDurableState, err error) {
 func (c *cellRuntime) refresh(ctx context.Context) error {
 	err := c.refreshFlight(ctx)
 	c.health.record(err, c.now())
+	c.owner.metrics.RecordRefreshTransition(c.entry.Reference(), err)
 	return err
 }
 
@@ -631,8 +634,7 @@ func (c *cellRuntime) reconcilePending(ctx context.Context) (bool, error) {
 			return true, c.refreshFailure("candidate", err)
 		}
 		if err := candidate.Publish(pending.spec); err != nil {
-			c.health.markRestartRequired()
-			return true, c.refreshFailure("publish", err)
+			return true, c.handleImportPublishFailure(pending.persistence, err)
 		}
 		c.pending = nil
 		return true, nil

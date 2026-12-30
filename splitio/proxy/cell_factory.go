@@ -31,7 +31,8 @@ const (
 )
 
 // CellInitializationStatus is the detached, credential-free construction and
-// serving state of one exact registry cell.
+// serving state of one exact registry cell. An empty CellReference instead marks
+// a runtime-level initialization diagnostic, possible only with a nil runtime.
 type CellInitializationStatus struct {
 	CellReference string
 	Ready         bool
@@ -107,18 +108,14 @@ func NewMultiEnvironmentRuntime(
 	message := "multi-environment runtime initialization failed"
 	if reference != "" {
 		message = fmt.Sprintf("cell %q initialization failed", reference)
-	}
-	if len(statuses) == 0 {
-		statuses = append(statuses, CellInitializationStatus{Error: message})
-		return nil, statuses
-	}
-	for i := range statuses {
-		if statuses[i].CellReference == reference {
-			statuses[i].Error = message
-			return nil, statuses
+		for i := range statuses {
+			if statuses[i].CellReference == reference {
+				statuses[i].Error = message
+				return nil, statuses
+			}
 		}
 	}
-	statuses[0].Error = message
+	statuses = append(statuses, CellInitializationStatus{CellReference: reference, Error: message})
 	return nil, statuses
 }
 

@@ -327,6 +327,9 @@ func (c *cellRuntime) restoreSnapshot(ctx context.Context, snapshotPath string) 
 	if err := meta.ValidateCellIdentity(c.entry.Reference(), c.entry.EnvironmentID(), storage.EnvironmentHash(c.entry.EnvironmentID()), c.specVersion, c.flagSets); err != nil {
 		return c.refreshFailure("snapshot identity", err)
 	}
+	if meta.Checksum == "" {
+		return c.refreshFailure("snapshot payload", errors.New("snapshot checksum is required"))
+	}
 	payload, err := snap.Data()
 	if err != nil {
 		return c.refreshFailure("snapshot payload", errors.New("snapshot payload cannot be read"))
@@ -384,6 +387,17 @@ func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWr
 	return err
 }
 
+func (c *cellRuntime) handleImportPublishFailure(persistence *storage.CandidatePersistence, err error) error {
+	var cleanupErr *postPublicationCleanupError
+	if errors.As(err, &cleanupErr) {
+		c.pending = nil
+		return c.refreshFailure("publish", err)
+	}
+	c.pending = nil
+	c.health.markRestartRequired()
+	return errors.Join(c.refreshFailure("publish", err), persistence.Discard())
+}
+
 func (c *cellRuntime) publishImportFlight(ctx context.Context, db *persistent.BoltDBWrapper, cell *snapshot.CellSnapshotMetadata) (err error) {
 	if err := ctx.Err(); err != nil {
 		return errors.Join(c.refreshFailure("import", err), db.Discard())
@@ -439,7 +453,7 @@ func (c *cellRuntime) publishImportFlight(ctx context.Context, db *persistent.Bo
 		return errors.Join(c.refreshFailure("durable commit", err), persistence.Discard())
 	}
 	if err := candidate.Publish(spec); err != nil {
-		return c.refreshFailure("publish", err)
+		return c.handleImportPublishFailure(persistence, err)
 	}
 	return nil
 }

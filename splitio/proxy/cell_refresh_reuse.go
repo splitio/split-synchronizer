@@ -160,9 +160,15 @@ type replaySegmentFetcher struct {
 
 func (f *replaySegmentFetcher) Fetch(name string, options *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
 	f.mutex.Lock()
-	observed, ok := f.observation.segments[name]
-	observedErr, failed := f.observation.segmentErrors[name]
-	replay := !f.used[name] && options.ChangeNumber() == f.observation.segmentSince[name] && (ok || failed)
+	var observed *dtos.SegmentChangesDTO
+	var observedErr error
+	var failed, replay bool
+	if f.observation != nil {
+		var ok bool
+		observed, ok = f.observation.segments[name]
+		observedErr, failed = f.observation.segmentErrors[name]
+		replay = !f.used[name] && options.ChangeNumber() == f.observation.segmentSince[name] && (ok || failed)
+	}
 	if replay {
 		if f.used == nil {
 			f.used = map[string]bool{}

@@ -468,17 +468,33 @@ func (c *SegmentChangesCollectionImpl) PruneUnreferenced(referenced []string) er
 	}
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
-	for _, name := range c.Names() {
-		if _, ok := keep[name]; ok {
-			continue
+	deleted := make([]string, 0)
+	err := c.db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(segmentChangesCollectionName))
+		if bucket == nil {
+			return nil
 		}
-		if err := c.deleteRecord(name); err != nil {
-			return fmt.Errorf("error pruning unreferenced segment %s: %w", name, err)
+		cursor := bucket.Cursor()
+		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+			name := string(key)
+			if _, ok := keep[name]; ok {
+				continue
+			}
+			if err := cursor.Delete(); err != nil {
+				return fmt.Errorf("error pruning unreferenced segment %s: %w", name, err)
+			}
+			deleted = append(deleted, name)
 		}
-		c.mutex.Lock()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for _, name := range deleted {
 		delete(c.segmentsTill, name)
 		delete(c.servedTillCaps, name)
-		c.mutex.Unlock()
 	}
 	return nil
 }

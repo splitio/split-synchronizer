@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -53,13 +54,10 @@ func TestCellDependencyWiringMasksCredentialsAndPreventsFallback(t *testing.T) {
 	const sdkURLB = "https://sdk-user:sdk-password-b@example.test/b"
 	t.Setenv("SPLIT_PROXY_SDK_URL", sdkURLA)
 	advancedByCell := advancedConfigByCell(cfg)
-	advancedByCell["cell-b"] = advancedByCell["cell-a"]
-	advancedByCell["cell-b"] = func() conf.AdvancedConfig {
-		advanced := advancedByCell["cell-b"]
-		advanced.FlagSetsFilter = []string{"cli_set_b"}
-		advanced.SdkURL = sdkURLB
-		return advanced
-	}()
+	cellB := advancedByCell["cell-a"]
+	cellB.FlagSetsFilter = []string{"cli_set_b"}
+	cellB.SdkURL = sdkURLB
+	advancedByCell["cell-b"] = cellB
 
 	previousSplitAPI := newSplitAPI
 	var upstreamKeys []string
@@ -222,6 +220,73 @@ func TestCellDependencyWiringMasksCredentialsAndPreventsFallback(t *testing.T) {
 	testCellUpstreamRequestLogMasking(t)
 }
 
+func TestNewMultiEnvironmentRuntimeGlobalFailureDoesNotBlameCell(t *testing.T) {
+	cfg, _ := startMultiEnvironmentRejectionConfig(t, "t140-secret")
+	advancedByCell := advancedConfigByCell(cfg)
+	var nilContext context.Context
+
+	runtime, statuses := NewMultiEnvironmentRuntime(nilContext, cfg, advancedByCell, nil)
+	if runtime != nil {
+		t.Fatal("global construction failure returned a runtime")
+	}
+	if len(statuses) < len(cfg.MultiEnvironment.Cells) {
+		t.Fatalf("configured-cell statuses were not retained: %+v", statuses)
+	}
+	for i, cell := range cfg.MultiEnvironment.Cells {
+		want := CellInitializationStatus{CellReference: cell.Reference}
+		if statuses[i] != want {
+			t.Fatalf("configured-cell status %d = %+v, want unblamed %+v", i, statuses[i], want)
+		}
+	}
+	if len(statuses) != len(cfg.MultiEnvironment.Cells)+1 {
+		t.Fatalf("status count = %d, want two configured cells and one runtime diagnostic: %+v", len(statuses), statuses)
+	}
+	const message = "multi-environment runtime initialization failed"
+	wantDiagnostic := CellInitializationStatus{Error: message}
+	if statuses[len(cfg.MultiEnvironment.Cells)] != wantDiagnostic {
+		t.Fatalf("runtime diagnostic = %+v, want empty-reference %+v", statuses[len(cfg.MultiEnvironment.Cells)], wantDiagnostic)
+	}
+
+	started, startupErr := startMultiEnvironmentRuntime(nilContext, cfg, advancedByCell, nil, nil)
+	if started != nil {
+		t.Fatal("startup returned a runtime after global construction failure")
+	}
+	var initializationErr *common.InitializationError
+	if !errors.As(startupErr, &initializationErr) {
+		t.Fatalf("startup error = %v, want InitializationError", startupErr)
+	}
+	if initializationErr.ExitCode() != common.ExitTaskInitialization {
+		t.Fatalf("startup exit code = %d, want %d", initializationErr.ExitCode(), common.ExitTaskInitialization)
+	}
+	if startupErr.Error() != "initialization error: "+message {
+		t.Fatalf("startup diagnostic = %q, want generic masked message", startupErr.Error())
+	}
+
+	t.Run("empty configured reference does not capture global failure", func(t *testing.T) {
+		cfg, _ := startMultiEnvironmentRejectionConfig(t, "t140-empty-reference")
+		advancedByCell := advancedConfigByCell(cfg)
+		cfg.MultiEnvironment.Cells[0].Reference = ""
+
+		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
+		if runtime != nil {
+			t.Fatal("invalid configuration returned a runtime")
+		}
+		if len(statuses) != len(cfg.MultiEnvironment.Cells)+1 {
+			t.Fatalf("status count = %d, want configured statuses plus one runtime diagnostic: %+v", len(statuses), statuses)
+		}
+		for i, reference := range []string{"", "cell-b"} {
+			want := CellInitializationStatus{CellReference: reference}
+			if statuses[i] != want {
+				t.Fatalf("configured-cell status %d = %+v, want unblamed %+v", i, statuses[i], want)
+			}
+		}
+		wantDiagnostic := CellInitializationStatus{Error: message}
+		if statuses[len(cfg.MultiEnvironment.Cells)] != wantDiagnostic {
+			t.Fatalf("runtime diagnostic = %+v, want empty-reference %+v", statuses[len(cfg.MultiEnvironment.Cells)], wantDiagnostic)
+		}
+	})
+}
+
 func testCellUpstreamRequestLogMasking(t *testing.T) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -245,14 +310,14 @@ func testCellUpstreamRequestLogMasking(t *testing.T) {
 	}
 	originalStdout := os.Stdout
 	os.Stdout = logOutput
-	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
-	os.Stdout = originalStdout
 	t.Cleanup(func() {
 		os.Stdout = originalStdout
 		if err := logOutput.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			t.Errorf("close upstream log capture: %v", err)
 		}
 	})
+	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
+	os.Stdout = originalStdout
 	if runtime == nil {
 		t.Fatalf("construct real upstream logging runtime: %+v", statuses)
 	}

@@ -24,6 +24,8 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 
 	"github.com/splitio/go-split-commons/v10/conf"
+	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/splitio/go-split-commons/v10/service"
 	cmnStorage "github.com/splitio/go-split-commons/v10/storage"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -186,11 +188,11 @@ func assertCloseCancelsAndJoinsFlight(t *testing.T, initial bool) {
 const refreshNewFlagJSON = `{"name":"newFlag","status":"ACTIVE","changeNumber":6,"trafficTypeName":"user","defaultTreatment":"off","conditions":[` +
 	`{"conditionType":"ROLLOUT","label":"in new segment","matcherGroup":{"combiner":"AND","matchers":[{"matcherType":"IN_SEGMENT","negate":false,"userDefinedSegmentMatcherData":{"segmentName":"newSeg"}}]},"partitions":[{"treatment":"on","size":100}]}]}`
 
-// refreshUpstream is a per-cell upstream that records every request and rejects any credential but its own.
 const refreshDroppedFlagJSON = `{"name":"startFlag","status":"ACTIVE","changeNumber":7,"trafficTypeName":"user","defaultTreatment":"off","sets":["set_a"],"conditions":[]}`
 
 const refreshRuleSegmentConditionJSON = `{"conditionType":"ROLLOUT","label":"segment rule","matcherGroup":{"combiner":"AND","matchers":[{"matcherType":"IN_SEGMENT","negate":false,"userDefinedSegmentMatcherData":{"segmentName":"startSeg"}}]},"partitions":[{"treatment":"on","size":100}]}`
 
+// refreshUpstream is a per-cell upstream that records every request and rejects any credential but its own.
 type refreshUpstream struct {
 	key string
 
@@ -411,6 +413,32 @@ func TestOnlineFetcherFetchesDueClassesFromCommittedCursors(t *testing.T) {
 	for reference, upstream := range upstreams {
 		require.False(t, upstream.foreignKey, "%s upstream saw a credential that is not its own", reference)
 	}
+}
+
+type recordingSegmentFetcher struct {
+	response *dtos.SegmentChangesDTO
+	calls    int
+}
+
+func (f *recordingSegmentFetcher) Fetch(_ string, _ *service.SegmentRequestParams) (*dtos.SegmentChangesDTO, error) {
+	f.calls++
+	return f.response, nil
+}
+
+func TestReplaySegmentFetcherNilObservationUsesLiveFetcher(t *testing.T) {
+	want := &dtos.SegmentChangesDTO{Name: "segment-a", Added: []string{"user-a"}, Since: 10, Till: 11}
+	live := &recordingSegmentFetcher{response: want}
+	fetcher := &replaySegmentFetcher{ctx: context.Background(), SegmentFetcher: live}
+	options := service.MakeSegmentRequestParams().WithChangeNumber(10)
+
+	var got *dtos.SegmentChangesDTO
+	var err error
+	require.NotPanics(t, func() {
+		got, err = fetcher.Fetch("segment-a", options)
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, live.calls)
+	require.Equal(t, want, got)
 }
 
 func TestFailedNewSegmentBlocksDependentFlagPublish(t *testing.T) {
@@ -858,6 +886,7 @@ func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
 			}
 			return previous(path, options)
 		}
+		t.Cleanup(func() { newBoltWrapper = previous })
 		require.Error(t, cell.runFlight(ctx))
 		newBoltWrapper = previous
 

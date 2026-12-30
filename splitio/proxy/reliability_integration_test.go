@@ -180,8 +180,11 @@ func TestNextGenerationIsManifestPlusOneForBootRefreshImport(t *testing.T) {
 		var releaseOnce sync.Once
 		release := func() { releaseOnce.Do(func() { close(releaseImport) }) }
 		defer release()
+		var importCommitOnce sync.Once
+		var importCommits atomic.Int32
 		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
-			close(importCommitStarted)
+			importCommits.Add(1)
+			importCommitOnce.Do(func() { close(importCommitStarted) })
 			select {
 			case <-releaseImport:
 				return persistence.CommitIncremental(ctx, path, manifest)
@@ -198,21 +201,15 @@ func TestNextGenerationIsManifestPlusOneForBootRefreshImport(t *testing.T) {
 		}
 		closeDone := make(chan error, 1)
 		go func() { closeDone <- runtime.Close() }()
-		var importErr error
-		closeReturnedEarly := false
 		select {
-		case importErr = <-importDone:
 		case err := <-closeDone:
 			require.NoError(t, err)
-			closeReturnedEarly = true
-			release()
-			importErr = <-importDone
+			t.Fatal("Close returned before the registered import finished")
+		case err := <-importDone:
+			require.ErrorIs(t, err, context.Canceled)
 		}
-		require.False(t, closeReturnedEarly, "Close must wait for the registered import")
-		require.ErrorIs(t, importErr, context.Canceled)
-		if !closeReturnedEarly {
-			require.NoError(t, <-closeDone)
-		}
+		require.NoError(t, <-closeDone)
+		require.Equal(t, int32(1), importCommits.Load(), "Close must not trigger a second import commit")
 		require.Nil(t, cell.pending)
 		manifest, err := durableManifest(t, runtime, "cell-a")
 		require.NoError(t, err)
@@ -268,6 +265,108 @@ func TestNextGenerationIsManifestPlusOneForBootRefreshImport(t *testing.T) {
 	})
 }
 
+func TestPublishImportFlightPublishOutcomeCleanup(t *testing.T) {
+	t.Run("pre-publication failure cleans up and requires restart", func(t *testing.T) {
+		runtime, _ := newRefreshRuntime(t)
+		ctx := context.Background()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		path := cellSnapshotFile(t, runtime, "cell-a", nil)
+		previousOpen := newBoltWrapper
+		var candidateDB *persistent.BoltDBWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			db, err := previousOpen(path, options)
+			if path == persistent.BoltInMemoryMode && err == nil {
+				candidateDB = db
+			}
+			return db, err
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+		var servingAtPublish *generation
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			require.NoError(t, cell.generations.Close())
+			cell.generations.mu.Lock()
+			servingAtPublish = cell.generations.current
+			cell.generations.mu.Unlock()
+			return nil
+		}
+
+		err = cell.restoreSnapshot(ctx, path)
+		require.ErrorIs(t, err, ErrGenerationClosed)
+		require.Nil(t, cell.pending)
+		require.True(t, cell.health.restartRequired())
+		require.True(t, cellHealth(t, runtime, "cell-a").RestartRequired)
+		cell.generations.mu.Lock()
+		currentAfterFailure := cell.generations.current
+		cell.generations.mu.Unlock()
+		require.Equal(t, servingAtPublish, currentAfterFailure, "failed publication does not advance the explicitly closed serving state")
+		require.NotNil(t, candidateDB)
+		require.ErrorIs(t, candidateDB.View(func(*bolt.Tx) error { return nil }), bolt.ErrDatabaseNotOpen, "temporary candidate stores are closed")
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), manifest.Generation, "the durable commit remains ahead and requires restart")
+	})
+
+	t.Run("post-publication failure completes pending and retains live stores", func(t *testing.T) {
+		runtime, _ := newRefreshRuntime(t)
+		ctx := context.Background()
+		require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		path := cellSnapshotFile(t, runtime, "cell-a", nil)
+		previousOpen := newBoltWrapper
+		var candidateDBs []*persistent.BoltDBWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			db, err := previousOpen(path, options)
+			if path == persistent.BoltInMemoryMode && err == nil {
+				candidateDBs = append(candidateDBs, db)
+			}
+			return db, err
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+		cell.commit = func(ctx context.Context, persistence *storage.CandidatePersistence, path string, manifest storage.GenerationManifest) error {
+			if err := persistence.CommitIncremental(ctx, path, manifest); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: injected pending import", storage.ErrCandidatePersistenceStale)
+		}
+		require.ErrorIs(t, cell.restoreSnapshot(ctx, path), storage.ErrCandidatePersistenceStale)
+		require.NotNil(t, cell.pending)
+		require.Len(t, candidateDBs, 1)
+		publishedCandidateDB := candidateDBs[0]
+
+		cell.commit = commitCellCandidate
+		closeErr := errors.New("injected previous store close failure")
+		cell.generations.mu.Lock()
+		previousStore := cell.generations.current.stores[cellDatabaseStore]
+		cell.generations.mu.Unlock()
+		require.NotNil(t, previousStore)
+		previousStore.mu.Lock()
+		originalClose := previousStore.closeFn
+		previousStore.closeFn = func() error { return errors.Join(originalClose(), closeErr) }
+		previousStore.mu.Unlock()
+
+		err = cell.restoreSnapshot(ctx, path)
+		require.ErrorIs(t, err, closeErr)
+		require.False(t, cell.health.restartRequired())
+		require.False(t, cellHealth(t, runtime, "cell-a").RestartRequired)
+		require.Nil(t, cell.pending, "published pending ownership is complete")
+		require.Len(t, candidateDBs, 2)
+		serving := servingGeneration(t, runtime, "cell-a")
+		require.Equal(t, int64(2), serving.Identity.Number)
+		require.Same(t, publishedCandidateDB, serving.Stores[cellDatabaseStore])
+		require.NoError(t, publishedCandidateDB.View(func(*bolt.Tx) error { return nil }), "the published candidate was not aborted or discarded")
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), manifest.Generation)
+		require.Equal(t, manifest.Generation, uint64(serving.Identity.Number), "durable and serving generations remain aligned")
+	})
+}
+
 type malformedCorpusBody struct {
 	io.Reader
 	closes atomic.Int32
@@ -282,7 +381,7 @@ type malformedCorpusGateReader struct {
 	reader  io.Reader
 	started chan struct{}
 	release chan struct{}
-	once    sync.Once
+	once    *sync.Once
 }
 
 func (r *malformedCorpusGateReader) Read(p []byte) (int, error) {
@@ -323,11 +422,12 @@ func (r *malformedCorpusReadError) Read(p []byte) (int, error) {
 }
 
 type malformedCorpusTransport struct {
-	mutex   sync.Mutex
-	mode    string
-	bodies  []*malformedCorpusBody
-	started chan struct{}
-	release chan struct{}
+	mutex       sync.Mutex
+	mode        string
+	bodies      []*malformedCorpusBody
+	started     chan struct{}
+	release     chan struct{}
+	stalledOnce sync.Once
 }
 
 func (t *malformedCorpusTransport) setMode(mode string) (chan struct{}, chan struct{}) {
@@ -335,6 +435,7 @@ func (t *malformedCorpusTransport) setMode(mode string) (chan struct{}, chan str
 	defer t.mutex.Unlock()
 	t.mode = mode
 	t.bodies = nil
+	t.stalledOnce = sync.Once{}
 	t.started, t.release = nil, nil
 	if strings.HasPrefix(mode, "stalled") {
 		t.started, t.release = make(chan struct{}), make(chan struct{})
@@ -353,7 +454,7 @@ func (t *malformedCorpusTransport) RoundTrip(request *http.Request) (*http.Respo
 	}
 	var reader io.Reader = bytes.NewReader(payload)
 	if t.started != nil {
-		reader = &malformedCorpusGateReader{reader: reader, started: t.started, release: t.release}
+		reader = &malformedCorpusGateReader{reader: reader, started: t.started, release: t.release, once: &t.stalledOnce}
 	}
 	if t.mode == "read-error" {
 		reader = &malformedCorpusReadError{data: payload}
@@ -518,6 +619,30 @@ func TestMalformedUpstreamPayloadCorpus(t *testing.T) {
 			assertBaseline()
 		})
 	}
+
+	t.Run("sequential stalled responses signal once", func(t *testing.T) {
+		started, release := transport.setMode("stalled")
+		close(release)
+		readResponse := func() {
+			request, err := http.NewRequest(http.MethodGet, "http://cell.test/splitChanges?since=-1", nil)
+			require.NoError(t, err)
+			response, err := transport.RoundTrip(request)
+			require.NoError(t, err)
+			_, err = io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+		}
+		require.NotPanics(t, func() {
+			readResponse()
+			readResponse()
+		}, "two responses must share exactly one start-signal close")
+		select {
+		case <-started:
+		default:
+			t.Fatal("stalled responses did not signal the first read")
+		}
+		transport.assertBodiesClosed(t)
+	})
 
 	t.Run("cancellation closes the abandoned response and releases admission", func(t *testing.T) {
 		started, release := transport.setMode("stalled-gzip")

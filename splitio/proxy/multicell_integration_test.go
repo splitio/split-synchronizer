@@ -12,7 +12,6 @@ import (
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/tasks"
 	"github.com/stretchr/testify/require"
 )
@@ -141,13 +140,16 @@ func TestTwoCellsIdenticalNamesAndCursorsHaveZeroCrossCellEffects(t *testing.T) 
 		require.Equal(t, tasks.AttributedAccounting{}, queue.Accounting(reference))
 	}
 
-	metrics, err := NewCellMetrics(storage.NewProxyTelemetryFacade(), CellMetricsConfig{MaxCells: 2, MaxStatusCodes: 4})
-	require.NoError(t, err)
-	require.True(t, metrics.RecordRefreshTransition("cell-a", nil))
-	require.True(t, metrics.RecordRefreshCursor("cell-b", 0))
-	cellBMetrics, ok := metrics.Snapshot("cell-b")
-	require.True(t, ok)
-	require.Equal(t, CellMetricsSnapshot{}, cellBMetrics)
+	beforeA, beforeAOK := runtime.metrics.Snapshot("cell-a")
+	beforeB, beforeBOK := runtime.metrics.Snapshot("cell-b")
+	t.Logf("before cell-a-only refresh: cell-a=%+v (ok=%t), cell-b=%+v (ok=%t)", beforeA, beforeAOK, beforeB, beforeBOK)
+	require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+	afterA, afterAOK := runtime.metrics.Snapshot("cell-a")
+	afterB, afterBOK := runtime.metrics.Snapshot("cell-b")
+	t.Logf("after cell-a-only refresh: cell-a=%+v (ok=%t), cell-b=%+v (ok=%t)", afterA, afterAOK, afterB, afterBOK)
+	require.Equal(t, beforeA.Refresh.Succeeded+1, afterA.Refresh.Succeeded, "cell-a refresh must record exactly one real success")
+	require.Equal(t, beforeB, afterB, "cell-a refresh must leave every cell-b metric unchanged")
+	require.True(t, beforeAOK && beforeBOK && afterAOK && afterBOK, "runtime metrics must contain both actual cells")
 
 	healths := runtime.Health()
 	require.Len(t, healths, 2)

@@ -35,6 +35,13 @@ var (
 	ErrGenerationInvalidPublication = errors.New("generation: candidate does not extend the current cell generation")
 )
 
+type postPublicationCleanupError struct {
+	err error
+}
+
+func (e *postPublicationCleanupError) Error() string { return e.err.Error() }
+func (e *postPublicationCleanupError) Unwrap() error { return e.err }
+
 // noRetainedHistoryFloor indicates that no history is retained.
 const noRetainedHistoryFloor int64 = -1
 
@@ -464,7 +471,9 @@ func (s *GenerationSet) publish(candidate *GenerationCandidate, next *generation
 	s.pruneClosedRetiredLocked()
 	s.mu.Unlock()
 	if closePrevious {
-		return previous.closeStores()
+		if err := previous.closeStores(); err != nil {
+			return &postPublicationCleanupError{err: err}
+		}
 	}
 	return nil
 }

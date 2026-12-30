@@ -383,7 +383,6 @@ func (c *connectionBoundConn) Close() error {
 	return err
 }
 
-// New instantiates a new Server
 func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationPin, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -462,6 +461,7 @@ func resolveCellCredentials(resolver *middleware.RequestResolver) gin.HandlerFun
 	}
 }
 
+// New instantiates a new Server
 func New(options *Options) *API {
 	if !options.DebugOn {
 		gin.SetMode(gin.ReleaseMode)
