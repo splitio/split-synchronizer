@@ -461,3 +461,54 @@ func TestRepeatedGracefulStopShutsDownOnce(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestCellSnapshotSourceFailuresAreLoggedPerStage(t *testing.T) {
+	complete := func() adminCommon.CellSnapshotSource {
+		return adminCommon.CellSnapshotSource{
+			Snapshotter: &cellViewSnapshotter{raw: []byte("raw state")}, Hash: "cell-hash", FlagSpecVersion: "1.3",
+			Cell: completeCellViewMetadata(), Release: func() error { return nil },
+		}
+	}
+	cases := []struct {
+		name    string
+		source  func() (adminCommon.CellSnapshotSource, error)
+		message string
+	}{
+		{"provider error", func() (adminCommon.CellSnapshotSource, error) {
+			return adminCommon.CellSnapshotSource{}, errors.New("provider secret")
+		}, "error reading data"},
+		{"incomplete source", func() (adminCommon.CellSnapshotSource, error) {
+			source := complete()
+			source.Cell = nil
+			return source, nil
+		}, "error reading data"},
+		{"invalid metadata", func() (adminCommon.CellSnapshotSource, error) {
+			source := complete()
+			source.Cell = &snapshot.CellSnapshotMetadata{}
+			return source, nil
+		}, "error building snapshot"},
+		{"release error", func() (adminCommon.CellSnapshotSource, error) {
+			source := complete()
+			source.Release = func() error { return errors.New("release secret") }
+			return source, nil
+		}, "error releasing snapshot"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: &logs})
+			provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+				return tc.source()
+			})
+			controller := NewSnapshotController(logger, nil, "", "", nil).
+				WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+			response := httptest.NewRecorder()
+			cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+
+			assert.Equal(t, http.StatusInternalServerError, response.Code)
+			assert.JSONEq(t, `{"error":"`+tc.message+`"}`, response.Body.String())
+			assert.Contains(t, logs.String(), `cell "cell-a" snapshot export failed: `+tc.message)
+			assert.NotContains(t, logs.String(), "secret")
+		})
+	}
+}
