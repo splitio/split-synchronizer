@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
+	"github.com/splitio/split-synchronizer/v5/splitio/log"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
 
@@ -212,4 +213,34 @@ func TestRuntimeShutdownReportsHookErrors(t *testing.T) {
 	require.Contains(t, warnings.String(), "Shutdown drain failed: deadline exceeded")
 	require.NotContains(t, warnings.String(), "hunter2")
 	require.NotContains(t, infos.String(), "Shutdown complete")
+}
+
+func TestRuntimeShutdownSlackCannotStarveDrain(t *testing.T) {
+	release := make(chan struct{})
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		posts.Add(1)
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	runtime, manager, app, servicesMonitor := newRuntimeShutdownFixture()
+	runtime.slackWriter = log.NewSlackWriter(server.URL, "channel")
+	runtime.slackTimeout = 100 * time.Millisecond
+	var drainErr error
+	runtime.RegisterShutdownHooks(nil, func(ctx context.Context) error {
+		drainErr = ctx.Err()
+		require.Zero(t, posts.Load(), "the message is sent after the work that protects data")
+		return nil
+	})
+	started := time.Now()
+	runtime.Shutdown()
+
+	require.Less(t, time.Since(started), 5*time.Second, "a hung webhook is bounded by its own limit")
+	require.NoError(t, drainErr)
+	require.Equal(t, int32(1), posts.Load())
+	require.Equal(t, int32(1), manager.stops.Load())
+	require.Equal(t, int32(1), app.stops.Load())
+	require.Equal(t, int32(1), servicesMonitor.stops.Load())
 }

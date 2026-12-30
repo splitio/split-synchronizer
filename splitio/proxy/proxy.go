@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio"
@@ -383,20 +384,29 @@ func (c *connectionBoundConn) Close() error {
 	return err
 }
 
-func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationPin, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if s.fenced != nil && s.fenced.Load() {
+// pinUnlessFenced pins the serving generation unless the owning runtime's shutdown has started.
+func pinUnlessFenced(generations *GenerationSet, fenced *atomic.Bool) (*GenerationPin, error) {
+	if fenced != nil && fenced.Load() {
 		return nil, ErrGenerationClosed
 	}
-	pinned, err := s.generations.Pin()
+	pinned, err := generations.Pin()
 	if err != nil {
 		return nil, err
 	}
 	// Shutdown may have started between the check above and the pin.
-	if s.fenced != nil && s.fenced.Load() {
+	if fenced != nil && fenced.Load() {
 		return nil, errors.Join(ErrGenerationClosed, pinned.Release())
+	}
+	return pinned, nil
+}
+
+func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationPin, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pinned, err := pinUnlessFenced(s.generations, s.fenced)
+	if err != nil {
+		return nil, err
 	}
 	snapshot, err := pinned.Snapshot()
 	if err != nil {

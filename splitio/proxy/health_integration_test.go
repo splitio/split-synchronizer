@@ -90,6 +90,13 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 		t.Fatal("first restore did not reach commit")
 	}
 
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelledDone := make(chan error, 1)
+	go func() { cancelledDone <- cell.restoreSnapshot(cancelled, secondPath) }()
+	cancelledErr := await(cancelledDone)
+	slotsHeld := len(cell.restoreSlot) // checked without timing: the active restore owns the only slot
+
 	opensBeforeSecond := payloadOpens.Load()
 	secondDone := make(chan error, 1)
 	go func() { secondDone <- cell.restoreSnapshot(ctx, secondPath) }()
@@ -111,6 +118,8 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 		secondErr = await(secondDone)
 	}
 
+	require.ErrorIs(t, cancelledErr, context.Canceled, "a queued restore gives up when its context ends")
+	require.Equal(t, 1, slotsHeld)
 	require.Empty(t, earlyReason)
 	require.NoError(t, firstErr)
 	require.NoError(t, secondErr)
@@ -162,7 +171,9 @@ func TestCellCrashAfterCommitRestoresOneCommittedState(t *testing.T) {
 	require.NoError(t, gob.NewEncoder(&encoded).Encode(cellCrashFixture{Config: cfg, Advanced: advanced}))
 	fixturePath := filepath.Join(t.TempDir(), "cell-crash-fixture.gob")
 	require.NoError(t, os.WriteFile(fixturePath, encoded.Bytes(), 0o600))
-	cmd := exec.Command(os.Args[0], "-test.run=^TestCellCrashAfterCommitHelper$", "-test.count=1")
+	helperCtx, stopHelper := context.WithTimeout(ctx, time.Minute)
+	defer stopHelper()
+	cmd := exec.CommandContext(helperCtx, os.Args[0], "-test.run=^TestCellCrashAfterCommitHelper$", "-test.count=1")
 	cmd.Env = append(os.Environ(), cellCrashConfigEnv+"="+fixturePath, "TMPDIR="+t.TempDir())
 	output, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError

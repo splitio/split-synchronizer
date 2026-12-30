@@ -18,7 +18,8 @@ func (s *API) Shutdown(ctx context.Context) error {
 	return s.server.Shutdown(ctx)
 }
 
-// Shutdown stops every cell worker and closes all cell generations in parallel under one caller deadline.
+// Shutdown stops every cell worker and then closes all cell generations in parallel. The caller's deadline bounds
+// only the wait: the cleanup carries on after it, and no store is closed while a worker is still running.
 func (r *MultiEnvironmentRuntime) Shutdown(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -27,93 +28,59 @@ func (r *MultiEnvironmentRuntime) Shutdown(ctx context.Context) error {
 		return errors.New("cell shutdown requires a context")
 	}
 	r.lifecycleMu.Lock()
-	if r.closed {
-		done := r.shutdownDone
-		r.lifecycleMu.Unlock()
-		if done != nil {
-			select {
-			case <-done:
-				return r.shutdownResult()
-			default:
-			}
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+	if !r.closed {
+		r.closed = true
+		r.fenced.Store(true)
+		r.shutdownDone = make(chan struct{})
+		if r.workerCancel != nil {
+			r.workerCancel()
 		}
-		return r.shutdownResult()
+		if r.cancel != nil {
+			r.cancel()
+		}
+		go r.closeCells(r.shutdownDone)
 	}
-	r.closed = true
-	r.fenced.Store(true)
-	r.shutdownDone = make(chan struct{})
 	done := r.shutdownDone
-	cancel := r.cancel
-	if r.workerCancel != nil {
-		r.workerCancel()
+	r.lifecycleMu.Unlock()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		select {
+		case <-done: // a completed result does not depend on the caller's context
+		default:
+			return ctx.Err()
+		}
 	}
-	r.lifecycleMu.Unlock()
-
-	err := r.stopAll(ctx, cancel)
-	r.lifecycleMu.Lock()
-	r.shutdownErr = err
-	close(done)
-	r.lifecycleMu.Unlock()
-	return err
-}
-
-func (r *MultiEnvironmentRuntime) shutdownResult() error {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	return r.shutdownErr
 }
 
-func (r *MultiEnvironmentRuntime) stopAll(ctx context.Context, cancel context.CancelFunc) error {
-	if cancel != nil {
-		cancel()
-	}
-	workersDone := make(chan struct{})
-	go func() {
-		r.workers.Wait()
-		close(workersDone)
-	}()
-	select {
-	case <-workersDone:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (r *MultiEnvironmentRuntime) closeCells(done chan struct{}) {
+	r.workers.Wait()
 
-	type closeResult struct {
-		reference string
-		err       error
-	}
-	results := make(chan closeResult, len(r.order))
-	closing := 0
-	for _, reference := range r.order {
+	errs := make([]error, len(r.order))
+	var closing sync.WaitGroup
+	for i, reference := range r.order {
 		cell := r.cells[reference]
 		if cell == nil || cell.generations == nil {
 			continue
 		}
-		closing++
-		go func(reference string, cell *cellRuntime) {
-			results <- closeResult{reference: reference, err: errors.Join(cell.dropPending(), cell.generations.Close())}
-		}(reference, cell)
-	}
-	errs := make([]error, 0)
-	for range closing {
-		select {
-		case result := <-results:
-			if result.err != nil {
-				errs = append(errs, fmt.Errorf("cell %q close failed", result.reference))
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			if errors.Join(cell.dropPending(), cell.generations.Close()) != nil {
+				errs[i] = fmt.Errorf("cell %q close failed", reference)
 			}
-		case <-ctx.Done():
-			return errors.Join(append(errs, ctx.Err())...)
-		}
+		}()
 	}
-	return errors.Join(errs...)
+	closing.Wait()
+
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.shutdownErr = errors.Join(errs...)
+	close(done)
 }
 
 // shutdownCoordinator owns the process intake fence and terminal delivery drain.

@@ -95,12 +95,9 @@ func TestStopAllDeadlineAndUndrainedWork(t *testing.T) {
 			require.False(t, health.Ready)
 			require.False(t, health.Serving)
 		}
-		require.ErrorIs(t, runtime.Shutdown(context.Background()), context.Canceled)
 
 		close(releaseClose)
-		for _, cell := range runtime.cells {
-			require.NoError(t, cell.generations.Close())
-		}
+		require.NoError(t, runtime.Close(), "a later caller waits for the close that is still running")
 	})
 
 	t.Run("stuck worker stops at the absolute deadline", func(t *testing.T) {
@@ -133,9 +130,9 @@ func TestStopAllDeadlineAndUndrainedWork(t *testing.T) {
 			require.False(t, health.Ready)
 			require.False(t, health.Serving)
 		}
-		require.ErrorIs(t, runtime.Shutdown(context.Background()), context.DeadlineExceeded)
 		runtime.workers.Done()
 		workerReleased = true
+		require.NoError(t, runtime.Close())
 	})
 
 	t.Run("held pins drain asynchronously while new pins stay fenced", func(t *testing.T) {
@@ -205,11 +202,14 @@ func (f shutdownStopFunc) Stop() { f() }
 func TestAPIShutdownDrainsRequests(t *testing.T) {
 	requestStarted := make(chan struct{})
 	releaseRequest := make(chan struct{})
+	var requests atomic.Int32
 	api := &API{
 		maxConnections: 8,
 		server: &http.Server{Handler: http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
-			close(requestStarted)
-			<-releaseRequest
+			if requests.Add(1) == 1 { // a probe that beats the listener close must not block
+				close(requestStarted)
+				<-releaseRequest
+			}
 			response.WriteHeader(http.StatusNoContent)
 		})},
 	}
@@ -236,7 +236,7 @@ func TestAPIShutdownDrainsRequests(t *testing.T) {
 	defer cancel()
 	shutdownDone := make(chan error, 1)
 	go func() { shutdownDone <- api.Shutdown(ctx) }()
-	freshClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	freshClient := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	require.Eventually(t, func() bool {
 		response, err := freshClient.Get(url)
 		if err != nil {
@@ -338,6 +338,7 @@ func TestShutdownWaitsForInFlightCellOperation(t *testing.T) {
 		defer cancel()
 		require.ErrorIs(t, runtime.Shutdown(ctx), context.DeadlineExceeded)
 		finish()
+		require.NoError(t, runtime.Close())
 	})
 }
 
@@ -353,7 +354,10 @@ func TestExpiredShutdownFencesNewPins(t *testing.T) {
 	require.NoError(t, pin.Release())
 
 	runtime.workers.Add(1)
-	defer runtime.workers.Done()
+	defer func() {
+		runtime.workers.Done()
+		require.NoError(t, runtime.Close())
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, runtime.Shutdown(ctx), context.Canceled)
@@ -386,7 +390,10 @@ func TestPinRacingShutdownIsRefused(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	runtime.workers.Add(1)
-	defer runtime.workers.Done()
+	defer func() {
+		runtime.workers.Done()
+		require.NoError(t, runtime.Close())
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, runtime.Shutdown(ctx), context.Canceled)
@@ -394,4 +401,66 @@ func TestPinRacingShutdownIsRefused(t *testing.T) {
 
 	require.ErrorIs(t, <-results, ErrGenerationClosed)
 	require.ErrorIs(t, <-results, ErrGenerationClosed)
+}
+
+func TestExpiredShutdownStillClosesCells(t *testing.T) {
+	start := func(t *testing.T) (*MultiEnvironmentRuntime, *atomic.Int32) {
+		cfg, advanced, _ := newRefreshConfig(t)
+		runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advanced, nil)
+		require.NotNil(t, runtime, "%+v", statuses)
+		closed := &atomic.Int32{}
+		for _, reference := range runtime.order {
+			cell, err := runtime.resolve(reference)
+			require.NoError(t, err)
+			cell.generations = NewGenerationSet()
+			candidate, err := cell.generations.TryStartCandidate()
+			require.NoError(t, err)
+			require.NoError(t, candidate.Publish(GenerationSpec{
+				Identity:        GenerationIdentity{CellReference: reference, EnvironmentID: "environment", Number: 1},
+				ExpectedStores:  []string{"store"},
+				Cursors:         map[string]int64{"flags": 1},
+				ExpectedCursors: []string{"flags"},
+				HistoryFloor:    -1,
+				FlagSpecVersion: "1.0",
+				Stores: map[string]*GenerationStore{
+					"store": NewGenerationStore(struct{}{}, func() error { closed.Add(1); return nil }),
+				},
+			}))
+		}
+		return runtime, closed
+	}
+	expired, expire := context.WithCancel(context.Background())
+	expire()
+
+	t.Run("an already expired deadline still starts the close", func(t *testing.T) {
+		runtime, closed := start(t)
+		if err := runtime.Shutdown(expired); err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		require.Eventually(t, func() bool { return int(closed.Load()) == len(runtime.order) }, time.Second, time.Millisecond)
+		require.NoError(t, runtime.Close())
+	})
+
+	t.Run("stores close only after workers, and Close waits for that", func(t *testing.T) {
+		runtime, closed := start(t)
+		runtime.workers.Add(1)
+		require.ErrorIs(t, runtime.Shutdown(expired), context.Canceled)
+		closeResult := make(chan error, 1)
+		go func() { closeResult <- runtime.Close() }()
+		select {
+		case err := <-closeResult:
+			t.Errorf("Close returned while a worker was running: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+		require.Zero(t, closed.Load())
+		runtime.workers.Done()
+		select {
+		case err := <-closeResult:
+			if err != nil {
+				t.Errorf("Close returned the expired caller's error: %v", err)
+			}
+		case <-time.After(time.Second):
+		}
+		require.Eventually(t, func() bool { return int(closed.Load()) == len(runtime.order) }, time.Second, time.Millisecond)
+	})
 }

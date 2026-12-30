@@ -52,7 +52,7 @@ type cellGenerationSource struct {
 type cellRuntime struct {
 	coordinator    cellRefreshCoordinator
 	owner          *MultiEnvironmentRuntime
-	restoreMutex   sync.Mutex
+	restoreSlot    chan struct{} // holds one token while a restore runs, so a queued one can still be cancelled
 	entry          *CellEntry
 	advanced       conf.AdvancedConfig
 	upstream       *api.SplitAPI
@@ -240,6 +240,7 @@ func newMultiEnvironmentRuntime(
 			maxFlight:      defaultCellFlightDeadline,
 			commit:         commitCellCandidate,
 			status:         CellInitializationStatus{CellReference: cellConfig.Reference},
+			restoreSlot:    make(chan struct{}, 1),
 		}
 		runtime.cells[cellConfig.Reference] = cell
 		runtime.order = append(runtime.order, cellConfig.Reference)

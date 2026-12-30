@@ -46,6 +46,7 @@ type RuntimeImpl struct {
 	servicesMonitor    services.MonitorIterface
 	shutdownOnce       stdsync.Once
 	shutdownTimeout    time.Duration
+	slackTimeout       time.Duration
 	shutdownIntake     func(context.Context) error
 	shutdownDrain      func(context.Context) error
 }
@@ -75,6 +76,7 @@ func NewRuntime(
 		appMonitor:         appMonitor,
 		servicesMonitor:    servicesMonitor,
 		shutdownTimeout:    30 * time.Second,
+		slackTimeout:       5 * time.Second,
 	}
 }
 
@@ -172,12 +174,6 @@ func (r *RuntimeImpl) Shutdown() {
 			}
 		}
 		hook("intake", r.shutdownIntake)
-		if r.slackWriter != nil {
-			runLegacyShutdownStep(ctx, func() {
-				message, attachments := buildSlackShutdownMessage(r.dashboardTitle, false)
-				r.slackWriter.PostNow(message, attachments)
-			})
-		}
 		if r.syncManager != nil {
 			runLegacyShutdownStep(ctx, r.syncManager.Stop)
 		}
@@ -190,6 +186,15 @@ func (r *RuntimeImpl) Shutdown() {
 		}
 		if r.servicesMonitor != nil {
 			runLegacyShutdownStep(ctx, r.servicesMonitor.Stop)
+		}
+		if r.slackWriter != nil {
+			// Sent last and under its own short limit: a slow webhook must not take time from the steps above.
+			slackCtx, slackCancel := context.WithTimeout(ctx, r.slackTimeout)
+			defer slackCancel()
+			runLegacyShutdownStep(slackCtx, func() {
+				message, attachments := buildSlackShutdownMessage(r.dashboardTitle, false)
+				_ = r.slackWriter.PostNow(message, attachments)
+			})
 		}
 		if ctx.Err() != nil {
 			r.logger.Warning(" * Shutdown deadline reached; unfinished work was abandoned")
