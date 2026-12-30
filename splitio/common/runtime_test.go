@@ -239,7 +239,8 @@ func TestRuntimeShutdownSlackCannotStarveDrain(t *testing.T) {
 
 	require.Less(t, time.Since(started), 5*time.Second, "a hung webhook is bounded by its own limit")
 	require.NoError(t, drainErr)
-	require.Equal(t, int32(1), posts.Load())
+	// The post may still be on its way when the Slack wait ends.
+	require.Eventually(t, func() bool { return posts.Load() == 1 }, 5*time.Second, time.Millisecond)
 	require.Equal(t, int32(1), manager.stops.Load())
 	require.Equal(t, int32(1), app.stops.Load())
 	require.Equal(t, int32(1), servicesMonitor.stops.Load())

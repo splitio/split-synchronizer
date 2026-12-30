@@ -326,8 +326,15 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 func (c *cellRuntime) restoreSnapshot(ctx context.Context, snapshotPath string) error {
 	select {
 	case c.restoreSlot <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	default:
+		if c.onRestoreQueued != nil {
+			c.onRestoreQueued()
+		}
+		select {
+		case c.restoreSlot <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	defer func() { <-c.restoreSlot }()
 	snap, err := snapshot.DecodeFromFile(snapshotPath)

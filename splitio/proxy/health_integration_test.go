@@ -74,6 +74,14 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 		}
 	})
 
+	queued := make(chan struct{}, 1)
+	cell.onRestoreQueued = func() {
+		select {
+		case queued <- struct{}{}:
+		default:
+		}
+	}
+
 	await := func(done <-chan error) error {
 		select {
 		case err := <-done:
@@ -95,7 +103,10 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 	cancelledDone := make(chan error, 1)
 	go func() { cancelledDone <- cell.restoreSnapshot(cancelled, secondPath) }()
 	cancelledErr := await(cancelledDone)
-	slotsHeld := len(cell.restoreSlot) // checked without timing: the active restore owns the only slot
+	select {
+	case <-queued: // left by the cancelled restore, so the next signal is the second one's
+	default:
+	}
 
 	opensBeforeSecond := payloadOpens.Load()
 	secondDone := make(chan error, 1)
@@ -109,7 +120,9 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 		earlyReason = "second restore returned while the first was active"
 	case <-secondCommit:
 		earlyReason = "second restore entered commit while the first was active"
-	case <-time.After(50 * time.Millisecond):
+	case <-queued:
+	case <-time.After(2 * time.Second):
+		earlyReason = "second restore never queued behind the first"
 	}
 	opensDuringSecond := payloadOpens.Load()
 	close(releaseFirst)
@@ -119,7 +132,6 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 	}
 
 	require.ErrorIs(t, cancelledErr, context.Canceled, "a queued restore gives up when its context ends")
-	require.Equal(t, 1, slotsHeld)
 	require.Empty(t, earlyReason)
 	require.NoError(t, firstErr)
 	require.NoError(t, secondErr)

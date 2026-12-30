@@ -19,7 +19,8 @@ func (s *API) Shutdown(ctx context.Context) error {
 }
 
 // Shutdown stops every cell worker and then closes all cell generations in parallel. The caller's deadline bounds
-// only the wait: the cleanup carries on after it, and no store is closed while a worker is still running.
+// only the wait: the cleanup carries on after it, and no store is closed while a worker is still running. That
+// cleanup is best effort, because a process that exits after the deadline cuts it short.
 func (r *MultiEnvironmentRuntime) Shutdown(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -49,6 +50,9 @@ func (r *MultiEnvironmentRuntime) Shutdown(ctx context.Context) error {
 		select {
 		case <-done: // a completed result does not depend on the caller's context
 		default:
+			if r.logger != nil {
+				r.logger.Warning("cell shutdown deadline reached; cell cleanup is still running and may not finish")
+			}
 			return ctx.Err()
 		}
 	}

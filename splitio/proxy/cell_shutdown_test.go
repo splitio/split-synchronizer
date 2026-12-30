@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -443,8 +444,11 @@ func TestExpiredShutdownStillClosesCells(t *testing.T) {
 
 	t.Run("stores close only after workers, and Close waits for that", func(t *testing.T) {
 		runtime, closed := start(t)
+		var logs bytes.Buffer
+		runtime.logger = logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelInfo, WarningWriter: &logs})
 		runtime.workers.Add(1)
 		require.ErrorIs(t, runtime.Shutdown(expired), context.Canceled)
+		require.Contains(t, logs.String(), "cell cleanup is still running")
 		closeResult := make(chan error, 1)
 		go func() { closeResult <- runtime.Close() }()
 		select {
@@ -460,6 +464,7 @@ func TestExpiredShutdownStillClosesCells(t *testing.T) {
 				t.Errorf("Close returned the expired caller's error: %v", err)
 			}
 		case <-time.After(time.Second):
+			t.Error("Close did not return after the worker finished")
 		}
 		require.Eventually(t, func() bool { return int(closed.Load()) == len(runtime.order) }, time.Second, time.Millisecond)
 	})
