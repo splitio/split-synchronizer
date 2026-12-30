@@ -7,7 +7,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
-	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -31,6 +31,7 @@ type cellRefreshCoordinator struct {
 	mutex    sync.Mutex
 	running  bool
 	runAgain bool
+	done     chan struct{}
 }
 
 func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Context) error) error {
@@ -44,9 +45,13 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 	if c.running {
 		c.runAgain = true
 		c.mutex.Unlock()
-		return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errCellRefreshCoalesced
 	}
 	c.running = true
+	c.done = make(chan struct{})
 	c.mutex.Unlock()
 
 	for {
@@ -55,6 +60,8 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 		if ctx.Err() != nil || !c.runAgain {
 			c.running = false
 			c.runAgain = false
+			close(c.done)
+			c.done = nil
 			c.mutex.Unlock()
 			if err != nil {
 				return err
@@ -69,8 +76,55 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 // cellManifestSchema is the generation manifest schema written by this runtime.
 const cellManifestSchema = 1
 
-// errCellRefreshUnchanged reports a candidate identical to the durable generation, which is success without publishing.
-var errCellRefreshUnchanged = errors.New("cell refresh produced no change")
+// errCellRefreshCoalesced reports a worker tick folded into an active flight without observing its result.
+var errCellRefreshCoalesced = errors.New("cell refresh coalesced")
+
+// doImport runs one non-coalescible import and preserves one requested follow-up refresh.
+func (c *cellRefreshCoordinator) doImport(ctx context.Context, importFlight, refreshFlight func(context.Context) error) error {
+	if ctx == nil {
+		return errors.New("cell import requires a context")
+	}
+	if importFlight == nil || refreshFlight == nil {
+		return errors.New("cell import requires delegates")
+	}
+	for {
+		c.mutex.Lock()
+		if !c.running {
+			c.running = true
+			c.done = make(chan struct{})
+			c.mutex.Unlock()
+			break
+		}
+		done := c.done
+		c.mutex.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	result := importFlight(ctx)
+	for {
+		c.mutex.Lock()
+		if ctx.Err() != nil || !c.runAgain {
+			c.running = false
+			c.runAgain = false
+			close(c.done)
+			c.done = nil
+			c.mutex.Unlock()
+			if result != nil {
+				return result
+			}
+			return ctx.Err()
+		}
+		c.runAgain = false
+		c.mutex.Unlock()
+		if err := refreshFlight(ctx); result == nil {
+			result = err
+		}
+	}
+}
 
 // cellRefreshError names the failed stage and keeps the cause for classification only, so a diagnostic never carries
 // URLs, paths, credentials or payloads from the underlying error.
@@ -140,9 +194,18 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 		return c.refreshFailure("durable state", err)
 	}
 	servingNumber, serving := c.servingGenerationNumber()
-	if state.present && (!serving || uint64(servingNumber) < state.manifest.Generation) {
-		if err := c.restoreDurable(ctx, state.manifest); err != nil {
-			return err
+	if state.present {
+		servingBehind := !serving
+		if serving {
+			if servingNumber < 0 {
+				return c.refreshFailure("serving generation", errors.New("generation must not be negative"))
+			}
+			servingBehind = uint64(servingNumber) < state.manifest.Generation //nolint:gosec // checked non-negative above
+		}
+		if servingBehind {
+			if err := c.restoreDurable(ctx, state.manifest); err != nil {
+				return err
+			}
 		}
 	}
 	candidate, err := c.generations.TryStartCandidate()
@@ -161,9 +224,6 @@ func (c *cellRuntime) refreshFlight(ctx context.Context) error {
 	spec, err := c.buildAndCommit(ctx, state, observation)
 	if err != nil {
 		candidate.Abort()
-		if errors.Is(err, errCellRefreshUnchanged) {
-			return nil
-		}
 		return err
 	}
 	if err := candidate.Publish(spec); err != nil {
@@ -230,14 +290,10 @@ func (c *cellRuntime) observe(ctx context.Context, state cellDurableState) (*cel
 			return c.upstream.SegmentFetcher.Fetch(name, segmentOptions)
 		})
 		if err != nil {
-			var httpErr *dtos.HTTPError
-			if errors.As(err, &httpErr) && httpErr.Code == http.StatusNotFound {
-				observation.segmentErrors[name] = err
-				observation.segmentSince[name] = since
-				observation.changed = true
-				continue
-			}
-			return nil, err
+			observation.segmentErrors[name] = err
+			observation.segmentSince[name] = since
+			observation.changed = true
+			continue
 		}
 		if err := validateSegmentObservation(name, since, changes); err != nil {
 			return nil, err
@@ -311,7 +367,7 @@ func (c *cellRuntime) buildAndCommit(ctx context.Context, state cellDurableState
 		EnvironmentHash: storage.EnvironmentHash(c.entry.EnvironmentID()),
 		SpecVersion:     c.specVersion,
 		FlagSets:        append([]string(nil), c.flagSets...),
-		Generation:      uint64(state.next),
+		Generation:      uint64(state.next), //nolint:gosec // checked positive above
 		HistoryFloor:    -1,
 		Cursors:         cursors,
 		Complete:        true,
@@ -324,9 +380,6 @@ func (c *cellRuntime) buildAndCommit(ctx context.Context, state cellDurableState
 		if errors.Is(err, storage.ErrCandidatePersistenceStale) {
 			c.pending = &cellPendingCommit{spec: spec, manifest: manifest, persistence: persistence}
 			return GenerationSpec{}, c.refreshFailure("durable commit", err)
-		}
-		if errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
-			return GenerationSpec{}, errors.Join(errCellRefreshUnchanged, persistence.Discard())
 		}
 		return GenerationSpec{}, errors.Join(c.refreshFailure("durable commit", err), persistence.Discard())
 	}
@@ -565,7 +618,10 @@ func (c *cellRuntime) reconcilePending(ctx context.Context) (bool, error) {
 	case state.present && sameCommittedState(state.manifest, pending.manifest):
 		err := c.commit(ctx, pending.persistence, c.entry.BoltPath(), pending.manifest)
 		if err != nil && !errors.Is(err, storage.ErrCandidatePersistenceUnchanged) {
-			if !errors.Is(err, storage.ErrCandidatePersistenceStale) {
+			var pathError *os.PathError
+			retryable := errors.Is(err, storage.ErrCandidatePersistenceStale) ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &pathError)
+			if !retryable {
 				c.health.markRestartRequired()
 			}
 			return true, c.refreshFailure("durable reconcile", err)
@@ -698,8 +754,8 @@ func (s CellSchedule) delay(failures int) time.Duration {
 	return min(base+jitter, s.MaxBackoff)
 }
 
-// Start runs the initial flight of every cell in configuration order, then launches one worker per cell. A failed
-// initial flight is cell-local: it is recorded in the cell health and never stops the siblings or fails Start.
+// Start validates and admits every cell before launching one worker per cell. Initial flights run independently:
+// a failed initial flight is recorded in that cell's health and never stops siblings or fails Start.
 func (r *MultiEnvironmentRuntime) Start(ctx context.Context, schedule CellSchedule) error {
 	if r == nil {
 		return errors.New("multi-environment runtime is not configured")
@@ -723,6 +779,27 @@ func (r *MultiEnvironmentRuntime) Start(ctx context.Context, schedule CellSchedu
 		workerCancel()
 		return err
 	}
+	r.lifecycleMu.Unlock()
+
+	for range r.order {
+		release, err := r.fetchAdmission.Acquire(workerCtx, 1)
+		if err != nil {
+			workerCancel()
+			return err
+		}
+		release()
+	}
+
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	if r.closed || r.started {
+		workerCancel()
+		return errors.New("multi-environment runtime cannot be started")
+	}
+	if err := workerCtx.Err(); err != nil {
+		workerCancel()
+		return err
+	}
 	r.started = true
 	r.workerCancel = workerCancel
 	for _, reference := range r.order {
@@ -730,7 +807,6 @@ func (r *MultiEnvironmentRuntime) Start(ctx context.Context, schedule CellSchedu
 		r.workers.Add(1)
 		go r.cellWorker(workerCtx, r.cells[reference], schedule)
 	}
-	r.lifecycleMu.Unlock()
 	return nil
 }
 
@@ -745,7 +821,7 @@ func (r *MultiEnvironmentRuntime) cellWorker(ctx context.Context, cell *cellRunt
 	failed := false
 	for {
 		err := r.runCellFlight(ctx, cell)
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !errors.Is(err, errCellRefreshCoalesced) {
 			if err != nil {
 				failures++
 				if !failed {
@@ -777,7 +853,11 @@ func (r *MultiEnvironmentRuntime) Trigger(ctx context.Context, reference string)
 	if err != nil {
 		return err
 	}
-	return r.runCellFlight(ctx, cell)
+	err = r.runCellFlight(ctx, cell)
+	if errors.Is(err, errCellRefreshCoalesced) {
+		return nil
+	}
+	return err
 }
 
 func mergeCellContexts(runtimeCtx, callerCtx context.Context) (context.Context, context.CancelFunc) {
@@ -790,8 +870,14 @@ func mergeCellContexts(runtimeCtx, callerCtx context.Context) (context.Context, 
 }
 
 func (r *MultiEnvironmentRuntime) runCellFlight(ctx context.Context, cell *cellRuntime) error {
+	return r.runCellOperation(ctx, cell, func(flightCtx context.Context) error {
+		return cell.coordinator.do(flightCtx, cell.runFlight)
+	})
+}
+
+func (r *MultiEnvironmentRuntime) runCellOperation(ctx context.Context, cell *cellRuntime, operation func(context.Context) error) error {
 	if ctx == nil {
-		return errors.New("cell refresh requires a context")
+		return errors.New("cell operation requires a context")
 	}
 	flightCtx, cancel := mergeCellContexts(r.ctx, ctx)
 	r.lifecycleMu.Lock()
@@ -810,5 +896,5 @@ func (r *MultiEnvironmentRuntime) runCellFlight(ctx context.Context, cell *cellR
 		r.lifecycleMu.Unlock()
 		r.workers.Done()
 	}()
-	return cell.coordinator.do(flightCtx, cell.runFlight)
+	return operation(flightCtx)
 }

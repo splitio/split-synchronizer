@@ -366,6 +366,36 @@ func (c *cellRuntime) cloneSnapshotPayload(payload []byte) (*persistent.BoltDBWr
 // publishImport commits the imported candidate as manifest plus one and publishes it.
 func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWrapper, cell *snapshot.CellSnapshotMetadata) (err error) {
 	defer func() { c.health.record(err, c.now()) }()
+	if c.owner == nil {
+		return errors.Join(c.refreshFailure("import registration", errors.New("cell import requires an owning runtime")), db.Discard())
+	}
+	started := false
+	err = c.owner.runCellOperation(ctx, c, func(flightCtx context.Context) error {
+		return c.coordinator.doImport(flightCtx, func(importCtx context.Context) error {
+			return c.fetchAdmission.RunSerial(importCtx, &c.flight, 1, c.maxFlight, func(serialCtx context.Context) error {
+				started = true
+				return c.publishImportFlight(serialCtx, db, cell)
+			})
+		}, c.runFlight)
+	})
+	if !started {
+		err = errors.Join(err, db.Discard())
+	}
+	return err
+}
+
+func (c *cellRuntime) publishImportFlight(ctx context.Context, db *persistent.BoltDBWrapper, cell *snapshot.CellSnapshotMetadata) (err error) {
+	if err := ctx.Err(); err != nil {
+		return errors.Join(c.refreshFailure("import", err), db.Discard())
+	}
+	if c.health.restartRequired() {
+		return errors.Join(c.refreshFailure("restart required", errCellRestartRequired), db.Discard())
+	}
+	if c.pending != nil {
+		if done, err := c.reconcilePending(ctx); done {
+			return errors.Join(err, db.Discard())
+		}
+	}
 	state, err := c.readDurable()
 	if err != nil {
 		return errors.Join(c.refreshFailure("durable state", err), db.Discard())
@@ -390,7 +420,7 @@ func (c *cellRuntime) publishImport(ctx context.Context, db *persistent.BoltDBWr
 		EnvironmentHash: storage.EnvironmentHash(c.entry.EnvironmentID()),
 		SpecVersion:     c.specVersion,
 		FlagSets:        append([]string(nil), c.flagSets...),
-		Generation:      uint64(state.next),
+		Generation:      uint64(state.next), //nolint:gosec // checked positive above
 		HistoryFloor:    cell.HistoryFloor,
 		Cursors:         cursors,
 		Complete:        true,

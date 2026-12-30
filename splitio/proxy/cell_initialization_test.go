@@ -83,7 +83,7 @@ func TestCellDependencyWiringMasksCredentialsAndPreventsFallback(t *testing.T) {
 	}
 	t.Cleanup(func() { newBoltWrapper = previousBoltWrapper })
 
-	runtimes, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell)
+	runtimes, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
 	if runtimes == nil {
 		t.Fatalf("real constructor returned nil runtime: %+v", statuses)
 	}
@@ -181,7 +181,7 @@ func TestCellDependencyWiringMasksCredentialsAndPreventsFallback(t *testing.T) {
 	}
 	delete(missingAdvanced, "cell-b")
 	boltCountBeforeMissing := len(boltPaths)
-	if failed, failureStatuses := NewMultiEnvironmentRuntime(context.Background(), cfg, missingAdvanced); failed != nil || len(failureStatuses) == 0 {
+	if failed, failureStatuses := NewMultiEnvironmentRuntime(context.Background(), cfg, missingAdvanced, nil); failed != nil || len(failureStatuses) == 0 {
 		t.Fatalf("missing exact cell dependencies = %#v, %+v; want atomic rejection", failed, failureStatuses)
 	}
 	if len(boltPaths) != boltCountBeforeMissing {
@@ -196,7 +196,7 @@ func TestCellDependencyWiringMasksCredentialsAndPreventsFallback(t *testing.T) {
 	errorAdvanced := advancedConfigByCell(errorCfg)
 	failurePath = secretPath
 	failureErr = fmt.Errorf("path=%s upstream=%s credential=%s url=%s raw=%s", secretPath, "t58-error-secret-upstream-b", "t58-error-secret-sdk-credential", sdkURLA, rawPayload)
-	failed, failureStatuses := NewMultiEnvironmentRuntime(context.Background(), errorCfg, errorAdvanced)
+	failed, failureStatuses := NewMultiEnvironmentRuntime(context.Background(), errorCfg, errorAdvanced, nil)
 	if failed != nil || len(failureStatuses) == 0 {
 		t.Fatalf("second-cell construction failure = %#v, %+v; want nil runtime and masked statuses", failed, failureStatuses)
 	}
@@ -245,7 +245,7 @@ func testCellUpstreamRequestLogMasking(t *testing.T) {
 	}
 	originalStdout := os.Stdout
 	os.Stdout = logOutput
-	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell)
+	runtime, statuses := NewMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
 	os.Stdout = originalStdout
 	t.Cleanup(func() {
 		os.Stdout = originalStdout

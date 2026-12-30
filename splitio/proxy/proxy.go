@@ -421,9 +421,8 @@ func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationP
 		return nil, errors.Join(err, pinned.Release())
 	}
 	return &cellGenerationPin{
-		pin:         pinned,
-		generations: s.generations,
-		snapshot:    snapshot,
+		pin:      pinned,
+		snapshot: snapshot,
 		identity: caching.GenerationIdentity{
 			Cell: snapshot.Identity.CellReference, Generation: uint64(snapshot.Identity.Number), Revision: 1, Spec: snapshot.FlagSpecVersion,
 		},
@@ -434,7 +433,6 @@ func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationP
 
 type cellGenerationPin struct {
 	pin          *GenerationPin
-	generations  *GenerationSet
 	snapshot     GenerationSnapshot
 	identity     caching.GenerationIdentity
 	cursors      caching.CursorBounds
@@ -447,18 +445,6 @@ func (p *cellGenerationPin) Responses() *caching.ResponseMap      { return p.pin
 func (p *cellGenerationPin) Release() error                       { return p.pin.Release() }
 func (p *cellGenerationPin) SDKDependencies() controllers.SDKDependencies {
 	return p.dependencies
-}
-func (p *cellGenerationPin) GenerationCurrent() bool {
-	current, err := p.generations.Pin()
-	if err != nil {
-		return false
-	}
-	snapshot, snapshotErr := current.Snapshot()
-	releaseErr := current.Release()
-	if snapshotErr != nil || releaseErr != nil {
-		return false
-	}
-	return snapshot.Identity == p.snapshot.Identity && snapshot.FlagSpecVersion == p.snapshot.FlagSpecVersion
 }
 
 func resolveCellCredentials(resolver *middleware.RequestResolver) gin.HandlerFunc {

@@ -13,6 +13,7 @@ import (
 
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/util"
 
 	"github.com/splitio/go-split-commons/v10/conf"
@@ -47,6 +48,7 @@ type cellGenerationSource struct {
 
 type cellRuntime struct {
 	coordinator    cellRefreshCoordinator
+	owner          *MultiEnvironmentRuntime
 	entry          *CellEntry
 	advanced       conf.AdvancedConfig
 	upstream       *api.SplitAPI
@@ -73,6 +75,7 @@ type MultiEnvironmentRuntime struct {
 	registry       *CellRegistry
 	credentials    *middleware.CredentialRegistry
 	fetchAdmission *FetchAdmission
+	metrics        *CellMetrics
 	cells          map[string]*cellRuntime
 	order          []string
 	ctx            context.Context
@@ -93,14 +96,10 @@ func NewMultiEnvironmentRuntime(
 	ctx context.Context,
 	cfg *pconf.Main,
 	advancedByCell map[string]conf.AdvancedConfig,
-	loggerOptions ...*logging.LoggerOptions,
+	loggerOptions *logging.LoggerOptions,
 ) (*MultiEnvironmentRuntime, []CellInitializationStatus) {
 	statuses := initialCellStatuses(cfg)
-	var options *logging.LoggerOptions
-	if len(loggerOptions) > 0 {
-		options = loggerOptions[0]
-	}
-	runtime, reference, err := newMultiEnvironmentRuntime(ctx, cfg, advancedByCell, options)
+	runtime, reference, err := newMultiEnvironmentRuntime(ctx, cfg, advancedByCell, loggerOptions)
 	if err == nil {
 		return runtime, statuses
 	}
@@ -180,11 +179,16 @@ func newMultiEnvironmentRuntime(
 	if !ok {
 		return nil, "", errors.New("multi-environment runtime requires fetch admission with serial flights")
 	}
+	metrics, err := NewCellMetrics(storage.NewProxyTelemetryFacade(), CellMetricsConfig{MaxCells: len(cells), MaxStatusCodes: 4})
+	if err != nil {
+		return nil, "", err
+	}
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	runtime := &MultiEnvironmentRuntime{
 		registry:       registry,
 		credentials:    credentials,
 		fetchAdmission: fetchAdmission,
+		metrics:        metrics,
 		cells:          make(map[string]*cellRuntime, len(cells)),
 		order:          make([]string, 0, len(cells)),
 		ctx:            runtimeCtx,
@@ -221,6 +225,7 @@ func newMultiEnvironmentRuntime(
 		advanced.FlagSetsFilter = append([]string(nil), advanced.FlagSetsFilter...)
 		cell := &cellRuntime{
 			entry:          entry,
+			owner:          runtime,
 			advanced:       advanced,
 			generations:    NewGenerationSet(),
 			credentials:    credentials,
@@ -308,15 +313,13 @@ func (r *MultiEnvironmentRuntime) Close() error {
 		return nil
 	}
 	r.closed = true
-	cancel := r.cancel
-	workerCancel := r.workerCancel
+	if r.workerCancel != nil {
+		r.workerCancel()
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
 	r.lifecycleMu.Unlock()
-	if workerCancel != nil {
-		workerCancel()
-	}
-	if cancel != nil {
-		cancel()
-	}
 	r.workers.Wait()
 
 	var errs []error

@@ -111,11 +111,12 @@ func startMultiEnvironmentRuntime(
 	cfg *pconf.Main,
 	advancedByCell map[string]conf.AdvancedConfig,
 	listener impressionlistener.ImpressionBulkListener,
+	loggerOptions *logging.LoggerOptions,
 ) (*MultiEnvironmentRuntime, error) {
 	if err := impressionlistener.StartMultiEnvironmentListener(listener); err != nil {
 		return nil, common.NewInitError(err, common.ExitInvalidConfiguration)
 	}
-	runtime, statuses := NewMultiEnvironmentRuntime(ctx, cfg, advancedByCell)
+	runtime, statuses := NewMultiEnvironmentRuntime(ctx, cfg, advancedByCell, loggerOptions)
 	if runtime == nil {
 		message := "multi-environment runtime initialization failed"
 		for _, status := range statuses {

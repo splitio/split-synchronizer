@@ -4245,7 +4245,7 @@ func TestMultiEnvironmentImpressionListenerRefusedAtStartup(t *testing.T) {
 
 	t.Run("a configured listener is refused before callbacks or workers", func(t *testing.T) {
 		listener := &recordingImpressionListener{}
-		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, listener)
+		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, listener, nil)
 		require.Nil(t, runtime, "no runtime and no cell worker may exist after the refusal")
 		var initErr *common.InitializationError
 		require.ErrorAs(t, err, &initErr)
@@ -4256,7 +4256,7 @@ func TestMultiEnvironmentImpressionListenerRefusedAtStartup(t *testing.T) {
 	})
 
 	t.Run("no listener starts the runtime", func(t *testing.T) {
-		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil)
+		runtime, err := startMultiEnvironmentRuntime(context.Background(), cfg, advancedByCell, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, runtime)
 		require.NoError(t, runtime.Close())

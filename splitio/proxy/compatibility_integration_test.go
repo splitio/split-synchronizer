@@ -91,7 +91,6 @@ func TestRestoreCallsValidateCellIdentityBeforeServing(t *testing.T) {
 			require.Equal(t, servingBefore.Identity, servingGeneration(t, runtime, "cell-a").Identity)
 			durableAfter, err := durableManifest(t, runtime, "cell-a")
 			require.NoError(t, err)
-			durableBefore.Generation = durableAfter.Generation
 			require.Equal(t, durableBefore, durableAfter, "durable state is untouched")
 			payloads, err := filepath.Glob(filepath.Join(tmp, "split.proxy.*.data"))
 			require.NoError(t, err)

@@ -15,10 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func (p *mountedGenerationPin) GenerationCurrent() bool {
-	return p.identity == p.runtime.identity
-}
-
 func TestInFlightG1CannotReinsertAfterG2Publishes(t *testing.T) {
 	t.Run("generation private maps", func(t *testing.T) {
 		testLateGenerationCacheIsolation(t, false)
