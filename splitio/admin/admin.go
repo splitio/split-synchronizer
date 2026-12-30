@@ -47,6 +47,8 @@ type Options struct {
 	SnapshotFlagSpec string
 	// FlagSetsFilter is the flag sets filter the proxy runs with, used to compute snapshot content ids.
 	FlagSetsFilter []string
+	// SnapshotExportGuard refuses export while any restore cap is active. Nil allows export.
+	SnapshotExportGuard controllers.SnapshotExportGuard
 }
 
 type AdminServer struct {
@@ -129,7 +131,7 @@ func NewServer(options *Options) (*AdminServer, error) {
 		if snapshotFlagSpec == "" {
 			snapshotFlagSpec = options.FlagSpecVersion
 		}
-		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter)
+		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter, options.SnapshotExportGuard)
 		snapshotController.Register(admin)
 	}
 

@@ -28,6 +28,28 @@ func (t *tillCaps) lift() {
 	t.mtx.Unlock()
 }
 
+// active reports whether any ceiling is installed.
+func (t *tillCaps) active() bool {
+	t.mtx.RLock()
+	defer t.mtx.RUnlock()
+	return len(t.caps) > 0
+}
+
+// RestoreCapActive reports whether a restore cap is active for flags.
+func (p *ProxySplitStorageImpl) RestoreCapActive() bool {
+	return p.tillCap.active()
+}
+
+// RestoreCapActive reports whether a restore cap is active for rule-based segments.
+func (p *ProxyRuleBasedSegmentsStorageImpl) RestoreCapActive() bool {
+	return p.tillCap.active()
+}
+
+// RestoreCapActive reports whether any restore cap is active for regular segments.
+func (s *ProxySegmentStorageImpl) RestoreCapActive() bool {
+	return s.tillCap.active()
+}
+
 // apply returns till limited to the ceiling for key, and never below since. It returns till unchanged when key has no
 // ceiling.
 func (t *tillCaps) apply(key string, till, since int64) int64 {

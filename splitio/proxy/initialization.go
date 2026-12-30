@@ -34,6 +34,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/splitio/go-split-commons/v10/service/api"
+	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	inmemory "github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-split-commons/v10/synchronizer"
 	"github.com/splitio/go-split-commons/v10/tasks"
@@ -59,6 +60,10 @@ func redisClusterRequested(cfg *pconf.Main) bool {
 	return conn.ClusterMode && !conn.SentinelReplication
 }
 
+func flagSpecSupported(version string) bool {
+	return version == "" || specs.Match(version) != nil
+}
+
 func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if cfg.Storage.Redis.Enabled && redisClusterRequested(cfg) {
 		return common.NewInitError(errors.New("redis state does not support Redis Cluster in this version; use a standalone or Sentinel Redis (clear the redis cluster nodes setting)"), common.ExitInvalidConfiguration)
@@ -74,6 +79,10 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	if cfg.Offline {
 		return startOffline(logger, cfg)
+	}
+
+	if !flagSpecSupported(cfg.FlagSpecVersion) {
+		return common.NewInitError(fmt.Errorf("unsupported flagSpecVersion %q", cfg.FlagSpecVersion), common.ExitInvalidConfiguration)
 	}
 
 	clientKey, err := util.GetClientKey(cfg.Apikey)
@@ -246,6 +255,14 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 	if err := applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage); err != nil {
 		return err
+	}
+	if cfg.Storage.Persistent.Filename != "" {
+		dbInstance.SetLogger(logger)
+		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
+			peek.keep = false
+			discardBootDB()
+			return common.NewInitError(fmt.Errorf("moving boot database to configured persistent file %q: %w", cfg.Storage.Persistent.Filename, err), common.ExitErrorDB)
+		}
 	}
 	if afterRestoreHook != nil {
 		afterRestoreHook(splitStorage)
@@ -444,6 +461,8 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSpecVersion:   cfg.FlagSpecVersion,
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
+
+		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -616,6 +635,8 @@ type snapshotPeek struct {
 	err     error // why the snapshot file cannot be opened, nil otherwise
 }
 
+var removeSnapshotFile = os.Remove
+
 // changeNumber writes the payload to a temporary file and returns the snapshot's highest flag change number. A write
 // failure is an init error (exit ErrorDB); a file that cannot be opened is remembered in err and returned.
 func (p *snapshotPeek) changeNumber() (int64, error) {
@@ -638,7 +659,7 @@ func (p *snapshotPeek) remove() {
 	if p.path == "" || p.keep {
 		return
 	}
-	if rerr := os.Remove(p.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+	if rerr := removeSnapshotFile(p.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		p.logger.Warning(fmt.Sprintf("error removing the temporary snapshot file %s: %v", p.path, rerr))
 	}
 	p.path = ""
@@ -882,4 +903,16 @@ func getServicesCountersConfig(advanced conf.AdvancedConfig) []hcServicesCounter
 	streamingConfig := hcServicesCounter.DefaultConfig("Streaming", fmt.Sprintf("%s://%s", streamingURL.Scheme, streamingURL.Host), "/health")
 
 	return append(cfgs, telemetryConfig, authConfig, apiConfig, eventsConfig, streamingConfig)
+}
+
+// onlineSnapshotExportGuard refuses a snapshot export while any restore cap is active. Every cap is installed before
+// the admin server starts, so only lifting can change the answer afterwards.
+func onlineSnapshotExportGuard(
+	splitStorage *storage.ProxySplitStorageImpl,
+	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
+	segmentStorage *storage.ProxySegmentStorageImpl,
+) func() bool {
+	return func() bool {
+		return splitStorage.RestoreCapActive() || ruleBasedStorage.RestoreCapActive() || segmentStorage.RestoreCapActive()
+	}
 }
