@@ -308,3 +308,16 @@ func TestCellAdminAdapterReportsHealthAndScopedSnapshot(t *testing.T) {
 	_, err = runtime.CellSnapshot(cancelled, "cell-a")
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestReleaseAfterFailureReportsReleaseError(t *testing.T) {
+	releaseErr := errors.New("store cleanup broke")
+
+	err := releaseAfterFailure(context.Canceled, func() error { return releaseErr })
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, adminCommon.ErrSnapshotRelease)
+	require.ErrorIs(t, err, releaseErr)
+
+	err = releaseAfterFailure(context.Canceled, func() error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, adminCommon.ErrSnapshotRelease)
+}

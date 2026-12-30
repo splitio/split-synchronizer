@@ -61,6 +61,9 @@ type CellHealthProvider interface {
 // ErrUnknownCell is returned by a CellSnapshotProvider for a cell that does not exist.
 var ErrUnknownCell = errors.New("unknown cell")
 
+// ErrSnapshotRelease marks a CellSnapshotProvider error that also failed to release its generation pin.
+var ErrSnapshotRelease = errors.New("cell snapshot release failed")
+
 // CellSnapshotSource owns one selected-cell snapshot source and its generation pin.
 type CellSnapshotSource struct {
 	Snapshotter commonStorage.Snapshotter

@@ -36,6 +36,14 @@ func (r *MultiEnvironmentRuntime) CellHealth() []adminCommon.CellHealth {
 	return result
 }
 
+// releaseAfterFailure releases a pin that will not reach the caller and marks a release failure in the returned error.
+func releaseAfterFailure(cause error, release func() error) error {
+	if err := release(); err != nil {
+		return errors.Join(cause, fmt.Errorf("%w: %w", adminCommon.ErrSnapshotRelease, err))
+	}
+	return cause
+}
+
 // CellSnapshot pins exactly the requested cell's complete serving generation. The caller owns Release.
 func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference string) (adminCommon.CellSnapshotSource, error) {
 	if ctx == nil {
@@ -57,15 +65,14 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 	}
 	serving, err := pin.Snapshot()
 	if err != nil {
-		return adminCommon.CellSnapshotSource{}, errors.Join(err, pin.Release())
+		return adminCommon.CellSnapshotSource{}, releaseAfterFailure(err, pin.Release)
 	}
 	snapshotter, ok := serving.Stores[cellDatabaseStore].(commonStorage.Snapshotter)
 	if !ok {
-		_ = pin.Release()
-		return adminCommon.CellSnapshotSource{}, fmt.Errorf("cell %q snapshot source is incomplete", reference)
+		return adminCommon.CellSnapshotSource{}, releaseAfterFailure(fmt.Errorf("cell %q snapshot source is incomplete", reference), pin.Release)
 	}
 	if err := ctx.Err(); err != nil {
-		return adminCommon.CellSnapshotSource{}, errors.Join(err, pin.Release())
+		return adminCommon.CellSnapshotSource{}, releaseAfterFailure(err, pin.Release)
 	}
 
 	metadata := &commonSnapshot.CellSnapshotMetadata{

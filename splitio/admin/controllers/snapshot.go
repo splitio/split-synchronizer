@@ -163,6 +163,9 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "unknown cell"})
 		return
 	}
+	if errors.Is(err, adminCommon.ErrSnapshotRelease) {
+		c.logger.Error(fmt.Sprintf("cell %q snapshot release failed", cell))
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error reading data"})

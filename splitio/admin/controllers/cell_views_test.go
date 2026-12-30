@@ -511,6 +511,16 @@ func TestCellSnapshotCleanupAndCancellationDiagnostics(t *testing.T) {
 		})
 	}
 
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error()+" with a release failure logs only the release", func(t *testing.T) {
+			release := fmt.Errorf("%w: %w", adminCommon.ErrSnapshotRelease, errors.New("release secret"))
+			logs := serve(t, adminCommon.CellSnapshotSource{}, errors.Join(cause, release))
+			assert.Contains(t, logs, `cell "cell-a" snapshot release failed`)
+			assert.NotContains(t, logs, "error reading data")
+			assert.NotContains(t, logs, "secret")
+		})
+	}
+
 	t.Run("deferred release failure is logged", func(t *testing.T) {
 		logs := serve(t, adminCommon.CellSnapshotSource{
 			Snapshotter: &cellViewSnapshotter{idErr: errors.New("content secret"), rawErr: errors.New("raw secret")}, Cell: completeCellViewMetadata(),
