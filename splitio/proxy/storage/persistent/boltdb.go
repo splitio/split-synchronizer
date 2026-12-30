@@ -47,6 +47,8 @@ type BoltDBWrapper struct {
 	wrapped *bolt.DB
 	path    string
 	temp    bool // true only for the throwaway file created by BoltInMemoryMode
+	options *bolt.Options
+	logger  logging.LoggerInterface
 	mutex   sync.Mutex
 }
 
@@ -86,9 +88,24 @@ func (e *moveToError) Unwrap() error {
 	return e.err
 }
 
+func proxyOwnershipEvidence(db *bolt.DB) (bool, error) {
+	owned := false
+	err := db.View(func(tx *bolt.Tx) error {
+		for _, name := range []string{splitChangesCollectionName, ruleBasedSegmentsChangesCollectionName, segmentChangesCollectionName} {
+			if tx.Bucket([]byte(name)) != nil {
+				owned = true
+				break
+			}
+		}
+		return nil
+	})
+	return owned, err
+}
+
 // MoveTo atomically replaces path with the current database and reopens it there.
 // It must be called before concurrent use. A zero-length existing file is an empty placeholder, so it is replaced
-// without Bolt validation. Discard closes the moved file without removing it.
+// without Bolt validation. A non-empty Bolt destination must contain a proxy-owned collection bucket.
+// Errors before destination reopen restore a usable source. After reopen, old-source removal failure is nonfatal.
 func (b *BoltDBWrapper) MoveTo(path string) (err error) {
 	defer func() {
 		if err != nil {
@@ -107,18 +124,52 @@ func (b *BoltDBWrapper) MoveTo(path string) (err error) {
 			if openErr != nil {
 				return fmt.Errorf("validating persistent database destination %q: %w; if this file is the proxy's own persistent file, delete it, the contents are rebuilt at start", path, openErr)
 			}
-			if closeErr := existing.Close(); closeErr != nil {
+			owned, ownershipErr := proxyOwnershipEvidence(existing)
+			closeErr := existing.Close()
+			if ownershipErr != nil {
+				if closeErr != nil {
+					ownershipErr = errors.Join(ownershipErr, fmt.Errorf("closing persistent database destination %q after validation: %w", path, closeErr))
+				}
+				return fmt.Errorf("validating persistent database destination %q: %w", path, ownershipErr)
+			}
+			if closeErr != nil {
 				return fmt.Errorf("closing persistent database destination %q after validation: %w", path, closeErr)
+			}
+			if !owned {
+				return fmt.Errorf("persistent database destination %q has no proxy ownership evidence; refusing replacement", path)
 			}
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return fmt.Errorf("checking persistent database destination %q: %w", path, err)
 	}
 
+	sourcePath := b.path
+	sourceTemp := b.temp
+	sourceOptions := b.options
+	destinationPublished := false
+	defer func() {
+		if err == nil || destinationPublished {
+			return
+		}
+		options := bolt.Options{Timeout: persistentDBOpenTimeout}
+		if sourceOptions != nil {
+			options = *sourceOptions
+			options.Timeout = persistentDBOpenTimeout
+		}
+		source, reopenErr := bolt.Open(sourcePath, 0o600, &options)
+		if reopenErr != nil {
+			err = errors.Join(err, fmt.Errorf("reopening boot source database %q after failed move: %w", sourcePath, reopenErr))
+			return
+		}
+		b.wrapped = source
+		b.path = sourcePath
+		b.temp = sourceTemp
+		b.options = &options
+	}()
+
 	if err := b.wrapped.Close(); err != nil {
 		return fmt.Errorf("closing temporary boot database: %w", err)
 	}
-	sourcePath := b.path
 	tmpPath, err := copyBoltFile(sourcePath, path)
 	if err != nil {
 		return err
@@ -131,17 +182,19 @@ func (b *BoltDBWrapper) MoveTo(path string) (err error) {
 		return fmt.Errorf("replacing persistent database destination %q: %w", path, err)
 	}
 
-	reopened, err := bolt.Open(path, 0o600, &bolt.Options{NoSync: true, Timeout: persistentDBOpenTimeout})
+	destinationOptions := &bolt.Options{Timeout: persistentDBOpenTimeout}
+	reopened, err := bolt.Open(path, 0o600, destinationOptions)
 	if err != nil {
 		return fmt.Errorf("reopening persistent database %q: %w", path, err)
-	}
-	if err := os.Remove(sourcePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		closeErr := reopened.Close()
-		return errors.Join(fmt.Errorf("removing temporary boot database %q: %w", sourcePath, err), closeErr)
 	}
 	b.wrapped = reopened
 	b.path = path
 	b.temp = false
+	b.options = destinationOptions
+	destinationPublished = true
+	if err := os.Remove(sourcePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		b.logger.Warning(fmt.Sprintf("error removing temporary boot database %q after publishing %q: %v", sourcePath, path, err))
+	}
 	return nil
 }
 
@@ -502,7 +555,7 @@ func NewBoltWrapper(path string, options *bolt.Options) (*BoltDBWrapper, error) 
 	}
 
 	var err error
-	wrapper := &BoltDBWrapper{path: dbpath, temp: path == BoltInMemoryMode}
+	wrapper := &BoltDBWrapper{path: dbpath, temp: path == BoltInMemoryMode, options: options, logger: logging.NewLogger(nil)}
 	wrapper.wrapped, err = bolt.Open(dbpath, 0644, options)
 	if err != nil {
 		if wrapper.temp {

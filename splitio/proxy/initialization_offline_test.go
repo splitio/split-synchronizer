@@ -257,6 +257,126 @@ func TestStartOfflineTempFailureUsesDBInitError(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(err.Error(), "error writing temporary snapshot file:"))
 }
 
+func writeOfflinePersistentSnapshot(t *testing.T, flagSpec string) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "payload.db")
+	db, err := persistent.NewBoltWrapper(dbPath, nil)
+	require.NoError(t, err)
+	persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).Update([]dtos.SplitDTO{startTestFlag("snapFlag", 5)}, nil, 5)
+	require.NoError(t, db.Discard())
+	payload, err := os.ReadFile(dbPath)
+	require.NoError(t, err)
+	return writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Hash:            "unused-offline-hash",
+		Checksum:        snapshot.PayloadChecksum(payload),
+		FlagSpecVersion: flagSpec,
+	}, payload)
+}
+
+func runOfflinePersistentStartChild(t *testing.T, cfg *pconf.Main) {
+	t.Helper()
+	t.Setenv("TMPDIR", os.Getenv(persistentStartTempEnv))
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	bootReportWaitAdmin(t, fmt.Sprintf("http://127.0.0.1:%d", cfg.Admin.Port))
+	select {
+	case err := <-done:
+		t.Fatalf("offline Start returned after readiness: %v\nlogs:\n%s", err, logger.dump())
+	default:
+	}
+}
+
+func TestStartOfflineSnapshotBootMovesToConfiguredFile(t *testing.T) {
+	destination := persistentStartDestination(t)
+	snapshotPath := os.Getenv(persistentStartSnapEnv)
+	var before []byte
+	if snapshotPath == "" {
+		snapshotPath = writeOfflinePersistentSnapshot(t, "1.2")
+		t.Setenv(persistentStartSnapEnv, snapshotPath)
+		raw, err := os.ReadFile(snapshotPath)
+		require.NoError(t, err)
+		before = raw
+	}
+	if !isolatedStartTest(t) {
+		require.FileExists(t, destination)
+		requirePersistentStartFlags(t, destination, "snapFlag")
+		left, err := filepath.Glob(filepath.Join(os.Getenv(persistentStartTempEnv), "split.proxy.*.data"))
+		require.NoError(t, err)
+		assert.Empty(t, left, "temporary snapshot payloads left behind")
+		after, err := os.ReadFile(snapshotPath)
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "snapshot input bytes changed")
+		return
+	}
+	cfg := startTestConfig(t, closedCloudURL(t), "")
+	cfg.Offline = true
+	cfg.Apikey = ""
+	cfg.Storage.Redis.Enabled = false
+	cfg.Initialization.Snapshot = snapshotPath
+	cfg.Storage.Persistent.Filename = destination
+	runOfflinePersistentStartChild(t, cfg)
+}
+
+func TestStartOfflineRedisBootMovesToConfiguredFile(t *testing.T) {
+	startRequireRedis(t)
+	destination := persistentStartDestination(t)
+	if !isolatedStartTest(t) {
+		require.FileExists(t, destination)
+		requirePersistentStartFlags(t, destination, "startFlag")
+		requirePersistentStartTempGone(t)
+		return
+	}
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
+	startSeedRedisFlags(t, cfg)
+	cfg.Offline = true
+	cfg.Apikey = ""
+	cfg.Initialization.Snapshot = filepath.Join(t.TempDir(), "absent.snapshot")
+	cfg.Storage.Redis.OfflineFingerprint = fingerprint
+	cfg.Storage.Persistent.Filename = destination
+	runOfflinePersistentStartChild(t, cfg)
+}
+
+func TestStartOfflinePersistentMoveFailureUsesDBExit(t *testing.T) {
+	for _, source := range []string{"snapshot", "redis"} {
+		t.Run(source, func(t *testing.T) {
+			if source == "redis" {
+				startRequireRedis(t)
+			}
+			destination := filepath.Join(t.TempDir(), "proxy.db")
+			foreign := []byte("foreign non-empty database")
+			require.NoError(t, os.WriteFile(destination, foreign, 0o600))
+			t.Setenv("TMPDIR", t.TempDir())
+
+			cfg := startTestConfig(t, closedCloudURL(t), "")
+			if source == "snapshot" {
+				cfg.Storage.Redis.Enabled = false
+				cfg.Initialization.Snapshot = writeOfflinePersistentSnapshot(t, cfg.FlagSpecVersion)
+			} else {
+				cfg.Storage.Redis.Connection.Prefix = startTestPrefix(t)
+				fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
+				startSeedRedisFlags(t, cfg)
+				cfg.Initialization.Snapshot = filepath.Join(t.TempDir(), "absent.snapshot")
+				cfg.Storage.Redis.OfflineFingerprint = fingerprint
+			}
+			cfg.Offline = true
+			cfg.Apikey = ""
+			cfg.Storage.Persistent.Filename = destination
+			overridesPath := filepath.Join(t.TempDir(), "overrides.json")
+			require.NoError(t, os.WriteFile(overridesPath, []byte("{"), 0o600))
+			cfg.Initialization.OverridesFile = overridesPath
+			logger := &startTestLogger{}
+
+			assertStartExit(t, start(logger, cfg), common.ExitErrorDB, logger)
+			after, err := os.ReadFile(destination)
+			require.NoError(t, err)
+			assert.Equal(t, foreign, after, "foreign destination bytes changed")
+		})
+	}
+}
+
 func TestOfflineRedisBootReadOnly(t *testing.T) {
 	logger := logging.NewLogger(nil)
 

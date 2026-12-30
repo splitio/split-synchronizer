@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -303,17 +304,61 @@ func TestStartReusesPathWithoutStaleData(t *testing.T) {
 	runPersistentStartChild(t, cfg)
 }
 
-func TestStartEmptyFilenameKeepsThrowaway(t *testing.T) {
+func TestStartEmptyFilenameCreatesAndRemovesThrowaway(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-	cfg := startTestConfig(t, closedCloudURL(t), "")
+	requestStarted := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(releaseRequest) })
+	var requestOnce sync.Once
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.HasSuffix(r.URL.Path, "/splitChanges") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		requestOnce.Do(func() { close(requestStarted) })
+		select {
+		case <-releaseRequest:
+		case <-r.Context().Done():
+			return
+		}
+		http.Error(w, "injected first-sync failure", http.StatusInternalServerError)
+	}))
+	t.Cleanup(func() {
+		releaseOnce()
+		cloud.Close()
+	})
+	cfg := startTestConfig(t, cloud.URL, "")
 	cfg.Storage.Redis.Enabled = false
 	cfg.Storage.Persistent.Filename = ""
 	logger := &startTestLogger{}
-	assertStartExit(t, start(logger, cfg), common.ExitTaskInitialization, logger)
+	done := startInBackground(logger, cfg)
+
+	select {
+	case <-requestStarted:
+	case err := <-done:
+		t.Fatalf("start returned before the first sync request: %v\nlogs:\n%s", err, logger.dump())
+	case <-time.After(10 * time.Second):
+		t.Fatal("start did not reach the first sync request")
+	}
+	created, err := filepath.Glob(filepath.Join(tmp, "splitio_*.db"))
+	releaseOnce()
+	if err != nil {
+		t.Fatalf("glob throwaway databases during start: %v", err)
+	}
+	select {
+	case err := <-done:
+		assertStartExit(t, err, common.ExitTaskInitialization, logger)
+	case <-time.After(10 * time.Second):
+		t.Fatal("start did not return after the first sync failure")
+	}
+	if len(created) != 1 {
+		t.Errorf("throwaway databases observed during start = %d, want 1: %v", len(created), created)
+	}
 	left, err := filepath.Glob(filepath.Join(tmp, "splitio_*.db"))
 	if err != nil {
-		t.Fatalf("glob throwaway databases: %v", err)
+		t.Fatalf("glob throwaway databases after start: %v", err)
 	}
 	if len(left) != 0 {
 		t.Errorf("throwaway databases left behind: %v", left)

@@ -21,6 +21,8 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+var _ func(logging.LoggerInterface, storage.Snapshotter, string, string, []string, SnapshotExportGuard, ...SnapshotExportGuard) *SnapshotController = NewSnapshotController
+
 func TestDownloadProxySnapshot(t *testing.T) {
 	// Read DB snapshot for test
 	path := "../../../test/snapshot/proxy.snapshot"
@@ -34,7 +36,7 @@ func TestDownloadProxySnapshot(t *testing.T) {
 	dbInstance, err := persistent.NewBoltWrapper(tmpDataFile, nil)
 	assert.Nil(t, err)
 
-	ctrl := NewSnapshotController(logging.NewLogger(nil), dbInstance, "123456", "1.3", nil)
+	ctrl := NewSnapshotController(logging.NewLogger(nil), dbInstance, "123456", "1.3", nil, nil)
 
 	resp := httptest.NewRecorder()
 	ctx, router := gin.CreateTestContext(resp)
@@ -73,7 +75,7 @@ func TestDownloadProxySnapshotContentIDHeader(t *testing.T) {
 	dbInstance, err := persistent.NewBoltWrapper(tmpDataFile, nil)
 	assert.Nil(t, err)
 
-	ctrl := NewSnapshotController(logging.NewLogger(nil), dbInstance, "123456", "1.3", nil)
+	ctrl := NewSnapshotController(logging.NewLogger(nil), dbInstance, "123456", "1.3", nil, nil)
 
 	doRequest := func() (*httptest.ResponseRecorder, []byte) {
 		resp := httptest.NewRecorder()
@@ -126,7 +128,7 @@ func TestDownloadProxySnapshotContentIDGolden(t *testing.T) {
 	dbInstance, err := persistent.NewBoltWrapper(tmpDataFile, nil)
 	assert.Nil(t, err)
 
-	resp := serveSnapshot(t, dbInstance)
+	resp := serveSnapshot(t, dbInstance, nil)
 	assert.Equal(t, http.StatusOK, resp.Code)
 	assert.Equal(t, "51c31fe0e1bf3378473aaa840cff3b47789e077ecfa2a78f9e3fef12e0cef33c", resp.Header().Get("X-Snapshot-Content-Id"))
 }
@@ -150,7 +152,7 @@ func TestDownloadSnapshotWithoutContentIDSupport(t *testing.T) {
 	dat, err := snap.Data()
 	assert.Nil(t, err)
 
-	ctrl := NewSnapshotController(logging.NewLogger(nil), &plainSnapshotter{data: dat}, "123456", "1.3", nil)
+	ctrl := NewSnapshotController(logging.NewLogger(nil), &plainSnapshotter{data: dat}, "123456", "1.3", nil, nil)
 
 	resp := httptest.NewRecorder()
 	ctx, router := gin.CreateTestContext(resp)
@@ -195,9 +197,9 @@ func (f *fakeContentSnapshotter) GetRawSnapshotWithContentID(flagSpecVersion str
 	return f.data, f.id, nil
 }
 
-func serveSnapshot(t *testing.T, db storage.Snapshotter, guards ...SnapshotExportGuard) *httptest.ResponseRecorder {
+func serveSnapshot(t *testing.T, db storage.Snapshotter, guard SnapshotExportGuard, additionalGuards ...SnapshotExportGuard) *httptest.ResponseRecorder {
 	t.Helper()
-	ctrl := NewSnapshotController(logging.NewLogger(nil), db, "123456", "1.3", nil, guards...)
+	ctrl := NewSnapshotController(logging.NewLogger(nil), db, "123456", "1.3", nil, guard, additionalGuards...)
 
 	resp := httptest.NewRecorder()
 	ctx, router := gin.CreateTestContext(resp)
@@ -214,7 +216,7 @@ func TestDownloadSnapshotContentIDFailureFallsBackToRawSnapshot(t *testing.T) {
 	dat, err := snap.Data()
 	assert.Nil(t, err)
 
-	resp := serveSnapshot(t, &fakeContentSnapshotter{data: dat, idErr: errors.New("corrupt item")})
+	resp := serveSnapshot(t, &fakeContentSnapshotter{data: dat, idErr: errors.New("corrupt item")}, nil)
 	assert.Equal(t, http.StatusOK, resp.Code)
 	_, found := resp.Header()["X-Snapshot-Content-Id"]
 	assert.False(t, found)
@@ -231,7 +233,7 @@ func TestDownloadSnapshotContentIDAndRawFailureReturnsError(t *testing.T) {
 	resp := serveSnapshot(t, &fakeContentSnapshotter{
 		idErr:  errors.New("corrupt item"),
 		rawErr: errors.New("db closed"),
-	})
+	}, nil)
 	assert.Equal(t, http.StatusInternalServerError, resp.Code)
 	_, found := resp.Header()["X-Snapshot-Content-Id"]
 	assert.False(t, found)
@@ -243,7 +245,7 @@ func TestDownloadSnapshotEmptyContentIDOmitsHeader(t *testing.T) {
 	dat, err := snap.Data()
 	assert.Nil(t, err)
 
-	resp := serveSnapshot(t, &fakeContentSnapshotter{data: dat, id: ""})
+	resp := serveSnapshot(t, &fakeContentSnapshotter{data: dat, id: ""}, nil)
 	assert.Equal(t, http.StatusOK, resp.Code)
 	_, found := resp.Header()["X-Snapshot-Content-Id"]
 	assert.False(t, found)
@@ -306,31 +308,27 @@ func restoreCapGuard(splits *proxyStorage.ProxySplitStorageImpl, rbs *proxyStora
 }
 
 func TestSnapshotExportRefusedForEveryActiveRestoreCap(t *testing.T) {
-	for _, source := range []string{"redis", "snapshot-bolt"} {
-		for _, mode := range []string{"online", "offline"} {
-			for _, capName := range []string{"flag", "rbs", "segment-a", "segment-b"} {
-				t.Run(source+"/"+mode+"/"+capName, func(t *testing.T) {
-					splits := &proxyStorage.ProxySplitStorageImpl{}
-					rbs := &proxyStorage.ProxyRuleBasedSegmentsStorageImpl{}
-					segments := &proxyStorage.ProxySegmentStorageImpl{}
-					switch capName {
-					case "flag":
-						splits.CapServedTill(10)
-					case "rbs":
-						rbs.CapServedTill(20)
-					case "segment-a":
-						segments.CapServedTill("a", 30)
-					case "segment-b":
-						segments.CapServedTill("b", 40)
-					}
-					snapshotter := &plainSnapshotter{data: []byte("payload")}
-					resp := serveSnapshot(t, snapshotter, restoreCapGuard(splits, rbs, segments))
-					assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
-					assert.JSONEq(t, `{"error":"snapshot export is temporarily unavailable"}`, resp.Body.String())
-					assert.Zero(t, snapshotter.calls, "refusal must happen before snapshot generation")
-				})
+	for _, capName := range []string{"flag", "rbs", "segment-a", "segment-b"} {
+		t.Run(capName, func(t *testing.T) {
+			splits := &proxyStorage.ProxySplitStorageImpl{}
+			rbs := &proxyStorage.ProxyRuleBasedSegmentsStorageImpl{}
+			segments := &proxyStorage.ProxySegmentStorageImpl{}
+			switch capName {
+			case "flag":
+				splits.CapServedTill(10)
+			case "rbs":
+				rbs.CapServedTill(20)
+			case "segment-a":
+				segments.CapServedTill("a", 30)
+			case "segment-b":
+				segments.CapServedTill("b", 40)
 			}
-		}
+			snapshotter := &plainSnapshotter{data: []byte("payload")}
+			resp := serveSnapshot(t, snapshotter, restoreCapGuard(splits, rbs, segments))
+			assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+			assert.JSONEq(t, `{"error":"snapshot export is temporarily unavailable"}`, resp.Body.String())
+			assert.Zero(t, snapshotter.calls, "refusal must happen before snapshot generation")
+		})
 	}
 
 	t.Run("active observation remains refused after concurrent lift", func(t *testing.T) {

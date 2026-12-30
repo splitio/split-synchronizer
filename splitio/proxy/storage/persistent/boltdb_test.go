@@ -3,6 +3,7 @@ package persistent
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,9 +12,20 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/splitio/go-toolkit/v5/logging"
 )
 
 var moveTestBucket = []byte("move-test")
+
+type recordingMoveLogger struct {
+	logging.LoggerInterface
+	warnings []string
+}
+
+func (l *recordingMoveLogger) Warning(msg ...interface{}) {
+	l.warnings = append(l.warnings, fmt.Sprint(msg...))
+}
 
 type errorReadCloser struct {
 	io.Reader
@@ -99,6 +111,25 @@ func TestMoveToAcceptsEmptyPlaceholder(t *testing.T) {
 	}
 }
 
+func TestMoveToReopensDestinationWithCommitSync(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	t.Cleanup(func() {
+		if err := db.Discard(); err != nil {
+			t.Errorf("Discard: %v", err)
+		}
+	})
+	if !db.wrapped.NoSync {
+		t.Fatal("throwaway boot database should skip fsync")
+	}
+
+	if err := db.MoveTo(filepath.Join(t.TempDir(), "proxy.db")); err != nil {
+		t.Fatalf("MoveTo: %v", err)
+	}
+	if db.wrapped.NoSync {
+		t.Error("configured persistent database must fsync on commit")
+	}
+}
+
 func TestMoveToRefusesForeignNonEmptyFileBytesUnchanged(t *testing.T) {
 	db := newMoveTestWrapper(t)
 	putMoveTestValue(t, db, "candidate")
@@ -120,6 +151,46 @@ func TestMoveToRefusesForeignNonEmptyFileBytesUnchanged(t *testing.T) {
 		t.Errorf("foreign file bytes changed: before %x, after %x", before, sha256.Sum256(after))
 	}
 	requireMoveTestValue(t, db, "candidate")
+	requireNoMoveTempFiles(t, destination)
+}
+
+func TestMoveToRefusesValidForeignBoltDB(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	source := db.path
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	foreign, err := NewBoltWrapper(destination, nil)
+	if err != nil {
+		t.Fatalf("create valid foreign destination: %v", err)
+	}
+	putMoveTestValue(t, foreign, "foreign")
+	if err := foreign.Discard(); err != nil {
+		t.Fatalf("close foreign destination: %v", err)
+	}
+	before, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatalf("read foreign destination before move: %v", err)
+	}
+	beforeHash := sha256.Sum256(before)
+
+	err = db.MoveTo(destination)
+	if err == nil {
+		t.Fatal("MoveTo accepted a valid Bolt database without proxy ownership evidence")
+	}
+	if !strings.Contains(err.Error(), "proxy ownership evidence") {
+		t.Errorf("MoveTo error = %q, want ownership refusal", err)
+	}
+	after, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatalf("read foreign destination after move: %v", err)
+	}
+	if sha256.Sum256(after) != beforeHash {
+		t.Errorf("foreign destination bytes changed: before %x, after %x", beforeHash, sha256.Sum256(after))
+	}
+	requireMoveTestValue(t, db, "candidate")
+	if db.path != source || !db.temp {
+		t.Errorf("source ownership changed after refusal: path=%q temp=%t", db.path, db.temp)
+	}
 	requireNoMoveTempFiles(t, destination)
 }
 
@@ -234,12 +305,19 @@ func TestMoveToMissingDirectory(t *testing.T) {
 func TestMoveToRenameFailure(t *testing.T) {
 	db := newMoveTestWrapper(t)
 	putMoveTestValue(t, db, "candidate")
+	source := db.path
 	destination := filepath.Join(t.TempDir(), "proxy.db")
 	existing, err := NewBoltWrapper(destination, nil)
 	if err != nil {
 		t.Fatalf("create existing destination: %v", err)
 	}
 	putMoveTestValue(t, existing, "stale")
+	if err := existing.Update(func(tx *bolt.Tx) error {
+		_, err := tx.CreateBucketIfNotExists([]byte(splitChangesCollectionName))
+		return err
+	}); err != nil {
+		t.Fatalf("add proxy ownership evidence: %v", err)
+	}
 	if err := existing.Discard(); err != nil {
 		t.Fatalf("close existing destination: %v", err)
 	}
@@ -255,6 +333,10 @@ func TestMoveToRenameFailure(t *testing.T) {
 	t.Cleanup(func() { renameBoltFile = originalRename })
 	if err := db.MoveTo(destination); !errors.Is(err, renameErr) {
 		t.Fatalf("MoveTo error = %v, want injected rename failure", err)
+	}
+	requireMoveTestValue(t, db, "candidate")
+	if db.path != source || !db.temp {
+		t.Errorf("source ownership changed after rename failure: path=%q temp=%t", db.path, db.temp)
 	}
 	requireNoMoveTempFiles(t, destination)
 	after, err := os.ReadFile(destination)
@@ -332,12 +414,32 @@ func requireMoveDestinationCandidate(t *testing.T, destination string) {
 	}
 }
 
+type moveToReopenLockControl struct {
+	timeout         <-chan time.Time
+	blockRename     chan struct{}
+	timeoutObserved chan struct{}
+	moveDone        chan struct{}
+}
+
 func moveToWithReopenLock(t *testing.T) (db *BoltDBWrapper, source, destination string, moveErr error) {
+	t.Helper()
+	db, source, destination, moveErr, helperErr := moveToWithReopenLockControlled(t, nil)
+	if helperErr != nil {
+		t.Error(helperErr)
+	}
+	return db, source, destination, moveErr
+}
+
+func moveToWithReopenLockControlled(t *testing.T, control *moveToReopenLockControl) (db *BoltDBWrapper, source, destination string, moveErr, helperErr error) {
 	t.Helper()
 	db = newMoveTestWrapper(t)
 	putMoveTestValue(t, db, "candidate")
 	source = db.path
 	destination = filepath.Join(t.TempDir(), "proxy.db")
+	timeout := func() <-chan time.Time { return time.After(4 * time.Second) }
+	if control != nil {
+		timeout = func() <-chan time.Time { return control.timeout }
+	}
 
 	var locked *bolt.DB
 	lockReady := make(chan *bolt.DB, 1)
@@ -345,6 +447,9 @@ func moveToWithReopenLock(t *testing.T) (db *BoltDBWrapper, source, destination 
 	renameBoltFile = func(oldPath, newPath string) error {
 		if err := os.Rename(oldPath, newPath); err != nil {
 			return err
+		}
+		if control != nil && control.blockRename != nil {
+			<-control.blockRename
 		}
 		competitor, err := bolt.Open(newPath, 0o600, nil)
 		if err == nil {
@@ -360,42 +465,117 @@ func moveToWithReopenLock(t *testing.T) (db *BoltDBWrapper, source, destination 
 	})
 
 	result := make(chan error, 1)
-	go func() { result <- db.MoveTo(destination) }()
+	done := make(chan struct{})
+	if control != nil {
+		control.moveDone = done
+	}
+	defer func() {
+		if locked != nil {
+			if err := locked.Close(); err != nil {
+				t.Errorf("release replacement lock: %v", err)
+			}
+			locked = nil
+		}
+		<-done
+		select {
+		case competitor := <-lockReady:
+			if err := competitor.Close(); err != nil {
+				t.Errorf("release late replacement lock: %v", err)
+			}
+		default:
+		}
+		select {
+		case moveErr = <-result:
+		default:
+		}
+	}()
+	go func() {
+		defer close(done)
+		result <- db.MoveTo(destination)
+	}()
 	select {
 	case locked = <-lockReady:
 	case moveErr = <-result:
-		t.Errorf("MoveTo returned before the replacement lock was ready: %v", moveErr)
-		return db, source, destination, moveErr
-	case <-time.After(4 * time.Second):
-		t.Error("MoveTo did not acquire the replacement lock")
-		return db, source, destination, moveErr
+		helperErr = fmt.Errorf("MoveTo returned before the replacement lock was ready: %v", moveErr)
+		return db, source, destination, moveErr, helperErr
+	case <-timeout():
+		helperErr = errors.New("MoveTo did not acquire the replacement lock")
+		if control != nil {
+			close(control.timeoutObserved)
+		}
+		return db, source, destination, moveErr, helperErr
 	}
 
 	select {
 	case moveErr = <-result:
-	case <-time.After(4 * time.Second):
-		t.Error("MoveTo did not return while the replacement was locked")
+	case <-timeout():
+		helperErr = errors.New("MoveTo did not return while the replacement was locked")
 		if err := locked.Close(); err != nil {
 			t.Errorf("release replacement lock after timeout: %v", err)
 		}
 		locked = nil
 		select {
 		case moveErr = <-result:
-		case <-time.After(4 * time.Second):
-			t.Error("MoveTo did not return after releasing the replacement lock")
+		case <-timeout():
+			helperErr = errors.Join(helperErr, errors.New("MoveTo did not return after releasing the replacement lock"))
 		}
 	}
-	if locked != nil {
-		if err := locked.Close(); err != nil {
-			t.Errorf("release replacement lock: %v", err)
-		}
-		locked = nil
-	}
-	return db, source, destination, moveErr
+	return db, source, destination, moveErr, helperErr
 }
 
-func TestMoveToSourceRemovalFailureRetainsCleanupOwner(t *testing.T) {
+func TestMoveToReopenLockHelperDoesNotReturnBeforeMoveToCompletion(t *testing.T) {
+	type helperOutcome struct {
+		destination string
+		helperErr   error
+	}
+	timeout := make(chan time.Time, 1)
+	control := &moveToReopenLockControl{
+		timeout:         timeout,
+		blockRename:     make(chan struct{}),
+		timeoutObserved: make(chan struct{}),
+	}
+	returned := make(chan helperOutcome, 1)
+	go func() {
+		_, _, destination, _, helperErr := moveToWithReopenLockControlled(t, control)
+		returned <- helperOutcome{destination: destination, helperErr: helperErr}
+	}()
+	timeout <- time.Now()
+	<-control.timeoutObserved
+
+	var outcome helperOutcome
+	returnedEarly := false
+	select {
+	case outcome = <-returned:
+		returnedEarly = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(control.blockRename)
+	if !returnedEarly {
+		outcome = <-returned
+	}
+	select {
+	case <-control.moveDone:
+	case <-time.After(time.Second):
+		t.Fatal("MoveTo did not finish after the injected rename was released")
+	}
+	if returnedEarly {
+		t.Error("helper returned while MoveTo was still running")
+	}
+	if outcome.helperErr == nil || !strings.Contains(outcome.helperErr.Error(), "did not acquire the replacement lock") {
+		t.Errorf("helper error = %v, want controlled lock-acquisition timeout", outcome.helperErr)
+	}
+	reopened, err := bolt.Open(outcome.destination, 0o600, &bolt.Options{Timeout: 100 * time.Millisecond})
+	if err != nil {
+		t.Errorf("late competitor still holds the destination lock: %v", err)
+	} else if err := reopened.Close(); err != nil {
+		t.Errorf("close destination verification handle: %v", err)
+	}
+}
+
+func TestMoveToSourceRemovalFailurePublishesDestination(t *testing.T) {
 	db := newMoveTestWrapper(t)
+	logger := &recordingMoveLogger{}
+	db.logger = logger
 	putMoveTestValue(t, db, "candidate")
 	source := db.path
 	destination := filepath.Join(t.TempDir(), "proxy.db")
@@ -415,29 +595,44 @@ func TestMoveToSourceRemovalFailureRetainsCleanupOwner(t *testing.T) {
 	}
 	t.Cleanup(func() { renameBoltFile = originalRename })
 
-	err := db.MoveTo(destination)
-	if err == nil {
-		t.Fatal("MoveTo succeeded despite the source removal obstruction")
+	if err := db.MoveTo(destination); err != nil {
+		t.Fatalf("MoveTo returned an error after publishing the destination: %v", err)
 	}
-	if !strings.Contains(err.Error(), "removing temporary boot database") {
-		t.Fatalf("fault did not reach source cleanup: %v", err)
+	if len(logger.warnings) != 1 {
+		t.Errorf("source removal warnings = %d, want 1: %v", len(logger.warnings), logger.warnings)
+	} else if !strings.Contains(logger.warnings[0], "removing temporary boot database") {
+		t.Errorf("source removal warning = %q, want cleanup context", logger.warnings[0])
 	}
+	requireMoveTestValue(t, db, "candidate")
+	if db.path != destination || db.temp {
+		t.Errorf("destination ownership was not published: path=%q temp=%t", db.path, db.temp)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Errorf("source removal obstruction no longer exists: %v", err)
+	}
+	if err := db.Discard(); err != nil {
+		t.Errorf("Discard published destination: %v", err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Errorf("Discard reclaimed the old source after destination publication: %v", err)
+	}
+	requireMoveDestinationCandidate(t, destination)
 	if err := os.Remove(filepath.Join(source, "blocker")); err != nil {
 		t.Fatalf("clear source removal obstruction: %v", err)
 	}
-	if err := db.Discard(); err != nil {
-		t.Errorf("Discard after clearing source removal obstruction: %v", err)
+	if err := os.Remove(source); err != nil {
+		t.Fatalf("remove obsolete source directory: %v", err)
 	}
-	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("wrapper no longer owns source cleanup; source remains: %v", err)
-	}
-	requireMoveDestinationCandidate(t, destination)
 }
 
 func TestMoveToReopenFailureCleansBootSourceWithoutDestinationRollback(t *testing.T) {
 	db, source, destination, moveErr := moveToWithReopenLock(t)
 	if moveErr == nil {
 		t.Error("MoveTo succeeded despite the reopen lock")
+	}
+	requireMoveTestValue(t, db, "candidate")
+	if db.path != source || !db.temp {
+		t.Errorf("source ownership changed after reopen failure: path=%q temp=%t", db.path, db.temp)
 	}
 	if _, err := os.Stat(source); err != nil {
 		t.Errorf("boot source cleanup owner was lost after reopen failure: %v", err)
@@ -449,6 +644,69 @@ func TestMoveToReopenFailureCleansBootSourceWithoutDestinationRollback(t *testin
 		t.Errorf("boot source remains after cleanup: %v", err)
 	}
 	requireMoveDestinationCandidate(t, destination)
+}
+
+func TestProxyOwnershipEvidenceReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "closed.db")
+	db, err := bolt.Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open ownership fixture: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close ownership fixture: %v", err)
+	}
+	owned, err := proxyOwnershipEvidence(db)
+	if !errors.Is(err, bolt.ErrDatabaseNotOpen) {
+		t.Errorf("ownership read error = %v, want bolt.ErrDatabaseNotOpen", err)
+	}
+	if owned {
+		t.Error("closed database reported proxy ownership")
+	}
+}
+
+func TestMoveToSourceRecoveryFailureJoinsCause(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	source := db.path
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	var competitor *bolt.DB
+	originalRename := renameBoltFile
+	renameBoltFile = func(oldPath, newPath string) error {
+		if err := os.Rename(oldPath, newPath); err != nil {
+			return err
+		}
+		var err error
+		competitor, err = bolt.Open(newPath, 0o600, nil)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(source); err != nil {
+			return err
+		}
+		return os.Mkdir(source, 0o700)
+	}
+	t.Cleanup(func() {
+		renameBoltFile = originalRename
+		if competitor != nil {
+			_ = competitor.Close()
+		}
+	})
+
+	err := db.MoveTo(destination)
+	if !errors.Is(err, bolt.ErrTimeout) {
+		t.Errorf("MoveTo error = %v, want destination lock timeout", err)
+	}
+	if !strings.Contains(err.Error(), "reopening boot source database") {
+		t.Errorf("MoveTo error = %q, want source recovery failure", err)
+	}
+	if err := competitor.Close(); err != nil {
+		t.Errorf("release destination competitor: %v", err)
+	}
+	competitor = nil
+	requireMoveDestinationCandidate(t, destination)
+	if err := os.Remove(source); err != nil {
+		t.Errorf("remove unusable source directory: %v", err)
+	}
 }
 
 func TestMoveToReopenLockTimesOut(t *testing.T) {

@@ -29,7 +29,7 @@ func (s *exportGuardSnapshotter) GetRawSnapshot() ([]byte, error) {
 	return []byte("payload"), nil
 }
 
-func TestOnlineSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
+func TestSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
 	splits := &storage.ProxySplitStorageImpl{}
 	rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
 	segments := &storage.ProxySegmentStorageImpl{}
@@ -43,7 +43,7 @@ func TestOnlineSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
 			SplitStorage:   splits,
 			SegmentStorage: segments,
 		},
-		SnapshotExportGuard: onlineSnapshotExportGuard(splits, rbs, segments),
+		SnapshotExportGuard: snapshotExportGuard(splits, rbs, segments),
 	})
 	require.NoError(t, err)
 
@@ -61,7 +61,7 @@ func TestOnlineSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
 	assert.Equal(t, 1, snapshotter.calls)
 }
 
-func TestOnlineSnapshotExportGuardChecksEveryStorage(t *testing.T) {
+func TestSnapshotExportGuardChecksEveryStorage(t *testing.T) {
 	tests := []struct {
 		name     string
 		activate func(*storage.ProxySplitStorageImpl, *storage.ProxyRuleBasedSegmentsStorageImpl, *storage.ProxySegmentStorageImpl)
@@ -101,7 +101,7 @@ func TestOnlineSnapshotExportGuardChecksEveryStorage(t *testing.T) {
 			splits := &storage.ProxySplitStorageImpl{}
 			rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
 			segments := &storage.ProxySegmentStorageImpl{}
-			guard := onlineSnapshotExportGuard(splits, rbs, segments)
+			guard := snapshotExportGuard(splits, rbs, segments)
 			test.activate(splits, rbs, segments)
 			require.True(t, guard(), "an independently active cap must refuse export")
 			test.lift(splits, rbs, segments)

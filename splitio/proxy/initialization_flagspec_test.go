@@ -50,7 +50,7 @@ func TestStartRejectsUnsupportedFlagSpec(t *testing.T) {
 	}
 }
 
-func TestStartAcceptsSupportedFlagSpecs(t *testing.T) {
+func TestFlagSpecSupported(t *testing.T) {
 	for _, version := range []string{"", "1.0", "1.1", "1.2", "1.3"} {
 		t.Run(fmt.Sprintf("spec=%q", version), func(t *testing.T) {
 			if !flagSpecSupported(version) {

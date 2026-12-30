@@ -203,6 +203,15 @@ func warnOfflineLargeSegments(logger logging.LoggerInterface, names *set.ThreadU
 	logger.Warning("Split Proxy offline mode: the snapshot references large segments [" + strings.Join(items, ",") + "] but large-segment keys are not stored in snapshots. Flags that use them return the default treatment.")
 }
 
+// snapshotExportGuard gives offline startup a mode-neutral handle to the shared restore-cap guard.
+func snapshotExportGuard(
+	splitStorage *storage.ProxySplitStorageImpl,
+	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
+	segmentStorage *storage.ProxySegmentStorageImpl,
+) func() bool {
+	return onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage)
+}
+
 func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	bootStart := time.Now()
 	if err := checkOfflineIdentity(cfg); err != nil {
@@ -228,6 +237,14 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 			logger.Warning(fmt.Sprintf("error discarding the offline boot database: %v", err))
 		}
 	}()
+	if cfg.Storage.Persistent.Filename != "" {
+		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
+			return common.NewInitError(
+				fmt.Errorf("moving boot database to configured persistent file %q: %w", cfg.Storage.Persistent.Filename, err),
+				common.ExitErrorDB,
+			)
+		}
+	}
 	splitStorage := boot.splitStorage
 	ruleBasedStorage := boot.ruleBasedStorage
 	segmentStorage := boot.segmentStorage
@@ -300,7 +317,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
 
-		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
+		SnapshotExportGuard: snapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
