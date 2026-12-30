@@ -36,7 +36,7 @@ func (c *ShutdownController) stopProcess(ctx *gin.Context) {
 		toReturn = stopType
 		c.runtime.Kill()
 	case gracefulShutdown:
-		c.runtime.Shutdown()
+		go c.runtime.Shutdown()
 	default:
 		ctx.String(http.StatusBadRequest, "Invalid sign type: %s", toReturn)
 		return

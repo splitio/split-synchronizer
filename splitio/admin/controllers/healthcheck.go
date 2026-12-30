@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-toolkit/v5/logging"
+	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/application"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/healthcheck/services"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
@@ -16,12 +17,19 @@ type HealthCheckController struct {
 	appMonitor          application.MonitorIterface
 	dependenciesMonitor services.MonitorIterface
 	bootReport          redisstate.BootReporter
+	cellHealthProvider  adminCommon.CellHealthProvider
 }
 
 // WithBootReport makes both health bodies carry a "redis" object with the boot report. A nil reporter keeps the bodies
 // as they were. It returns the receiver and must be called before Register.
 func (c *HealthCheckController) WithBootReport(r redisstate.BootReporter) *HealthCheckController {
 	c.bootReport = r
+	return c
+}
+
+// WithCellHealthProvider adds cell health without changing the existing root health routes.
+func (c *HealthCheckController) WithCellHealthProvider(provider adminCommon.CellHealthProvider) *HealthCheckController {
+	c.cellHealthProvider = provider
 	return c
 }
 
@@ -64,6 +72,17 @@ func (c *HealthCheckController) dependenciesHealth(ctx *gin.Context) {
 func (c *HealthCheckController) Register(router gin.IRouter) {
 	router.GET("/health/application", c.appHealth)
 	router.GET("/health/dependencies", c.dependenciesHealth)
+}
+
+// RegisterCellHealth mounts cell health on the authenticated admin route group.
+func (c *HealthCheckController) RegisterCellHealth(router gin.IRouter) {
+	if c.cellHealthProvider != nil {
+		router.GET("/health/cells", c.cellHealth)
+	}
+}
+
+func (c *HealthCheckController) cellHealth(ctx *gin.Context) {
+	ctx.JSON(http.StatusOK, c.cellHealthProvider.CellHealth())
 }
 
 // NewHealthCheckController instantiates a new HealthCheck controller
