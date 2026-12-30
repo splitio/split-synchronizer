@@ -182,6 +182,58 @@ func TestCellRestoreSnapshotRejectsMissingChecksum(t *testing.T) {
 	require.Empty(t, payloads, "no payload temp file was written")
 }
 
+func TestCellRestoreSnapshotRejectsChecksumMismatch(t *testing.T) {
+	runtime, _ := newRefreshRuntime(t)
+	ctx := context.Background()
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	validPath := cellSnapshotFile(t, runtime, "cell-a", nil)
+	validSnapshot, err := snapshot.DecodeFromFile(validPath)
+	require.NoError(t, err)
+	meta := validSnapshot.Meta()
+	payload, err := validSnapshot.Data()
+	require.NoError(t, err)
+	meta.Checksum = snapshot.PayloadChecksum([]byte("different cell snapshot payload"))
+	require.NotEmpty(t, meta.Checksum)
+	require.NotEqual(t, snapshot.PayloadChecksum(payload), meta.Checksum)
+	mismatchedChecksum, err := snapshot.New(meta, payload)
+	require.NoError(t, err)
+	encoded, err := mismatchedChecksum.Encode()
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "mismatched-checksum.snapshot")
+	require.NoError(t, os.WriteFile(path, encoded, 0o600))
+
+	var privateOpens atomic.Int32
+	previous := newBoltWrapper
+	newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+		privateOpens.Add(1)
+		return previous(path, options)
+	}
+	t.Cleanup(func() { newBoltWrapper = previous })
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	servingBefore := servingGeneration(t, runtime, "cell-a")
+	durableBefore, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+
+	err = cell.restoreSnapshot(ctx, path)
+	require.Error(t, err)
+	var refreshErr *cellRefreshError
+	require.ErrorAs(t, err, &refreshErr)
+	require.Equal(t, "snapshot payload", refreshErr.stage)
+	require.EqualError(t, refreshErr.Unwrap(), "snapshot checksum does not match")
+	require.Zero(t, privateOpens.Load(), "checksum mismatch is rejected before payload use")
+	require.Equal(t, servingBefore.Identity, servingGeneration(t, runtime, "cell-a").Identity)
+	durableAfter, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, durableBefore, durableAfter)
+	require.Nil(t, cell.pending, "a rejected snapshot publishes no candidate")
+	payloads, err := filepath.Glob(filepath.Join(tmp, "split.proxy.*.data"))
+	require.NoError(t, err)
+	require.Empty(t, payloads, "no payload temp file was written")
+}
+
 func TestRestoreImportPublishesNextGenerationAndCleansTempFiles(t *testing.T) {
 	cfg, advancedByCell, upstreams := newRefreshConfig(t)
 	runtime := newRefreshRuntimeFrom(t, cfg, advancedByCell)
