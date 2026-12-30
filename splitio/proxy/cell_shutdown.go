@@ -50,6 +50,9 @@ func (r *MultiEnvironmentRuntime) Shutdown(ctx context.Context) error {
 		select {
 		case <-done: // a completed result does not depend on the caller's context
 		default:
+			r.lifecycleMu.Lock()
+			r.abandoned = true
+			r.lifecycleMu.Unlock()
 			if r.logger != nil {
 				r.logger.Warning("cell shutdown deadline reached; cell cleanup is still running and may not finish")
 			}
@@ -84,6 +87,13 @@ func (r *MultiEnvironmentRuntime) closeCells(done chan struct{}) {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	r.shutdownErr = errors.Join(errs...)
+	if r.abandoned && r.logger != nil {
+		if r.shutdownErr != nil {
+			r.logger.Error("cell cleanup finished after the shutdown deadline with errors: " + r.shutdownErr.Error())
+		} else {
+			r.logger.Warning("cell cleanup finished after the shutdown deadline")
+		}
+	}
 	close(done)
 }
 

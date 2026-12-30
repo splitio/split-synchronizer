@@ -451,21 +451,17 @@ func TestExpiredShutdownStillClosesCells(t *testing.T) {
 		require.Contains(t, logs.String(), "cell cleanup is still running")
 		closeResult := make(chan error, 1)
 		go func() { closeResult <- runtime.Close() }()
-		select {
-		case err := <-closeResult:
-			t.Errorf("Close returned while a worker was running: %v", err)
-		case <-time.After(40 * time.Millisecond):
-		}
+		require.Never(t, func() bool { return len(closeResult) > 0 }, 40*time.Millisecond, time.Millisecond,
+			"Close returned while a worker was running")
 		require.Zero(t, closed.Load())
 		runtime.workers.Done()
 		select {
 		case err := <-closeResult:
-			if err != nil {
-				t.Errorf("Close returned the expired caller's error: %v", err)
-			}
+			require.NoError(t, err, "Close must not return the expired caller's error")
 		case <-time.After(time.Second):
-			t.Error("Close did not return after the worker finished")
+			t.Fatal("Close did not return after the worker finished")
 		}
+		require.Contains(t, logs.String(), "cell cleanup finished after the shutdown deadline")
 		require.Eventually(t, func() bool { return int(closed.Load()) == len(runtime.order) }, time.Second, time.Millisecond)
 	})
 }

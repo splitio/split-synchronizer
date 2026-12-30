@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +30,30 @@ const (
 type cellCrashFixture struct {
 	Config   *pconf.Main
 	Advanced map[string]conf.AdvancedConfig
+}
+
+// waitSignalContext reports when its Done channel is first asked for, which is when a restore starts to wait.
+type waitSignalContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *waitSignalContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestCellRestoreWithEndedContextDoesNotStart(t *testing.T) {
+	runtime, _ := newRefreshRuntime(t)
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 20 { // a free slot and an ended context must not be a coin toss
+		require.ErrorIs(t, cell.restoreSnapshot(cancelled, "unused"), context.Canceled)
+	}
+	require.Empty(t, cell.restoreSlot)
 }
 
 func TestCellRestoreSerializesWholeOperation(t *testing.T) {
@@ -74,14 +99,6 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 		}
 	})
 
-	queued := make(chan struct{}, 1)
-	cell.onRestoreQueued = func() {
-		select {
-		case queued <- struct{}{}:
-		default:
-		}
-	}
-
 	await := func(done <-chan error) error {
 		select {
 		case err := <-done:
@@ -103,14 +120,11 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 	cancelledDone := make(chan error, 1)
 	go func() { cancelledDone <- cell.restoreSnapshot(cancelled, secondPath) }()
 	cancelledErr := await(cancelledDone)
-	select {
-	case <-queued: // left by the cancelled restore, so the next signal is the second one's
-	default:
-	}
 
 	opensBeforeSecond := payloadOpens.Load()
 	secondDone := make(chan error, 1)
-	go func() { secondDone <- cell.restoreSnapshot(ctx, secondPath) }()
+	queued := &waitSignalContext{Context: ctx, waiting: make(chan struct{})}
+	go func() { secondDone <- cell.restoreSnapshot(queued, secondPath) }()
 	var secondErr error
 	earlyReason := ""
 	secondFinished := false
@@ -120,10 +134,20 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 		earlyReason = "second restore returned while the first was active"
 	case <-secondCommit:
 		earlyReason = "second restore entered commit while the first was active"
-	case <-queued:
+	case <-queued.waiting:
+		// Give a restore that is not really blocked time to show it.
+		select {
+		case secondErr = <-secondDone:
+			secondFinished = true
+			earlyReason = "second restore returned while the first was active"
+		case <-secondCommit:
+			earlyReason = "second restore entered commit while the first was active"
+		case <-time.After(100 * time.Millisecond):
+		}
 	case <-time.After(2 * time.Second):
 		earlyReason = "second restore never queued behind the first"
 	}
+	slotFull := len(cell.restoreSlot) == cap(cell.restoreSlot)
 	opensDuringSecond := payloadOpens.Load()
 	close(releaseFirst)
 	firstErr := await(firstDone)
@@ -132,6 +156,7 @@ func TestCellRestoreSerializesWholeOperation(t *testing.T) {
 	}
 
 	require.ErrorIs(t, cancelledErr, context.Canceled, "a queued restore gives up when its context ends")
+	require.True(t, slotFull, "the active restore holds the only slot")
 	require.Empty(t, earlyReason)
 	require.NoError(t, firstErr)
 	require.NoError(t, secondErr)

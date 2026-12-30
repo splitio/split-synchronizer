@@ -50,27 +50,25 @@ type cellGenerationSource struct {
 }
 
 type cellRuntime struct {
-	coordinator cellRefreshCoordinator
-	owner       *MultiEnvironmentRuntime
-	restoreSlot chan struct{} // holds one token while a restore runs, so a queued one can still be cancelled
-	// onRestoreQueued, when set, runs before a restore waits for the slot. Tests use it to observe the wait.
-	onRestoreQueued func()
-	entry           *CellEntry
-	advanced        conf.AdvancedConfig
-	upstream        *api.SplitAPI
-	generations     *GenerationSet
-	source          *cellGenerationSource
-	credentials     *middleware.CredentialRegistry
-	fetchAdmission  *FetchAdmission
-	logger          logging.LoggerInterface
-	flagSets        []string
-	specVersion     string
-	now             func() time.Time
-	health          cellHealthState
-	flight          SerialFetchFlight
-	maxFlight       time.Duration
-	commit          cellCommitFunc
-	pending         *cellPendingCommit
+	coordinator    cellRefreshCoordinator
+	owner          *MultiEnvironmentRuntime
+	restoreSlot    chan struct{} // holds one token while a restore runs, so a queued one can still be cancelled
+	entry          *CellEntry
+	advanced       conf.AdvancedConfig
+	upstream       *api.SplitAPI
+	generations    *GenerationSet
+	source         *cellGenerationSource
+	credentials    *middleware.CredentialRegistry
+	fetchAdmission *FetchAdmission
+	logger         logging.LoggerInterface
+	flagSets       []string
+	specVersion    string
+	now            func() time.Time
+	health         cellHealthState
+	flight         SerialFetchFlight
+	maxFlight      time.Duration
+	commit         cellCommitFunc
+	pending        *cellPendingCommit
 
 	status CellInitializationStatus
 }
@@ -95,6 +93,7 @@ type MultiEnvironmentRuntime struct {
 	workerCount  int
 	shutdownDone chan struct{}
 	shutdownErr  error
+	abandoned    bool        // a caller stopped waiting before the cell cleanup finished
 	fenced       atomic.Bool // set once at shutdown; refuses new pins before any store is closed
 	logger       logging.LoggerInterface
 }
