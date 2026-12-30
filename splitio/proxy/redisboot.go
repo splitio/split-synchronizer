@@ -176,7 +176,8 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 	policy, policyErr := client.ConfigGet(ctx, "maxmemory-policy")
 	cancel()
 	if policyErr == nil && strings.HasPrefix(policy, "allkeys-") {
-		return fallbackBootDecision(cfg, nil, "redis maxmemory-policy can evict state keys"), nil
+		logger.Warning(fmt.Sprintf("redis state is not read at boot because maxmemory-policy %s can evict state keys; use noeviction or a volatile-* policy to boot from redis state", policy))
+		return fallbackBootDecision(cfg, nil, reasonEvictionPolicy), nil
 	}
 	if policyErr != nil || policy == "" {
 		logger.Warning(fmt.Sprintf("redis maxmemory-policy check inconclusive: policy unknown; attempting to read redis state without eviction-policy confirmation; category=%s", configPolicyFailureCategory(policyErr)))
@@ -284,6 +285,10 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 // reasonRedisNotNewer is the boot reason when a valid redis state is not newer than the usable snapshot file.
 const reasonRedisNotNewer = "redis state is not newer than the snapshot file"
 
+// reasonEvictionPolicy is the boot reason when maxmemory-policy can evict state keys. The decision warns about it once, so
+// the boot summary stays Info for it.
+const reasonEvictionPolicy = "redis maxmemory-policy can evict state keys"
+
 // recordingSink forwards to the restore sink and keeps the first error it returned, so a failed restore can be told
 // apart from a failed read.
 type recordingSink struct {
@@ -365,7 +370,7 @@ func decideFromState(cfg *pconf.Main, logger logging.LoggerInterface, state redi
 			logger.Warning(fmt.Sprintf("redis state in namespace %s has %s, nothing restored from redis; use a different redis-state-namespace or delete the keys of that namespace", namespace, redisstate.ReasonUnsupportedSchema))
 			return fallbackBootDecision(cfg, &state, state.Reason), nil
 		}
-		logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration (%s), nothing restored from redis; use a different redis-state-namespace or delete the keys of that namespace; use force-fresh-startup only when the stored schema is supported",
+		logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration (%s), nothing restored from redis. Choose one: (1) set a different redis-state-namespace, (2) delete the keys of that namespace, or (3) set force-fresh-startup, which replaces the foreign state",
 			namespace, state.Reason))
 		return fallbackBootDecision(cfg, &state, "foreign redis state"), nil
 	case redisstate.BootCorrupt:
@@ -456,7 +461,7 @@ func logBootSummary(logger logging.LoggerInterface, cfg *pconf.Main, s BootSumma
 	// was already warned about once by the decision, so the summary stays Info for it too.
 	snapshotFallback := s.Source == BootSourceSnapshotFile || (s.Source == BootSourceCold && cfg.Initialization.Snapshot != "")
 	intentional := s.Reason == "force-fresh-startup" || s.Reason == "redis state is disabled" || s.Reason == "valid snapshot file" || s.Reason == reasonRedisNotNewer ||
-		s.Reason == redisstate.ReasonUnsupportedSchema ||
+		s.Reason == reasonEvictionPolicy || s.Reason == redisstate.ReasonUnsupportedSchema ||
 		(snapshotFallback && (s.Reason == "absent redis state" || s.Reason == "redis unreachable at boot" ||
 			s.Reason == "corrupt redis state" || s.Reason == "foreign redis state"))
 	if s.Source != BootSourceRedis && cfg.Storage.Redis.Enabled && !intentional {

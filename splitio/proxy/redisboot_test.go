@@ -403,8 +403,10 @@ func TestForeignWarningContent(t *testing.T) {
 			assert.NotEqual(t, BootSourceRedis, decision.Source)
 			assert.Equal(t, "foreign redis state", decision.Reason, "fingerprint-first classification is intentional")
 			assert.True(t, logger.has("warning", "namespace boot"))
-			assert.True(t, logger.has("warning", "use a different redis-state-namespace or delete the keys of that namespace"))
-			assert.True(t, logger.has("warning", "use force-fresh-startup only when the stored schema is supported"))
+			assert.True(t, logger.has("warning", "set a different redis-state-namespace"))
+			assert.True(t, logger.has("warning", "(2) delete the keys of that namespace"))
+			assert.True(t, logger.has("warning", "(3) set force-fresh-startup, which replaces the foreign state"))
+			assert.False(t, logger.has("warning", "stored schema is supported"))
 			assert.False(t, logger.has("info", "starting from redis state"))
 		})
 	}
@@ -907,16 +909,18 @@ func TestBootRestorePolicyGate(t *testing.T) {
 					require.NoError(t, got.err)
 					assert.Equal(t, 1, populated.closes)
 					assert.Equal(t, 1, populated.configCalls)
-					if tc.wantCategory != "" {
+					if tc.wantCategory != "" || tc.wantReason != "" {
 						assert.Equal(t, 1, logger.count("warning"))
 					} else {
 						assert.Zero(t, logger.count("warning"))
 					}
 					for _, entry := range logger.entries {
-						if entry.level == "warning" {
+						if entry.level == "warning" && tc.wantReason != "" {
+							assert.Equal(t, fmt.Sprintf("redis state is not read at boot because maxmemory-policy %s can evict state keys; use noeviction or a volatile-* policy to boot from redis state", tc.raw), entry.msg)
+						} else if entry.level == "warning" {
 							assert.Equal(t, fmt.Sprintf("redis maxmemory-policy check inconclusive: policy unknown; attempting to read redis state without eviction-policy confirmation; category=%s", tc.wantCategory), entry.msg)
 						}
-						if tc.raw != "" {
+						if tc.raw != "" && tc.wantReason == "" {
 							assert.NotContains(t, entry.msg, tc.raw)
 						}
 					}
@@ -938,12 +942,10 @@ func TestBootRestorePolicyGate(t *testing.T) {
 					assert.Equal(t, wantSource, got.decision.Source)
 					assert.Equal(t, tc.wantReason, got.decision.Reason)
 					assert.NotContains(t, got.decision.Reason, tc.raw)
-					assert.Zero(t, sinkWrites, "policy refusal must precede every sink write")
-					assert.Zero(t, populated.metaReads, "policy refusal must precede ReadMeta and full reads")
 					assert.Nil(t, got.decision.State)
 					logBootSummary(logger, cfg, got.decision.Summary())
 					assert.Equal(t, 1, logger.count("warning"), "normal startup must surface the allkeys refusal exactly once")
-					assert.True(t, logger.has("warning", "redis maxmemory-policy can evict state keys"))
+					assert.True(t, logger.has("warning", "can evict state keys"))
 					assert.Zero(t, sinkWrites)
 					assert.Zero(t, populated.metaReads)
 				})
