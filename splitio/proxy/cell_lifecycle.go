@@ -56,7 +56,6 @@ func (c *cellRefreshCoordinator) do(ctx context.Context, refresh func(context.Co
 
 	for {
 		err := refresh(ctx)
-		c.mutex.Lock()
 		runAgain, contextErr := c.finishFlight(ctx)
 		if !runAgain {
 			if err != nil {
@@ -100,7 +99,6 @@ func (c *cellRefreshCoordinator) doImport(ctx context.Context, importFlight, ref
 
 	result := importFlight(ctx)
 	for {
-		c.mutex.Lock()
 		runAgain, contextErr := c.finishFlight(ctx)
 		if !runAgain {
 			if result != nil {
@@ -114,7 +112,9 @@ func (c *cellRefreshCoordinator) doImport(ctx context.Context, importFlight, ref
 	}
 }
 
+// finishFlight ends the running flight unless a rerun was requested and the context is still live.
 func (c *cellRefreshCoordinator) finishFlight(ctx context.Context) (runAgain bool, contextErr error) {
+	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	contextErr = ctx.Err()
 	if contextErr != nil || !c.runAgain {
@@ -175,6 +175,11 @@ func (c *cellRuntime) readDurable() (state cellDurableState, err error) {
 // complete generation. An unchanged observation creates no candidate and writes nothing.
 func (c *cellRuntime) refresh(ctx context.Context) error {
 	err := c.refreshFlight(ctx)
+	var cleanupErr *postPublicationCleanupError
+	if errors.As(err, &cleanupErr) {
+		c.logger.Warning(fmt.Sprintf("cell %q retired-store cleanup failed after publication", c.entry.Reference()))
+		err = nil
+	}
 	c.health.record(err, c.now())
 	c.owner.metrics.RecordRefreshTransition(c.entry.Reference(), err)
 	return err

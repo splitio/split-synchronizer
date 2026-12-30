@@ -183,8 +183,6 @@ func (c *CellLargeSegments) ExportSnapshot() []CellLargeSegmentSnapshotEntity {
 	return snapshot
 }
 
-// RestoreCellLargeSegments admits source, decode and candidate ownership before reading.
-// It admits candidate entities incrementally, commits the complete durable generation, then publishes it.
 func addBytes(a, b int64) (int64, error) {
 	if a > math.MaxInt64-b {
 		return 0, errors.New("byte total overflows int64")
@@ -192,6 +190,8 @@ func addBytes(a, b int64) (int64, error) {
 	return a + b, nil
 }
 
+// RestoreCellLargeSegments admits source, decode and candidate ownership before reading.
+// It admits candidate entities incrementally, commits the complete durable generation, then publishes it.
 func RestoreCellLargeSegments(
 	ctx context.Context,
 	source io.Reader,

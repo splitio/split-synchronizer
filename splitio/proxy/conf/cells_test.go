@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"math"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -297,8 +296,6 @@ func TestServerPreAuthConfig(t *testing.T) {
 		}
 	})
 
-	maxWriteMs := int64(math.MaxInt64) / int64(time.Millisecond)
-	maxInt := int64(^uint(0) >> 1)
 	tests := []struct {
 		name           string
 		maxConnections int64
@@ -306,13 +303,13 @@ func TestServerPreAuthConfig(t *testing.T) {
 		wantErr        string
 	}{
 		{name: "positive", maxConnections: 2048, writeTimeoutMs: 45000},
-		{name: "largest platform connection count", maxConnections: maxInt, writeTimeoutMs: 1},
-		{name: "largest safe write timeout", maxConnections: 1, writeTimeoutMs: maxWriteMs},
+		{name: "too many connections", maxConnections: maxServerConnections + 1, writeTimeoutMs: 1, wantErr: "server.maxConnections"},
+		{name: "largest allowed limits", maxConnections: maxServerConnections, writeTimeoutMs: maxServerWriteTimeoutMs},
 		{name: "zero connections", maxConnections: 0, writeTimeoutMs: 1, wantErr: "server.maxConnections"},
 		{name: "negative connections", maxConnections: -1, writeTimeoutMs: 1, wantErr: "server.maxConnections"},
 		{name: "zero write timeout", maxConnections: 1, writeTimeoutMs: 0, wantErr: "server.writeTimeoutMs"},
 		{name: "negative write timeout", maxConnections: 1, writeTimeoutMs: -1, wantErr: "server.writeTimeoutMs"},
-		{name: "first overflowing write timeout", maxConnections: 1, writeTimeoutMs: maxWriteMs + 1, wantErr: "server.writeTimeoutMs"},
+		{name: "too long write timeout", maxConnections: 1, writeTimeoutMs: maxServerWriteTimeoutMs + 1, wantErr: "server.writeTimeoutMs"},
 		{name: "max int64 write timeout", maxConnections: 1, writeTimeoutMs: math.MaxInt64, wantErr: "server.writeTimeoutMs"},
 	}
 	for _, tt := range tests {
@@ -330,18 +327,6 @@ func TestServerPreAuthConfig(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("32-bit connection overflow", func(t *testing.T) {
-		if strconv.IntSize != 32 {
-			t.Skip("platform int accepts every positive int64")
-		}
-		for _, value := range []int64{maxInt + 1, (int64(1) << 32) + 1, math.MaxInt64} {
-			server := &Server{MaxConnections: value, WriteTimeoutMs: 1}
-			if err := server.Validate(); err == nil || !strings.Contains(err.Error(), "server.maxConnections") {
-				t.Fatalf("MaxConnections=%d: Validate error = %v, want platform range error", value, err)
-			}
-		}
-	})
 }
 
 func TestServerValidateHTTPCacheSize(t *testing.T) {

@@ -67,7 +67,7 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			cellAStarted <- captureTestGoroutineID()
 			runCell("A", 2)
 		}()
-		requireSelectBlockedGoroutine(t, cellAStarted, "cell A weighted acquisition")
+		requireSelectBlockedGoroutine(t, cellAStarted, "cell A weighted acquisition", acquireFrame)
 		releaseFirst()
 		// A is already queued. Observe B's own goroutine before releasing capacity.
 		cellBStarted := make(chan uint64, 1)
@@ -75,7 +75,7 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			cellBStarted <- captureTestGoroutineID()
 			runCell("B", 1)
 		}()
-		requireSelectBlockedGoroutine(t, cellBStarted, "cell B weighted acquisition")
+		requireSelectBlockedGoroutine(t, cellBStarted, "cell B weighted acquisition", acquireFrame)
 		releaseSecond()
 
 		deadline := time.NewTimer(turnBudget)
@@ -130,7 +130,7 @@ func TestFetchAccountingFairTurnAndObligationBounds(t *testing.T) {
 			waiterResult <- waitErr
 		}()
 		releaseFirst()
-		requireSelectBlockedGoroutine(t, waiterStarted, "weight-two acquisition")
+		requireSelectBlockedGoroutine(t, waiterStarted, "weight-two acquisition", acquireFrame)
 
 		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		releaseProbe, probeErr := admission.Acquire(probeCtx, 1)
