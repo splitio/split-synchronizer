@@ -387,9 +387,16 @@ func (s *cellGenerationSource) Pin(ctx context.Context) (controllers.GenerationP
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if s.fenced != nil && s.fenced.Load() {
+		return nil, ErrGenerationClosed
+	}
 	pinned, err := s.generations.Pin()
 	if err != nil {
 		return nil, err
+	}
+	// Shutdown may have started between the check above and the pin.
+	if s.fenced != nil && s.fenced.Load() {
+		return nil, errors.Join(ErrGenerationClosed, pinned.Release())
 	}
 	snapshot, err := pinned.Snapshot()
 	if err != nil {

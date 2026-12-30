@@ -53,9 +53,15 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 	if err != nil {
 		return adminCommon.CellSnapshotSource{}, err
 	}
+	if r.fenced.Load() {
+		return adminCommon.CellSnapshotSource{}, fmt.Errorf("cell %q snapshot is unavailable: %w", reference, ErrGenerationClosed)
+	}
 	pin, err := cell.generations.Pin()
 	if err != nil {
 		return adminCommon.CellSnapshotSource{}, fmt.Errorf("cell %q snapshot is unavailable: %w", reference, err)
+	}
+	if r.fenced.Load() { // shutdown may have started between the check above and the pin
+		return adminCommon.CellSnapshotSource{}, errors.Join(fmt.Errorf("cell %q snapshot is unavailable: %w", reference, ErrGenerationClosed), pin.Release())
 	}
 	serving, err := pin.Snapshot()
 	if err != nil {

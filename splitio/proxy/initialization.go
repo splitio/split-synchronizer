@@ -352,8 +352,10 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 	if err != nil {
 		return err
 	}
+	var redisStop func(context.Context) error
 	if redisWriter != nil {
-		defer stopRedisState(redisWriter, logger, stopWaitBound(cfg.Storage.Redis, cfg.Storage.Redis.Connection))
+		redisStop = newRedisStateStopper(redisWriter, logger, stopWaitBound(cfg.Storage.Redis, cfg.Storage.Redis.Connection))
+		defer func() { _ = redisStop(context.Background()) }()
 	}
 	largeSegmentStorage := inmemory.NewLargeSegmentsStorage()
 
@@ -584,14 +586,23 @@ func startWithContext(ctx context.Context, logger logging.LoggerInterface, cfg *
 		proxyOptions.ImpressionListener.Start()
 	}
 
+	proxyAPI := New(proxyOptions)
+	coordinator := &shutdownCoordinator{
+		intake:    []func(context.Context) error{proxyAPI.Shutdown, adminServer.Shutdown},
+		redisStop: redisStop,
+		logger:    logger,
+	}
+	rtm.RegisterShutdownHooks(coordinator.stopIntake, coordinator.drain)
+	if redisWriter != nil {
+		rtm.ExtendShutdownDeadline(stopWaitBound(cfg.Storage.Redis, cfg.Storage.Redis.Connection))
+	}
+
 	bootAdminServer.stop()
 	go func() {
 		if err := adminServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error(fmt.Sprintf("admin server stopped: %v", err))
 		}
 	}()
-
-	proxyAPI := New(proxyOptions)
 	go proxyAPI.Start()
 
 	rtm.RegisterShutdownHandler()

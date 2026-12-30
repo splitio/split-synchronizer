@@ -1,9 +1,12 @@
 package common
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
+	stdsync "sync"
 	"syscall"
 	"time"
 
@@ -41,6 +44,10 @@ type RuntimeImpl struct {
 	osSignals          chan os.Signal
 	appMonitor         application.MonitorIterface
 	servicesMonitor    services.MonitorIterface
+	shutdownOnce       stdsync.Once
+	shutdownTimeout    time.Duration
+	shutdownIntake     func(context.Context) error
+	shutdownDrain      func(context.Context) error
 }
 
 // NewRuntime constructs a RuntimeImpl object
@@ -67,6 +74,7 @@ func NewRuntime(
 		osSignals:          make(chan os.Signal, 1),
 		appMonitor:         appMonitor,
 		servicesMonitor:    servicesMonitor,
+		shutdownTimeout:    30 * time.Second,
 	}
 }
 
@@ -93,26 +101,109 @@ func (r *RuntimeImpl) Uptime() time.Duration {
 	return time.Now().Sub(r.startup)
 }
 
-// Shutdown stops sends a SIGTERM to the current process
-func (r *RuntimeImpl) Shutdown() {
-	r.logger.Info("\n\n * Starting graceful shutdown")
-	r.logger.Info(" * Waiting goroutines stop")
-	if r.slackWriter != nil {
-		message, attachments := buildSlackShutdownMessage(r.dashboardTitle, false)
-		r.slackWriter.PostNow(message, attachments)
-	}
-	r.syncManager.Stop()
-	if r.impListener != nil {
-		r.impListener.Stop(true)
-	}
-	r.appMonitor.Stop()
-	r.servicesMonitor.Stop()
-
-	r.logger.Info(" * Shutdown complete - see you soon!")
-	r.blocker <- struct{}{}
+// RegisterShutdownHooks installs context-aware intake and terminal-drain hooks before serving starts.
+// Hooks must honor the supplied context. Terminal drain runs even after expiry so residual accounting is emitted.
+func (r *RuntimeImpl) RegisterShutdownHooks(intake, drain func(context.Context) error) {
+	r.shutdownIntake = intake
+	r.shutdownDrain = drain
 }
 
-// Block puts the current goroutine on hold until Shutdown is complete
+// ExtendShutdownDeadline adds time to the shutdown deadline for a drain that has its own bound. Call it before
+// serving starts.
+func (r *RuntimeImpl) ExtendShutdownDeadline(extra time.Duration) {
+	r.shutdownTimeout += extra
+}
+
+func runLegacyShutdownStep(ctx context.Context, step func()) {
+	if step == nil || ctx.Err() != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		step()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// listenerDrainer is a listener that can close admission and count its unfinished work after a deadline.
+type listenerDrainer interface {
+	Drain(context.Context) error
+	LossCounters() impressionlistener.ListenerLossCounters
+}
+
+// stopListener stops the listener within the deadline. On expiry it still closes admission and logs what was left.
+func (r *RuntimeImpl) stopListener(ctx context.Context) {
+	runLegacyShutdownStep(ctx, func() { _ = r.impListener.Stop(true) })
+	drainer, ok := r.impListener.(listenerDrainer)
+	if ctx.Err() == nil || !ok {
+		return
+	}
+	_ = drainer.Drain(ctx) // the expired context makes this freeze the counts without waiting
+	r.logger.Warning(fmt.Sprintf("Impression listener shutdown: undrained=%d", drainer.LossCounters().Undrained))
+}
+
+// Shutdown stops intake, waits for requests and drains work under one absolute deadline.
+func (r *RuntimeImpl) Shutdown() {
+	r.shutdownOnce.Do(func() {
+		defer close(r.blocker)
+		r.logger.Info("\n\n * Starting graceful shutdown")
+		r.logger.Info(" * Waiting goroutines stop")
+		ctx, cancel := context.WithTimeout(context.Background(), r.shutdownTimeout)
+		defer cancel()
+		failed := false
+		hook := func(name string, run func(context.Context) error) {
+			if run == nil {
+				return
+			}
+			if err := run(ctx); err != nil {
+				failed = true
+				// Only a fixed reason is logged: an error text may carry URLs, paths or credentials.
+				reason := "error"
+				if errors.Is(err, context.DeadlineExceeded) {
+					reason = "deadline exceeded"
+				} else if errors.Is(err, context.Canceled) {
+					reason = "canceled"
+				}
+				r.logger.Warning(fmt.Sprintf(" * Shutdown %s failed: %s", name, reason))
+			}
+		}
+		hook("intake", r.shutdownIntake)
+		if r.slackWriter != nil {
+			runLegacyShutdownStep(ctx, func() {
+				message, attachments := buildSlackShutdownMessage(r.dashboardTitle, false)
+				r.slackWriter.PostNow(message, attachments)
+			})
+		}
+		if r.syncManager != nil {
+			runLegacyShutdownStep(ctx, r.syncManager.Stop)
+		}
+		if r.impListener != nil {
+			r.stopListener(ctx)
+		}
+		hook("drain", r.shutdownDrain)
+		if r.appMonitor != nil {
+			runLegacyShutdownStep(ctx, r.appMonitor.Stop)
+		}
+		if r.servicesMonitor != nil {
+			runLegacyShutdownStep(ctx, r.servicesMonitor.Stop)
+		}
+		if ctx.Err() != nil {
+			r.logger.Warning(" * Shutdown deadline reached; unfinished work was abandoned")
+			return
+		}
+		if failed {
+			r.logger.Warning(" * Shutdown finished with errors")
+			return
+		}
+		r.logger.Info(" * Shutdown complete - see you soon!")
+	})
+}
+
+// Block puts the current goroutine on hold until Shutdown is complete.
 func (r *RuntimeImpl) Block() {
 	<-r.blocker
 }

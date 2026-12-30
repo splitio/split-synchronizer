@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
@@ -42,6 +43,7 @@ type CellInitializationStatus struct {
 }
 
 type cellGenerationSource struct {
+	fenced      *atomic.Bool // the owning runtime's shutdown fence; nil for a source without a runtime
 	generations *GenerationSet
 	fetcher     service.SplitFetcher
 	strict      bool
@@ -50,6 +52,7 @@ type cellGenerationSource struct {
 type cellRuntime struct {
 	coordinator    cellRefreshCoordinator
 	owner          *MultiEnvironmentRuntime
+	restoreMutex   sync.Mutex
 	entry          *CellEntry
 	advanced       conf.AdvancedConfig
 	upstream       *api.SplitAPI
@@ -88,6 +91,9 @@ type MultiEnvironmentRuntime struct {
 	workerCancel context.CancelFunc
 	workers      sync.WaitGroup
 	workerCount  int
+	shutdownDone chan struct{}
+	shutdownErr  error
+	fenced       atomic.Bool // set once at shutdown; refuses new pins before any store is closed
 }
 
 // NewMultiEnvironmentRuntime constructs all cell dependencies atomically. Any
@@ -238,7 +244,7 @@ func newMultiEnvironmentRuntime(
 		runtime.cells[cellConfig.Reference] = cell
 		runtime.order = append(runtime.order, cellConfig.Reference)
 		cell.upstream = newSplitAPI(cellConfig.UpstreamAPIKey, advanced, logger, metadata)
-		cell.source = &cellGenerationSource{generations: cell.generations, fetcher: cell.upstream.SplitFetcher, strict: cfg.FlagSetStrictMatching}
+		cell.source = &cellGenerationSource{generations: cell.generations, fenced: &runtime.fenced, fetcher: cell.upstream.SplitFetcher, strict: cfg.FlagSetStrictMatching}
 	}
 	return runtime, "", nil
 }
@@ -298,42 +304,8 @@ func (r *MultiEnvironmentRuntime) resolve(reference string) (*cellRuntime, error
 	return cell, nil
 }
 
-// Close releases every constructed cell in reverse construction order. Real
-// Bolt paths are closed, never deleted, and diagnostics retain only cell names.
+// Close releases every constructed cell and preserves the legacy unbounded cleanup path.
+// Real Bolt paths are closed, never deleted, and diagnostics retain only cell names.
 func (r *MultiEnvironmentRuntime) Close() error {
-	if r == nil {
-		return nil
-	}
-	r.lifecycleMu.Lock()
-	if r.closed {
-		r.lifecycleMu.Unlock()
-		return nil
-	}
-	r.closed = true
-	if r.workerCancel != nil {
-		r.workerCancel()
-	}
-	if r.cancel != nil {
-		r.cancel()
-	}
-	r.lifecycleMu.Unlock()
-	r.workers.Wait()
-
-	var errs []error
-	for i := len(r.order) - 1; i >= 0; i-- {
-		reference := r.order[i]
-		cell := r.cells[reference]
-		if cell == nil {
-			continue
-		}
-		if err := cell.dropPending(); err != nil {
-			errs = append(errs, fmt.Errorf("cell %q pending discard failed: %w", reference, err))
-		}
-		if cell.generations != nil {
-			if err := cell.generations.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("cell %q generation close failed", reference))
-			}
-		}
-	}
-	return errors.Join(errs...)
+	return r.Shutdown(context.Background())
 }
