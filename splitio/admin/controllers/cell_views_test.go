@@ -158,7 +158,7 @@ func waitForCellViewSignal(t *testing.T, signal <-chan struct{}, description str
 }
 
 func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
-	t.Run("health JSON includes per-class success without credentials", func(t *testing.T) {
+	t.Run("health JSON includes per-class success", func(t *testing.T) {
 		flagsAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 		segmentsAt := flagsAt.Add(time.Minute)
 		provider := cellViewHealthProviderFunc(func() []adminCommon.CellHealth {
@@ -186,7 +186,6 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, response.Code)
 		assert.JSONEq(t, `[{"cell":"cell-a","ready":true,"serving":false,"degraded":true,"restartRequired":true,"lastError":"refresh flags failed","lastSuccess":{"flags":"2026-12-28T10:00:00Z","ruleBasedSegments":"2026-12-28T10:01:00Z","segments":"2026-12-28T10:01:00Z"}}]`, response.Body.String())
-		assert.NotContains(t, response.Body.String(), "Authorization")
 	})
 
 	t.Run("scope precedes admission and legacy cell overlap shares one gate", func(t *testing.T) {
@@ -324,7 +323,9 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 				Release: func() error { releases.Add(1); return nil },
 			}, nil
 		})
-		controller := NewSnapshotController(logging.NewLogger(nil), nil, "", "", nil).
+		var logs bytes.Buffer
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: &logs})
+		controller := NewSnapshotController(logger, nil, "", "", nil).
 			WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
 		response := httptest.NewRecorder()
 		cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
@@ -332,6 +333,8 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		assert.Equal(t, http.StatusInternalServerError, response.Code)
 		assert.Equal(t, int32(1), releases.Load())
 		assert.NotContains(t, response.Body.String(), "secret")
+		assert.Contains(t, logs.String(), `cell "cell-a" snapshot export failed: error reading data`)
+		assert.NotContains(t, logs.String(), "secret")
 	})
 
 	for _, mode := range []string{"write", "close", "open"} {
@@ -433,4 +436,28 @@ func TestCellSnapshotDiagnosticsDoNotExposeSourceErrors(t *testing.T) {
 	cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
 	require.Equal(t, http.StatusOK, response.Code)
 	require.NotContains(t, logs.String(), "sensitive local path")
+}
+
+type cellViewCountingRuntime struct {
+	cellViewBlockingRuntime
+	shutdowns chan struct{}
+}
+
+func (r *cellViewCountingRuntime) Shutdown() { r.shutdowns <- struct{}{} }
+
+func TestRepeatedGracefulStopShutsDownOnce(t *testing.T) {
+	runtime := &cellViewCountingRuntime{shutdowns: make(chan struct{}, 3)}
+	router := gin.New()
+	NewShutdownController(runtime).Register(router.Group("/shutdown"))
+	for i := 0; i < 3; i++ {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/shutdown/stop/graceful", nil))
+		require.Equal(t, http.StatusOK, response.Code)
+	}
+	waitForCellViewSignal(t, runtime.shutdowns, "runtime shutdown")
+	select {
+	case <-runtime.shutdowns:
+		t.Fatal("a repeated stop request started another shutdown")
+	case <-time.After(100 * time.Millisecond):
+	}
 }

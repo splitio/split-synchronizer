@@ -137,7 +137,9 @@ func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
 	ctx.Writer.Write(encodedSnap)
 }
 
-func cellSnapshotError(ctx *gin.Context, message string) {
+func (c *SnapshotController) cellSnapshotError(ctx *gin.Context, message string) {
+	// Only the fixed reason is logged: an error text may carry paths or credentials.
+	c.logger.Error(fmt.Sprintf("cell %q snapshot export failed: %s", ctx.Param("cell"), message))
 	ctx.JSON(http.StatusInternalServerError, gin.H{"error": message})
 }
 
@@ -164,17 +166,17 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 	}
 	defer func() { _ = release() }()
 	if err != nil {
-		cellSnapshotError(ctx, "error reading data")
+		c.cellSnapshotError(ctx, "error reading data")
 		return
 	}
 	if source.Snapshotter == nil || source.Cell == nil || source.Release == nil {
-		cellSnapshotError(ctx, "error reading data")
+		c.cellSnapshotError(ctx, "error reading data")
 		return
 	}
 
 	b, contentID, err := c.rawSnapshot(source.Snapshotter, source.FlagSpecVersion, source.FlagSets)
 	if err != nil {
-		cellSnapshotError(ctx, "error reading data")
+		c.cellSnapshotError(ctx, "error reading data")
 		return
 	}
 	s, err := snapshot.New(snapshot.Metadata{
@@ -186,18 +188,18 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 		Cell:            source.Cell,
 	}, b)
 	if err != nil {
-		cellSnapshotError(ctx, "error building snapshot")
+		c.cellSnapshotError(ctx, "error building snapshot")
 		return
 	}
 	encodedSnap, err := s.Encode()
 	if err != nil {
-		cellSnapshotError(ctx, "error encoding snapshot")
+		c.cellSnapshotError(ctx, "error encoding snapshot")
 		return
 	}
 
 	scratch, err := newSnapshotScratch()
 	if err != nil {
-		cellSnapshotError(ctx, "error writing snapshot")
+		c.cellSnapshotError(ctx, "error writing snapshot")
 		return
 	}
 	scratchName := scratch.Name()
@@ -208,21 +210,21 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 	}
 	if writeErr != nil {
 		_ = scratch.Close()
-		cellSnapshotError(ctx, "error writing snapshot")
+		c.cellSnapshotError(ctx, "error writing snapshot")
 		return
 	}
 	if err := scratch.Close(); err != nil {
-		cellSnapshotError(ctx, "error writing snapshot")
+		c.cellSnapshotError(ctx, "error writing snapshot")
 		return
 	}
 	if err := release(); err != nil {
-		cellSnapshotError(ctx, "error releasing snapshot")
+		c.cellSnapshotError(ctx, "error releasing snapshot")
 		return
 	}
 
 	file, err := os.Open(scratchName) //nolint:gosec // our own temporary file
 	if err != nil {
-		cellSnapshotError(ctx, "error reading snapshot")
+		c.cellSnapshotError(ctx, "error reading snapshot")
 		return
 	}
 	defer file.Close()

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -14,7 +15,8 @@ const (
 
 // ShutdownController bundles handlers that can shut down the synchronizer app
 type ShutdownController struct {
-	runtime common.Runtime
+	runtime  common.Runtime
+	graceful sync.Once
 }
 
 // NewShutdownController instantiates a shutdown request handling controller
@@ -36,7 +38,7 @@ func (c *ShutdownController) stopProcess(ctx *gin.Context) {
 		toReturn = stopType
 		c.runtime.Kill()
 	case gracefulShutdown:
-		go c.runtime.Shutdown()
+		c.graceful.Do(func() { go c.runtime.Shutdown() })
 	default:
 		ctx.String(http.StatusBadRequest, "Invalid sign type: %s", toReturn)
 		return

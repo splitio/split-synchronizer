@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	commonSnapshot "github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
@@ -24,10 +23,6 @@ func (r *MultiEnvironmentRuntime) CellHealth() []adminCommon.CellHealth {
 	health := r.Health()
 	result := make([]adminCommon.CellHealth, 0, len(health))
 	for _, current := range health {
-		lastSuccess := make(map[string]time.Time, len(current.LastSuccess))
-		for class, at := range current.LastSuccess {
-			lastSuccess[class] = at
-		}
 		result = append(result, adminCommon.CellHealth{
 			Cell:            current.CellReference,
 			Ready:           current.Ready,
@@ -35,7 +30,7 @@ func (r *MultiEnvironmentRuntime) CellHealth() []adminCommon.CellHealth {
 			Degraded:        current.Degraded,
 			RestartRequired: current.RestartRequired,
 			LastError:       current.LastError,
-			LastSuccess:     lastSuccess,
+			LastSuccess:     current.LastSuccess,
 		})
 	}
 	return result

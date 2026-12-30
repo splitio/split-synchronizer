@@ -408,7 +408,11 @@ func TestNewServerCellRoutesUseSeparateAuthentication(t *testing.T) {
 func TestAdminServerShutdownDrainsRequests(t *testing.T) {
 	requestStarted := make(chan struct{})
 	releaseRequest := make(chan struct{})
-	admin := &AdminServer{server: &http.Server{Handler: http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+	admin := &AdminServer{server: &http.Server{Handler: http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/probe" { // answer intake probes so only the in-flight request blocks
+			response.WriteHeader(http.StatusNoContent)
+			return
+		}
 		close(requestStarted)
 		<-releaseRequest
 		response.WriteHeader(http.StatusNoContent)
@@ -438,7 +442,7 @@ func TestAdminServerShutdownDrainsRequests(t *testing.T) {
 	go func() { shutdownDone <- admin.Shutdown(ctx) }()
 	freshClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	require.Eventually(t, func() bool {
-		response, err := freshClient.Get(url)
+		response, err := freshClient.Get(url + "/probe")
 		if err != nil {
 			return true
 		}
