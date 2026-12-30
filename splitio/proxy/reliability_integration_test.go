@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-toolkit/v5/logging"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
@@ -574,6 +577,167 @@ func TestPublishImportFlightPublishOutcomeCleanup(t *testing.T) {
 		require.Equal(t, uint64(2), manifest.Generation)
 		require.Equal(t, manifest.Generation, uint64(serving.Identity.Number), "durable and serving generations remain aligned")
 	})
+}
+
+func newOfflineImportFailureFixture(t *testing.T) (*MultiEnvironmentRuntime, *cellRuntime, string, *snapshot.CellSnapshotMetadata) {
+	t.Helper()
+	runtime, _ := newRefreshRuntime(t)
+	require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+	cell, err := runtime.resolve("cell-a")
+	require.NoError(t, err)
+	path := cellSnapshotFile(t, runtime, "cell-a", nil)
+	snap, err := snapshot.DecodeFromFile(path)
+	require.NoError(t, err)
+	return runtime, cell, path, snap.Meta().Cell
+}
+
+func requireCellGenerationOneState(t *testing.T, runtime *MultiEnvironmentRuntime, cell *cellRuntime) {
+	t.Helper()
+	require.Equal(t, int64(1), servingGeneration(t, runtime, "cell-a").Identity.Number)
+	manifest, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), manifest.Generation)
+	require.Nil(t, cell.pending)
+}
+
+func newOfflineImportCandidate(t *testing.T) *persistent.BoltDBWrapper {
+	t.Helper()
+	db, err := newBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := db.Discard(); err != nil && !errors.Is(err, bolt.ErrDatabaseNotOpen) {
+			t.Errorf("discard import candidate cleanup: %v", err)
+		}
+	})
+	return db
+}
+
+func requireOfflineImportCandidateDiscarded(t *testing.T, db *persistent.BoltDBWrapper) {
+	t.Helper()
+	require.ErrorIs(t, db.View(func(*bolt.Tx) error { return nil }), bolt.ErrDatabaseNotOpen)
+}
+
+func TestOfflineImportFailureCleanup(t *testing.T) {
+	t.Run("malformed snapshot leaves state unchanged", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		path := filepath.Join(t.TempDir(), "malformed.snapshot")
+		require.NoError(t, os.WriteFile(path, []byte("not a snapshot"), 0o600))
+		err := cell.restoreSnapshot(context.Background(), path)
+		require.ErrorContains(t, err, "refresh failed at snapshot decode")
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("payload open failure leaves state unchanged", func(t *testing.T) {
+		runtime, cell, path, _ := newOfflineImportFailureFixture(t)
+		openErr := errors.New("injected snapshot payload open failure")
+		previousOpen := newBoltWrapper
+		newBoltWrapper = func(string, *bolt.Options) (*persistent.BoltDBWrapper, error) { return nil, openErr }
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+		err := cell.restoreSnapshot(context.Background(), path)
+		require.ErrorContains(t, err, "refresh failed at snapshot payload")
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("missing owner discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		owner := cell.owner
+		cell.owner = nil
+		t.Cleanup(func() { cell.owner = owner })
+		err := cell.publishImport(context.Background(), db, metadata)
+		cell.owner = owner
+		require.ErrorContains(t, err, "refresh failed at import registration")
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("canceled publish import discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := cell.publishImport(ctx, db, metadata)
+		require.ErrorIs(t, err, context.Canceled)
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("canceled flight discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := cell.publishImportFlight(ctx, db, metadata)
+		require.ErrorIs(t, err, context.Canceled)
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("restart required refuses the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		cell.health.markRestartRequired()
+		err := cell.publishImportFlight(context.Background(), db, metadata)
+		require.ErrorIs(t, err, errCellRestartRequired)
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("durable read failure discards the candidate", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		db := newOfflineImportCandidate(t)
+		durableErr := errors.New("injected durable read failure")
+		previousOpen := newBoltWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			if path == cell.entry.BoltPath() {
+				return nil, durableErr
+			}
+			return previousOpen(path, options)
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+		err := cell.publishImportFlight(context.Background(), db, metadata)
+		require.ErrorIs(t, err, durableErr)
+		require.ErrorContains(t, err, "refresh failed at durable state")
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("active candidate conflict discards the import", func(t *testing.T) {
+		runtime, cell, _, metadata := newOfflineImportFailureFixture(t)
+		candidate, err := cell.generations.TryStartCandidate()
+		require.NoError(t, err)
+		t.Cleanup(candidate.Abort)
+		db := newOfflineImportCandidate(t)
+		err = cell.publishImportFlight(context.Background(), db, metadata)
+		require.ErrorContains(t, err, "refresh failed at candidate")
+		requireOfflineImportCandidateDiscarded(t, db)
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+}
+
+func TestDirectImportPostPublicationCleanupRetainsLiveStores(t *testing.T) {
+	runtime, cell, path, _ := newOfflineImportFailureFixture(t)
+	var candidateDB *persistent.BoltDBWrapper
+	capturePostPublicationCandidate(t, &candidateDB)
+	closeErr := injectPostPublicationCleanupFailure(t, cell)
+
+	err := cell.restoreSnapshot(context.Background(), path)
+	require.ErrorIs(t, err, closeErr)
+	var cleanupErr *postPublicationCleanupError
+	require.ErrorAs(t, err, &cleanupErr)
+	require.Nil(t, cell.pending)
+	require.False(t, cell.health.restartRequired())
+	health := cellHealth(t, runtime, "cell-a")
+	require.NotEmpty(t, health.LastError)
+	require.False(t, health.RestartRequired)
+	require.NotNil(t, candidateDB)
+	require.NoError(t, candidateDB.View(func(*bolt.Tx) error { return nil }))
+	serving := servingGeneration(t, runtime, "cell-a")
+	require.Equal(t, int64(2), serving.Identity.Number)
+	require.Same(t, candidateDB, serving.Stores[cellDatabaseStore])
+	manifest, err := durableManifest(t, runtime, "cell-a")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), manifest.Generation)
 }
 
 type malformedCorpusBody struct {
