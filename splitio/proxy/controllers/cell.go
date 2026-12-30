@@ -161,6 +161,24 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			return
 		}
 
+		var returnCopyCharge int64
+		writeSucceeded := false
+		chargeReturnCopy := func(size int64) error {
+			if err := permit.Charge(size); err != nil {
+				return err
+			}
+			returnCopyCharge += size
+			return nil
+		}
+		defer func() {
+			if writeSucceeded || returnCopyCharge == 0 {
+				return
+			}
+			if err := permit.Rollback(returnCopyCharge); err != nil {
+				_ = ctx.Error(err) // Record the rollback failure without changing the response.
+			}
+		}()
+
 		captured := false
 		leader := true
 		var additionalCharge int64
@@ -186,7 +204,7 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			response, err = captureResponse(ctx.Request.Context())
 		} else {
 			ctx.Set(generationKeyContextKey, key)
-			cached, hit, cacheErr := responses.GetCharged(key, permit.Charge)
+			cached, hit, cacheErr := responses.GetCharged(key, chargeReturnCopy)
 			if cacheErr != nil {
 				ctx.Abort()
 				serveGenerationError(ctx, cacheErr, logger)
@@ -194,14 +212,18 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			}
 			if hit {
 				ctx.Abort()
-				finishGenerationWrite(ctx, cached, 0)
+				if err := finishGenerationWrite(ctx, cached, 0); err != nil {
+					_ = ctx.Error(err) // Surface the write error to post-handler observers.
+					return
+				}
+				writeSucceeded = true
 				return
 			}
 
 			leader = false
 			response, err = coalescer.DoCharged(ctx.Request.Context(), key, func(leaderCtx context.Context) (caching.GenerationResponse, error) {
 				leader = true
-				cached, hit, cacheErr := responses.GetCharged(key, permit.Charge)
+				cached, hit, cacheErr := responses.GetCharged(key, chargeReturnCopy)
 				if cacheErr != nil {
 					return caching.GenerationResponse{}, cacheErr
 				}
@@ -224,7 +246,7 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 					}
 				}
 				return candidate, nil
-			}, permit.Charge)
+			}, chargeReturnCopy)
 		}
 		ctx.Abort()
 		if err != nil {
@@ -232,18 +254,26 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			return
 		}
 		var charge int64
-		if captured && leader {
+		if !cacheable {
+			charge = caching.RetainedGenerationResponseSize(response) + additionalCharge
+		} else if captured && leader {
 			// Capture already charged the body bytes; only the non-body retained overhead remains.
 			charge = additionalCharge
 		}
-		finishGenerationWrite(ctx, response, charge)
+		if err := finishGenerationWrite(ctx, response, charge); err != nil {
+			_ = ctx.Error(err) // Surface the write error to post-handler observers.
+			return
+		}
+		writeSucceeded = true
 	}
 }
 
-func finishGenerationWrite(ctx *gin.Context, response caching.GenerationResponse, charge int64) {
-	if err := writeGenerationResponse(ctx, response, charge); err != nil && errors.Is(err, middleware.ErrAdmissionOverloaded) {
+func finishGenerationWrite(ctx *gin.Context, response caching.GenerationResponse, charge int64) error {
+	err := writeGenerationResponse(ctx, response, charge)
+	if err != nil && errors.Is(err, middleware.ErrAdmissionOverloaded) {
 		abortCellOverloaded(ctx)
 	}
+	return err
 }
 
 func prepareGenerationFlagSets(ctx *gin.Context, pin GenerationPin) []string {
