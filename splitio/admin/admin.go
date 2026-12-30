@@ -50,12 +50,8 @@ type Options struct {
 	FlagSetsFilter []string
 	// CellHealthProvider enables cell health on the existing authenticated admin group.
 	CellHealthProvider adminCommon.CellHealthProvider
-	// CellSnapshotProvider enables selected-cell exports on a separately authenticated group.
+	// CellSnapshotProvider enables selected-cell exports on the authenticated admin group.
 	CellSnapshotProvider adminCommon.CellSnapshotProvider
-	// CellSnapshotAuth authenticates SDK scope without inheriting admin Basic Auth.
-	CellSnapshotAuth gin.HandlerFunc
-	// CellSnapshotReference returns the exact cell reference authenticated by CellSnapshotAuth.
-	CellSnapshotReference func(*gin.Context) string
 }
 
 type AdminServer struct {
@@ -77,9 +73,6 @@ func warnIfAdminUnauthenticated(logger logging.LoggerInterface, host string, por
 
 // NewServer instantiates a new admin server
 func NewServer(options *Options) (*AdminServer, error) {
-	if options.CellSnapshotProvider != nil && (options.CellSnapshotAuth == nil || options.CellSnapshotReference == nil) {
-		return nil, fmt.Errorf("cell snapshot provider requires authentication and authenticated cell reference")
-	}
 	warnIfAdminUnauthenticated(options.Logger, options.Host, options.Port, options.Username, options.Password)
 
 	router := gin.New()
@@ -144,8 +137,8 @@ func NewServer(options *Options) (*AdminServer, error) {
 		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter)
 		snapshotController.Register(admin)
 		if options.CellSnapshotProvider != nil {
-			snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider, options.CellSnapshotReference)
-			snapshotController.RegisterCellSnapshots(router.Group(baseAdminPath+"/cells", options.CellSnapshotAuth))
+			snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider)
+			snapshotController.RegisterCellSnapshots(admin)
 		}
 	}
 

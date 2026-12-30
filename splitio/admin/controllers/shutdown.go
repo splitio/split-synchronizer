@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"net/http"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
@@ -42,7 +43,13 @@ func (c *ShutdownController) stopProcess(ctx *gin.Context) {
 			ctx.String(http.StatusOK, "Shutdown already in progress")
 			return
 		}
+		// Send the whole response first: the process may exit as soon as Shutdown completes.
+		body := "Signal has been sent: "
+		ctx.Header("Content-Length", strconv.Itoa(len(body)))
+		ctx.String(http.StatusOK, body)
+		ctx.Writer.Flush()
 		go c.runtime.Shutdown()
+		return
 	default:
 		ctx.String(http.StatusBadRequest, "Invalid sign type: %s", toReturn)
 		return

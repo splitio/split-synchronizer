@@ -36,7 +36,7 @@ func (r *MultiEnvironmentRuntime) CellHealth() []adminCommon.CellHealth {
 	return result
 }
 
-// CellSnapshot pins exactly the authenticated cell's complete serving generation. The caller owns Release.
+// CellSnapshot pins exactly the requested cell's complete serving generation. The caller owns Release.
 func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference string) (adminCommon.CellSnapshotSource, error) {
 	if ctx == nil {
 		return adminCommon.CellSnapshotSource{}, errors.New("cell snapshot requires a context")
@@ -45,6 +45,9 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 		return adminCommon.CellSnapshotSource{}, err
 	}
 	cell, err := r.resolve(reference)
+	if errors.Is(err, ErrUnknownCellReference) {
+		return adminCommon.CellSnapshotSource{}, fmt.Errorf("%w: %w", adminCommon.ErrUnknownCell, err)
+	}
 	if err != nil {
 		return adminCommon.CellSnapshotSource{}, err
 	}
@@ -88,10 +91,8 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 		}
 	}
 	return adminCommon.CellSnapshotSource{
-		Snapshotter:     snapshotter,
-		FlagSpecVersion: serving.FlagSpecVersion,
-		FlagSets:        append([]string(nil), serving.FlagSets...),
-		Cell:            metadata,
-		Release:         pin.Release,
+		Snapshotter: snapshotter,
+		Cell:        metadata,
+		Release:     pin.Release,
 	}, nil
 }

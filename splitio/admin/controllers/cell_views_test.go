@@ -4,15 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -95,31 +93,6 @@ func (w *cellViewReleaseCheckingWriter) Write(p []byte) (int, error) {
 	return w.ResponseRecorder.Write(p)
 }
 
-type cellViewScratch struct {
-	*os.File
-	writeErr      error
-	closeErr      error
-	removeOnClose bool
-}
-
-func (s *cellViewScratch) Write(p []byte) (int, error) {
-	if s.writeErr != nil {
-		return 0, s.writeErr
-	}
-	return s.File.Write(p)
-}
-
-func (s *cellViewScratch) Close() error {
-	closeErr := s.File.Close()
-	if s.removeOnClose {
-		_ = os.Remove(s.Name())
-	}
-	if s.closeErr != nil {
-		return s.closeErr
-	}
-	return closeErr
-}
-
 func completeCellViewMetadata() *snapshot.CellSnapshotMetadata {
 	return &snapshot.CellSnapshotMetadata{
 		Schema:          snapshot.CellSnapshotMetadataSchema,
@@ -144,7 +117,7 @@ func cellViewSnapshotRouter(controller *SnapshotController) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	controller.Register(router.Group("/admin"))
-	controller.RegisterCellSnapshots(router.Group("/admin/cells"))
+	controller.RegisterCellSnapshots(router.Group("/admin"))
 	return router
 }
 
@@ -188,15 +161,15 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		assert.JSONEq(t, `[{"cell":"cell-a","ready":true,"serving":false,"degraded":true,"restartRequired":true,"lastError":"refresh flags failed","lastSuccess":{"flags":"2026-12-28T10:00:00Z","ruleBasedSegments":"2026-12-28T10:01:00Z","segments":"2026-12-28T10:01:00Z"}}]`, response.Body.String())
 	})
 
-	t.Run("scope precedes admission and legacy cell overlap shares one gate", func(t *testing.T) {
+	t.Run("legacy export is not limited and unknown cells are not found", func(t *testing.T) {
 		blocking := &cellViewBlockingSnapshotter{started: make(chan struct{}), unblock: make(chan struct{})}
 		var providerCalls atomic.Int32
 		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
 			providerCalls.Add(1)
-			return adminCommon.CellSnapshotSource{}, errors.New("provider must not be called")
+			return adminCommon.CellSnapshotSource{}, fmt.Errorf("source: %w", adminCommon.ErrUnknownCell)
 		})
 		controller := NewSnapshotController(logging.NewLogger(nil), blocking, "legacy-hash", "1.3", nil).
-			WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+			WithCellSnapshotProvider(provider)
 		router := cellViewSnapshotRouter(controller)
 
 		legacyResponse := httptest.NewRecorder()
@@ -217,19 +190,51 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 			t.Fatal("timed out waiting for legacy source materialization")
 		}
 
-		mismatch := httptest.NewRecorder()
-		router.ServeHTTP(mismatch, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-b/snapshot", nil))
-		overlap := httptest.NewRecorder()
-		router.ServeHTTP(overlap, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+		unknown := httptest.NewRecorder()
+		router.ServeHTTP(unknown, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-b/snapshot", nil))
 
 		unblock()
 		waitForCellViewSignal(t, legacyDone, "legacy response")
 
 		assert.Equal(t, http.StatusOK, legacyResponse.Code)
-		assert.Equal(t, http.StatusForbidden, mismatch.Code, "scope must be rejected before the occupied export gate")
+		assert.Equal(t, http.StatusNotFound, unknown.Code, "a running legacy export must not limit cell exports")
+		assert.Equal(t, int32(1), providerCalls.Load())
+	})
+
+	t.Run("one cell export at a time and legacy is unaffected", func(t *testing.T) {
+		legacy := &cellViewSnapshotter{raw: []byte("legacy state")}
+		blocking := &cellViewBlockingSnapshotter{started: make(chan struct{}), unblock: make(chan struct{})}
+		var providerCalls atomic.Int32
+		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+			providerCalls.Add(1)
+			return adminCommon.CellSnapshotSource{Snapshotter: blocking, Cell: completeCellViewMetadata(), Release: func() error { return nil }}, nil
+		})
+		controller := NewSnapshotController(logging.NewLogger(nil), legacy, "legacy-hash", "1.3", nil).
+			WithCellSnapshotProvider(provider)
+		router := cellViewSnapshotRouter(controller)
+
+		firstDone := make(chan struct{})
+		go func() {
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+			close(firstDone)
+		}()
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(blocking.unblock) }) }
+		defer unblock()
+		waitForCellViewSignal(t, blocking.started, "first cell export")
+
+		overlap := httptest.NewRecorder()
+		router.ServeHTTP(overlap, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+		legacyResponse := httptest.NewRecorder()
+		router.ServeHTTP(legacyResponse, httptest.NewRequest(http.MethodGet, "/admin/snapshot", nil))
+
+		unblock()
+		waitForCellViewSignal(t, firstDone, "first cell export to finish")
+
 		assert.Equal(t, http.StatusTooManyRequests, overlap.Code)
 		assert.Equal(t, "1", overlap.Header().Get("Retry-After"))
-		assert.Zero(t, providerCalls.Load(), "neither rejected request may materialize a cell source")
+		assert.Equal(t, http.StatusOK, legacyResponse.Code)
+		assert.Equal(t, int32(1), providerCalls.Load())
 	})
 
 	t.Run("cell export writes metadata and releases before streaming", func(t *testing.T) {
@@ -239,31 +244,15 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		provider := cellViewSnapshotProviderFunc(func(_ context.Context, reference string) (adminCommon.CellSnapshotSource, error) {
 			assert.Equal(t, "cell-a", reference)
 			return adminCommon.CellSnapshotSource{
-				Snapshotter:     db,
-				Hash:            "cell-hash",
-				FlagSpecVersion: "1.3",
-				FlagSets:        []string{"set-b", "set-a"},
-				Cell:            completeCellViewMetadata(),
-				Release:         func() error { releases.Add(1); return nil },
+				Snapshotter: db,
+				Hash:        "cell-hash",
+				Cell:        completeCellViewMetadata(),
+				Release:     func() error { releases.Add(1); return nil },
 			}, nil
 		})
 		controller := NewSnapshotController(logging.NewLogger(nil), nil, "", "", nil).
-			WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+			WithCellSnapshotProvider(provider)
 		router := cellViewSnapshotRouter(controller)
-
-		scratchDir := t.TempDir()
-		unrelated := filepath.Join(scratchDir, "unrelated.keep")
-		require.NoError(t, os.WriteFile(unrelated, []byte("keep"), 0o600))
-		originalFactory := newSnapshotScratch
-		defer func() { newSnapshotScratch = originalFactory }()
-		var ownedName string
-		newSnapshotScratch = func() (snapshotScratch, error) {
-			file, err := os.CreateTemp(scratchDir, "owned-*.snapshot")
-			if err == nil {
-				ownedName = file.Name()
-			}
-			return file, err
-		}
 
 		response := &cellViewReleaseCheckingWriter{ResponseRecorder: httptest.NewRecorder(), releases: &releases}
 		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
@@ -276,12 +265,6 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		assert.Contains(t, response.Header().Get("Content-Disposition"), `attachment; filename="split.proxy.`)
 		assert.Equal(t, "1.3", db.gotSpec)
 		assert.Equal(t, []string{"set-b", "set-a"}, db.gotSets)
-		assert.NotEmpty(t, ownedName)
-		_, err := os.Stat(ownedName)
-		assert.ErrorIs(t, err, os.ErrNotExist, "the owned scratch file must be removed after success")
-		contents, err := os.ReadFile(unrelated)
-		require.NoError(t, err)
-		assert.Equal(t, "keep", string(contents))
 
 		exported, err := snapshot.Decode(response.Body.Bytes())
 		require.NoError(t, err)
@@ -299,12 +282,12 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		var releases atomic.Int32
 		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
 			return adminCommon.CellSnapshotSource{
-				Snapshotter: db, Hash: "cell-hash", FlagSpecVersion: "1.3", Cell: completeCellViewMetadata(),
+				Snapshotter: db, Hash: "cell-hash", Cell: completeCellViewMetadata(),
 				Release: func() error { releases.Add(1); return nil },
 			}, nil
 		})
 		controller := NewSnapshotController(logging.NewLogger(nil), nil, "", "", nil).
-			WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+			WithCellSnapshotProvider(provider)
 		response := httptest.NewRecorder()
 		cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
 
@@ -319,14 +302,14 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		var releases atomic.Int32
 		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
 			return adminCommon.CellSnapshotSource{
-				Snapshotter: db, Hash: "cell-hash", FlagSpecVersion: "1.3", Cell: completeCellViewMetadata(),
+				Snapshotter: db, Hash: "cell-hash", Cell: completeCellViewMetadata(),
 				Release: func() error { releases.Add(1); return nil },
 			}, nil
 		})
 		var logs bytes.Buffer
 		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelError, ErrorWriter: &logs})
 		controller := NewSnapshotController(logger, nil, "", "", nil).
-			WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+			WithCellSnapshotProvider(provider)
 		response := httptest.NewRecorder()
 		cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
 
@@ -336,58 +319,6 @@ func TestCellAdminHealthAndSnapshotScope(t *testing.T) {
 		assert.Contains(t, logs.String(), `cell "cell-a" snapshot export failed: error reading data`)
 		assert.NotContains(t, logs.String(), "secret")
 	})
-
-	for _, mode := range []string{"write", "close", "open"} {
-		t.Run(mode+" scratch failure cleans only owned files and releases", func(t *testing.T) {
-			scratchDir := t.TempDir()
-			unrelated := filepath.Join(scratchDir, "unrelated.keep")
-			require.NoError(t, os.WriteFile(unrelated, []byte("keep"), 0o600))
-			originalFactory := newSnapshotScratch
-			defer func() { newSnapshotScratch = originalFactory }()
-			var ownedName string
-			newSnapshotScratch = func() (snapshotScratch, error) {
-				file, err := os.CreateTemp(scratchDir, "owned-*.snapshot")
-				if err != nil {
-					return nil, err
-				}
-				ownedName = file.Name()
-				wrapped := &cellViewScratch{File: file}
-				switch mode {
-				case "write":
-					wrapped.writeErr = syscall.ENOSPC
-				case "close":
-					wrapped.closeErr = errors.New("close secret")
-				case "open":
-					wrapped.removeOnClose = true
-				}
-				return wrapped, nil
-			}
-
-			db := &cellViewSnapshotter{raw: []byte("raw state"), contentID: "cell-content-id"}
-			var releases atomic.Int32
-			provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
-				return adminCommon.CellSnapshotSource{
-					Snapshotter: db, Hash: "cell-hash", FlagSpecVersion: "1.3", Cell: completeCellViewMetadata(),
-					Release: func() error { releases.Add(1); return nil },
-				}, nil
-			})
-			controller := NewSnapshotController(logging.NewLogger(nil), nil, "", "", nil).
-				WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
-			response := httptest.NewRecorder()
-			cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
-
-			assert.Equal(t, http.StatusInternalServerError, response.Code)
-			assert.Equal(t, int32(1), releases.Load())
-			assert.NotEmpty(t, ownedName)
-			_, err := os.Stat(ownedName)
-			assert.ErrorIs(t, err, os.ErrNotExist)
-			contents, err := os.ReadFile(unrelated)
-			require.NoError(t, err)
-			assert.Equal(t, "keep", string(contents))
-			assert.False(t, strings.Contains(response.Body.String(), ownedName), "response leaks a local path")
-			assert.NotContains(t, response.Body.String(), "secret")
-		})
-	}
 }
 
 func TestGracefulShutdownReturnsBeforeRuntimeStop(t *testing.T) {
@@ -426,12 +357,12 @@ func TestCellSnapshotDiagnosticsDoNotExposeSourceErrors(t *testing.T) {
 	db := &cellViewSnapshotter{raw: []byte("raw state"), idErr: errors.New("sensitive local path")}
 	provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
 		return adminCommon.CellSnapshotSource{
-			Snapshotter: db, FlagSpecVersion: "1.3", Cell: completeCellViewMetadata(),
+			Snapshotter: db, Cell: completeCellViewMetadata(),
 			Release: func() error { return nil },
 		}, nil
 	})
 	controller := NewSnapshotController(logger, nil, "", "", nil).
-		WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+		WithCellSnapshotProvider(provider)
 	response := httptest.NewRecorder()
 	cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
 	require.Equal(t, http.StatusOK, response.Code)
@@ -470,7 +401,7 @@ func TestRepeatedGracefulStopShutsDownOnce(t *testing.T) {
 func TestCellSnapshotSourceFailuresAreLoggedPerStage(t *testing.T) {
 	complete := func() adminCommon.CellSnapshotSource {
 		return adminCommon.CellSnapshotSource{
-			Snapshotter: &cellViewSnapshotter{raw: []byte("raw state")}, Hash: "cell-hash", FlagSpecVersion: "1.3",
+			Snapshotter: &cellViewSnapshotter{raw: []byte("raw state")}, Hash: "cell-hash",
 			Cell: completeCellViewMetadata(), Release: func() error { return nil },
 		}
 	}
@@ -506,7 +437,7 @@ func TestCellSnapshotSourceFailuresAreLoggedPerStage(t *testing.T) {
 				return tc.source()
 			})
 			controller := NewSnapshotController(logger, nil, "", "", nil).
-				WithCellSnapshotProvider(provider, func(*gin.Context) string { return "cell-a" })
+				WithCellSnapshotProvider(provider)
 			response := httptest.NewRecorder()
 			cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
 
@@ -516,4 +447,71 @@ func TestCellSnapshotSourceFailuresAreLoggedPerStage(t *testing.T) {
 			assert.NotContains(t, logs.String(), "secret")
 		})
 	}
+}
+
+func TestGracefulStopResponseIsSentBeforeHandlerReturns(t *testing.T) {
+	runtime := &cellViewCountingRuntime{shutdowns: make(chan struct{}, 1)}
+	router := gin.New()
+	NewShutdownController(runtime).Register(router.Group("/shutdown"))
+	exit := make(chan struct{})
+	// Holding the handler open stands for a process that exits as soon as Shutdown completes.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(w, r)
+		<-exit
+	}))
+	defer server.Close()
+	defer close(exit)
+
+	response, err := (&http.Client{Timeout: time.Second}).Get(server.URL + "/shutdown/stop/graceful")
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, "Signal has been sent: ", string(body))
+	waitForCellViewSignal(t, runtime.shutdowns, "runtime shutdown")
+}
+
+func TestCellSnapshotCleanupAndCancellationDiagnostics(t *testing.T) {
+	serve := func(t *testing.T, source adminCommon.CellSnapshotSource, sourceErr error) string {
+		var logs bytes.Buffer
+		logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelWarning, ErrorWriter: &logs, WarningWriter: &logs})
+		provider := cellViewSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+			return source, sourceErr
+		})
+		controller := NewSnapshotController(logger, nil, "", "", nil).
+			WithCellSnapshotProvider(provider)
+		response := httptest.NewRecorder()
+		cellViewSnapshotRouter(controller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+		require.Equal(t, http.StatusInternalServerError, response.Code)
+		return logs.String()
+	}
+
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error()+" is not logged", func(t *testing.T) {
+			assert.Empty(t, serve(t, adminCommon.CellSnapshotSource{}, fmt.Errorf("source: %w", cause)))
+		})
+	}
+
+	t.Run("deferred release failure is logged", func(t *testing.T) {
+		logs := serve(t, adminCommon.CellSnapshotSource{
+			Snapshotter: &cellViewSnapshotter{idErr: errors.New("content secret"), rawErr: errors.New("raw secret")}, Cell: completeCellViewMetadata(),
+			Release: func() error { return errors.New("release secret") },
+		}, nil)
+		assert.Contains(t, logs, `cell "cell-a" snapshot release failed`)
+		assert.NotContains(t, logs, "secret")
+	})
+}
+
+func TestLegacySnapshotContentIDWarningKeepsItsError(t *testing.T) {
+	var logs bytes.Buffer
+	logger := logging.NewLogger(&logging.LoggerOptions{LogLevel: logging.LevelWarning, WarningWriter: &logs})
+	db := &cellViewSnapshotter{raw: []byte("raw state"), idErr: errors.New("id lookup broke")}
+	router := gin.New()
+	NewSnapshotController(logger, db, "hash", "1.3", nil).Register(router.Group("/admin"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/snapshot", nil))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Contains(t, logs.String(), "without X-Snapshot-Content-Id header: ")
+	require.Contains(t, logs.String(), "id lookup broke")
 }

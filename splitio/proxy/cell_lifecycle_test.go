@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 )
 
 func TestImportFailureSurvivesSuccessfulFollowUpRefresh(t *testing.T) {
@@ -59,13 +61,14 @@ func TestCellAdminAdapterReportsHealthAndScopedSnapshot(t *testing.T) {
 	require.Equal(t, "cell-a", source.Cell.CellID)
 	require.Equal(t, serving.Identity.EnvironmentID, source.Cell.EnvironmentID)
 	require.Equal(t, uint64(serving.Identity.Number), source.Cell.Generation)
-	require.Equal(t, serving.FlagSets, source.FlagSets)
+	require.Equal(t, serving.FlagSets, source.Cell.FlagSets)
 	require.Equal(t, serving.Cursors[cellFlagsStore], source.Cell.Cursors.Splits)
 	require.Equal(t, serving.Cursors[cellSegmentCursorPrefix+"startSeg"], source.Cell.Cursors.Segments["startSeg"])
 	require.NoError(t, source.Release())
 
 	_, err = runtime.CellSnapshot(ctx, "CELL-A")
 	require.ErrorIs(t, err, ErrUnknownCellReference)
+	require.ErrorIs(t, err, adminCommon.ErrUnknownCell)
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	_, err = runtime.CellSnapshot(cancelled, "cell-a")

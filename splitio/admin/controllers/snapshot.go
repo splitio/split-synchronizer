@@ -1,10 +1,10 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -16,15 +16,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/common/storage"
 )
 
-type snapshotScratch interface {
-	io.WriteCloser
-	Name() string
-}
-
-var newSnapshotScratch = func() (snapshotScratch, error) {
-	return os.CreateTemp("", "split-sync-cell-*.snapshot")
-}
-
+// snapshotExportGate allows one cell export at a time. The single-environment export is not limited.
 var snapshotExportGate atomic.Bool
 
 func acquireSnapshotExport() bool {
@@ -38,13 +30,12 @@ func rejectSnapshotOverlap(ctx *gin.Context) {
 
 // SnapshotController bundles endpoints associated to snapshot management
 type SnapshotController struct {
-	logger                logging.LoggerInterface
-	db                    storage.Snapshotter
-	hash                  string
-	flagSpecVersion       string
-	flagSets              []string
-	cellSnapshotProvider  adminCommon.CellSnapshotProvider
-	cellSnapshotReference func(*gin.Context) string
+	logger               logging.LoggerInterface
+	db                   storage.Snapshotter
+	hash                 string
+	flagSpecVersion      string
+	flagSets             []string
+	cellSnapshotProvider adminCommon.CellSnapshotProvider
 }
 
 // NewSnapshotController constructs a new snapshot controller.
@@ -55,9 +46,8 @@ func NewSnapshotController(logger logging.LoggerInterface, db storage.Snapshotte
 }
 
 // WithCellSnapshotProvider adds selected-cell exports without changing the legacy constructor.
-func (c *SnapshotController) WithCellSnapshotProvider(provider adminCommon.CellSnapshotProvider, reference func(*gin.Context) string) *SnapshotController {
+func (c *SnapshotController) WithCellSnapshotProvider(provider adminCommon.CellSnapshotProvider) *SnapshotController {
 	c.cellSnapshotProvider = provider
-	c.cellSnapshotReference = reference
 	return c
 }
 
@@ -68,21 +58,21 @@ func (c *SnapshotController) Register(router gin.IRouter) {
 	}
 }
 
-// RegisterCellSnapshots mounts selected-cell exports on their separately authenticated route group.
+// RegisterCellSnapshots mounts selected-cell exports, normally on the same group as the legacy endpoint.
 func (c *SnapshotController) RegisterCellSnapshots(router gin.IRouter) {
-	if c.cellSnapshotProvider != nil && c.cellSnapshotReference != nil {
-		router.GET("/:cell/snapshot", c.downloadCellSnapshot)
+	if c.cellSnapshotProvider != nil {
+		router.GET("/cells/:cell/snapshot", c.downloadCellSnapshot)
 	}
 }
 
-func (c *SnapshotController) rawSnapshot(db storage.Snapshotter, flagSpecVersion string, flagSets []string) ([]byte, string, error) {
+func (c *SnapshotController) rawSnapshot(db storage.Snapshotter, flagSpecVersion string, flagSets []string, warnNoContentID func(error)) ([]byte, string, error) {
 	var b []byte
 	var contentID string
 	var err error
 	if ci, ok := db.(storage.ContentIdentifiedSnapshotter); ok {
 		b, contentID, err = ci.GetRawSnapshotWithContentID(flagSpecVersion, flagSets)
 		if err != nil {
-			c.logger.Warning("content id unavailable, serving snapshot without X-Snapshot-Content-Id header")
+			warnNoContentID(err)
 			contentID = ""
 			b, err = db.GetRawSnapshot()
 		}
@@ -93,15 +83,11 @@ func (c *SnapshotController) rawSnapshot(db storage.Snapshotter, flagSpecVersion
 }
 
 func (c *SnapshotController) downloadSnapshot(ctx *gin.Context) {
-	if !acquireSnapshotExport() {
-		rejectSnapshotOverlap(ctx)
-		return
-	}
-	defer snapshotExportGate.Store(false)
-
 	// curl http://localhost:3010/admin/proxy/snapshot --output split.proxy.0001.snapshot.gz
 	snapshotName := fmt.Sprintf("split.proxy.%d.snapshot", time.Now().UnixNano())
-	b, contentID, err := c.rawSnapshot(c.db, c.flagSpecVersion, c.flagSets)
+	b, contentID, err := c.rawSnapshot(c.db, c.flagSpecVersion, c.flagSets, func(err error) {
+		c.logger.Warning("content id unavailable, serving snapshot without X-Snapshot-Content-Id header: ", err)
+	})
 	if err != nil {
 		c.logger.Error("error getting contents from db to build snapshot: ", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error reading data"})
@@ -144,18 +130,14 @@ func (c *SnapshotController) cellSnapshotError(ctx *gin.Context, message string)
 }
 
 func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
-	authenticatedCell := c.cellSnapshotReference(ctx)
-	if authenticatedCell == "" || authenticatedCell != ctx.Param("cell") {
-		ctx.AbortWithStatus(http.StatusForbidden)
-		return
-	}
+	cell := ctx.Param("cell")
 	if !acquireSnapshotExport() {
 		rejectSnapshotOverlap(ctx)
 		return
 	}
 	defer snapshotExportGate.Store(false)
 
-	source, err := c.cellSnapshotProvider.CellSnapshot(ctx.Request.Context(), authenticatedCell)
+	source, err := c.cellSnapshotProvider.CellSnapshot(ctx.Request.Context(), cell)
 	released := false
 	release := func() error {
 		if released || source.Release == nil {
@@ -164,8 +146,20 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 		released = true
 		return source.Release()
 	}
-	defer func() { _ = release() }()
+	defer func() {
+		if release() != nil {
+			c.logger.Error(fmt.Sprintf("cell %q snapshot release failed", cell))
+		}
+	}()
+	if errors.Is(err, adminCommon.ErrUnknownCell) {
+		ctx.JSON(http.StatusNotFound, gin.H{"error": "unknown cell"})
+		return
+	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error reading data"})
+			return
+		}
 		c.cellSnapshotError(ctx, "error reading data")
 		return
 	}
@@ -174,7 +168,9 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 		return
 	}
 
-	b, contentID, err := c.rawSnapshot(source.Snapshotter, source.FlagSpecVersion, source.FlagSets)
+	b, contentID, err := c.rawSnapshot(source.Snapshotter, source.Cell.SpecVersion, source.Cell.FlagSets, func(error) {
+		c.logger.Warning("content id unavailable, serving snapshot without X-Snapshot-Content-Id header")
+	})
 	if err != nil {
 		c.cellSnapshotError(ctx, "error reading data")
 		return
@@ -184,7 +180,7 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 		Storage:         snapshot.StorageBoltDB,
 		Hash:            source.Hash,
 		Checksum:        snapshot.PayloadChecksum(b),
-		FlagSpecVersion: source.FlagSpecVersion,
+		FlagSpecVersion: source.Cell.SpecVersion,
 		Cell:            source.Cell,
 	}, b)
 	if err != nil {
@@ -197,37 +193,10 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 		return
 	}
 
-	scratch, err := newSnapshotScratch()
-	if err != nil {
-		c.cellSnapshotError(ctx, "error writing snapshot")
-		return
-	}
-	scratchName := scratch.Name()
-	defer os.Remove(scratchName)
-	written, writeErr := scratch.Write(encodedSnap)
-	if writeErr == nil && written != len(encodedSnap) {
-		writeErr = io.ErrShortWrite
-	}
-	if writeErr != nil {
-		_ = scratch.Close()
-		c.cellSnapshotError(ctx, "error writing snapshot")
-		return
-	}
-	if err := scratch.Close(); err != nil {
-		c.cellSnapshotError(ctx, "error writing snapshot")
-		return
-	}
 	if err := release(); err != nil {
 		c.cellSnapshotError(ctx, "error releasing snapshot")
 		return
 	}
-
-	file, err := os.Open(scratchName) //nolint:gosec // our own temporary file
-	if err != nil {
-		c.cellSnapshotError(ctx, "error reading snapshot")
-		return
-	}
-	defer file.Close()
 
 	snapshotName := fmt.Sprintf("split.proxy.%d.snapshot", time.Now().UnixNano())
 	ctx.Writer.Header().Set("Content-Type", "application/octet-stream")
@@ -236,5 +205,5 @@ func (c *SnapshotController) downloadCellSnapshot(ctx *gin.Context) {
 	if contentID != "" {
 		ctx.Writer.Header().Set("X-Snapshot-Content-Id", contentID)
 	}
-	_, _ = io.Copy(ctx.Writer, file)
+	_, _ = ctx.Writer.Write(encodedSnap)
 }
