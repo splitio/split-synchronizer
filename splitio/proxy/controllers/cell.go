@@ -178,6 +178,13 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 				_ = ctx.Error(err) // Record the rollback failure without changing the response.
 			}
 		}()
+		writeResponse := func(response caching.GenerationResponse, charge int64) {
+			if err := finishGenerationWrite(ctx, response, charge); err != nil {
+				_ = ctx.Error(err) // Surface the write error to post-handler observers.
+				return
+			}
+			writeSucceeded = true
+		}
 
 		captured := false
 		leader := true
@@ -212,11 +219,7 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			}
 			if hit {
 				ctx.Abort()
-				if err := finishGenerationWrite(ctx, cached, 0); err != nil {
-					_ = ctx.Error(err) // Surface the write error to post-handler observers.
-					return
-				}
-				writeSucceeded = true
+				writeResponse(cached, 0)
 				return
 			}
 
@@ -260,11 +263,7 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			// Capture already charged the body bytes; only the non-body retained overhead remains.
 			charge = additionalCharge
 		}
-		if err := finishGenerationWrite(ctx, response, charge); err != nil {
-			_ = ctx.Error(err) // Surface the write error to post-handler observers.
-			return
-		}
-		writeSucceeded = true
+		writeResponse(response, charge)
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -107,11 +106,7 @@ func TestGenerationCacheGetChargedRefusalSkipsClone(t *testing.T) {
 			chargedBytes = size
 			return refused
 		}
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
 		got, hit, err := responses.GetCharged(key, charge)
-		runtime.ReadMemStats(&after)
 		if err != refused {
 			t.Fatalf("GetCharged() error = %v, want original refusal %v", err, refused)
 		}
@@ -121,8 +116,11 @@ func TestGenerationCacheGetChargedRefusalSkipsClone(t *testing.T) {
 		if chargeCalls != 1 || chargedBytes != RetainedGenerationResponseSize(response) {
 			t.Fatalf("charge calls/bytes = %d/%d, want 1/%d", chargeCalls, chargedBytes, RetainedGenerationResponseSize(response))
 		}
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 512*1024 {
-			t.Fatalf("refused GetCharged() allocated %d bytes, want less than %d", allocated, 512*1024)
+		allocations := testing.AllocsPerRun(100, func() {
+			_, _, _ = responses.GetCharged(key, charge)
+		})
+		if allocations != 0 {
+			t.Fatalf("refused GetCharged() allocated %.2f times; clone must be skipped", allocations)
 		}
 	})
 
