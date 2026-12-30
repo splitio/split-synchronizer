@@ -57,6 +57,7 @@ type BootRestoreStats struct {
 // bootReadClient is the boot read client: reader commands, key prefix and Close.
 type bootReadClient interface {
 	redisstate.ReadClient
+	ConfigGet(ctx context.Context, parameter string) (string, error)
 	Prefix() string
 	Close() error
 }
@@ -108,6 +109,25 @@ func withSnapshotCN(f func() (int64, error)) bootOption {
 	return func(o *bootOptions) { o.snapshotCN = f }
 }
 
+func configPolicyFailureCategory(policyErr error) string {
+	if policyErr == nil {
+		return "empty-response"
+	}
+	text := strings.ToLower(policyErr.Error())
+	switch {
+	case errors.Is(policyErr, context.DeadlineExceeded):
+		return "timeout"
+	case strings.Contains(text, "noperm"), strings.Contains(text, "permission denied"):
+		return "permission-denied"
+	case strings.Contains(text, "unknown command"):
+		return "command-unavailable"
+	case isRedisUnavailable(policyErr):
+		return "unavailable"
+	default:
+		return "error"
+	}
+}
+
 // resolveRedisBootInto reads redis state and picks the boot source. It runs after the snapshot file check: a usable
 // snapshot file is compared with the redis meta first (see withSnapshotCN) and redis is read in full only when newer; otherwise a valid state is served. Absent, corrupt, foreign or entity-less states are never served and fall back to
 // the snapshot file or cold start. Unreachable redis is not fatal at boot: with redis enabled the cloud is always an
@@ -120,8 +140,10 @@ func withSnapshotCN(f func() (int64, error)) bootOption {
 //
 // Operations notes: The boot read keeps flags and rule-based segments in memory, plus up to parallelism+1 segment
 // payloads. Set GOMEMLIMIT to about 0.85 x the container memory limit, so the Go GC works harder before the kernel
-// OOM-kills the process. Redis must run with maxmemory-policy noeviction, because an evicting Redis can drop state
-// silently. Use AOF with appendfsync always, or restart the proxy after any Redis restart or failover: the writer
+// OOM-kills the process. Use maxmemory-policy noeviction (recommended). A volatile-* policy is tolerated because only
+// the lease carries a TTL, but lease eviction can force a full resync. A confirmed allkeys-* policy is refused.
+// If CONFIG GET is blocked or returns no policy, boot uses Redis with one warning and cannot detect an evicting policy.
+// Use AOF with appendfsync always, or restart the proxy after any Redis restart or failover: the writer
 // cursors can be ahead of data after a Redis flush or failover (known gap, docs only). Only a single Redis primary is
 // supported (no replica reads, no cluster); cluster is rejected at boot. Run one writer proxy per Redis namespace.
 // Shutdown: the process manager grace period must exceed the redis-state stop timeout (redis-state-stop-timeout-ms)
@@ -150,6 +172,17 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 	// Release the read-only client when the decision is made, not at shutdown. A close error does not change the decision.
 	defer func() { _ = client.Close() }()
 
+	ctx, cancel := context.WithTimeout(context.Background(), bootMetaTimeout)
+	policy, policyErr := client.ConfigGet(ctx, "maxmemory-policy")
+	cancel()
+	if policyErr == nil && strings.HasPrefix(policy, "allkeys-") {
+		logger.Warning(fmt.Sprintf("redis state is not read at boot because maxmemory-policy %s can evict state keys; use noeviction or a volatile-* policy to boot from redis state", policy))
+		return fallbackBootDecision(cfg, nil, reasonEvictionPolicy), nil
+	}
+	if policyErr != nil || policy == "" {
+		logger.Warning(fmt.Sprintf("redis maxmemory-policy check inconclusive: policy unknown; attempting to read redis state without eviction-policy confirmation; category=%s", configPolicyFailureCategory(policyErr)))
+	}
+
 	keys, err := redisstate.NewKeys(client.Prefix(), cfg.Apikey, cfg.Storage.Redis.Namespace)
 	if err != nil {
 		return BootDecision{}, common.NewInitError(fmt.Errorf("error building redis state keys: %w", err), common.ExitInvalidConfiguration)
@@ -161,7 +194,6 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 
 	// With a usable snapshot file only the meta is read first, under one total deadline, and the snapshot wins unless
 	// redis is valid and strictly newer.
-	// TODO(FME-22635): refuse the redis source on an evicting maxmemory-policy once the probe exists.
 	var snapCN int64
 	snapCNKnown := false
 	if opts.snapshotCN != nil {
@@ -253,6 +285,10 @@ func resolveRedisBootInto(cfg *pconf.Main, logger logging.LoggerInterface, open 
 // reasonRedisNotNewer is the boot reason when a valid redis state is not newer than the usable snapshot file.
 const reasonRedisNotNewer = "redis state is not newer than the snapshot file"
 
+// reasonEvictionPolicy is the boot reason when maxmemory-policy can evict state keys. The decision warns about it once, so
+// the boot summary stays Info for it.
+const reasonEvictionPolicy = "redis maxmemory-policy can evict state keys"
+
 // recordingSink forwards to the restore sink and keeps the first error it returned, so a failed restore can be told
 // apart from a failed read.
 type recordingSink struct {
@@ -330,7 +366,16 @@ func decideFromState(cfg *pconf.Main, logger logging.LoggerInterface, state redi
 			state.SegmentCount, len(state.Flags), len(state.RuleBasedSegments)))
 		return BootDecision{Source: BootSourceRedis, State: &state, Reason: "valid redis state"}, nil
 	case redisstate.BootForeign:
-		logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration (%s), nothing restored from redis; use force-fresh-startup or delete the keys of that namespace to replace it",
+		if state.Reason == redisstate.ReasonUnsupportedSchema {
+			logger.Warning(fmt.Sprintf("redis state in namespace %s has %s, nothing restored from redis; use a different redis-state-namespace or delete the keys of that namespace", namespace, redisstate.ReasonUnsupportedSchema))
+			return fallbackBootDecision(cfg, &state, state.Reason), nil
+		}
+		if state.Reason == redisstate.ReasonForeignUnsupportedSchema {
+			logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration and has %s, nothing restored from redis; choose one: (1) set a different redis-state-namespace, or (2) delete the keys of that namespace",
+				namespace, redisstate.ReasonUnsupportedSchema))
+			return fallbackBootDecision(cfg, &state, "foreign redis state"), nil
+		}
+		logger.Warning(fmt.Sprintf("redis state in namespace %s belongs to another environment or configuration (%s), nothing restored from redis. Choose one: (1) set a different redis-state-namespace, (2) delete the keys of that namespace, or (3) set force-fresh-startup, which replaces the foreign state",
 			namespace, state.Reason))
 		return fallbackBootDecision(cfg, &state, "foreign redis state"), nil
 	case redisstate.BootCorrupt:
@@ -421,6 +466,7 @@ func logBootSummary(logger logging.LoggerInterface, cfg *pconf.Main, s BootSumma
 	// was already warned about once by the decision, so the summary stays Info for it too.
 	snapshotFallback := s.Source == BootSourceSnapshotFile || (s.Source == BootSourceCold && cfg.Initialization.Snapshot != "")
 	intentional := s.Reason == "force-fresh-startup" || s.Reason == "redis state is disabled" || s.Reason == "valid snapshot file" || s.Reason == reasonRedisNotNewer ||
+		s.Reason == reasonEvictionPolicy || s.Reason == redisstate.ReasonUnsupportedSchema ||
 		(snapshotFallback && (s.Reason == "absent redis state" || s.Reason == "redis unreachable at boot" ||
 			s.Reason == "corrupt redis state" || s.Reason == "foreign redis state"))
 	if s.Source != BootSourceRedis && cfg.Storage.Redis.Enabled && !intentional {

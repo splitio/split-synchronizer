@@ -742,7 +742,7 @@ func startTestFlag(name string, cn int64) dtos.SplitDTO {
 func startSeedRedisFlags(t *testing.T, cfg *pconf.Main) redisstate.Keys {
 	t.Helper()
 	logger := logging.NewLogger(nil)
-	wclient, err := commonsredis.NewRedisClient(&config.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp", Prefix: cfg.Storage.Redis.Connection.Prefix}, logger)
+	wclient, err := commonsredis.NewRedisClient(&config.RedisConfig{Host: cfg.Storage.Redis.Connection.Host, Port: cfg.Storage.Redis.Connection.Port, Database: 0, Network: "tcp", Prefix: cfg.Storage.Redis.Connection.Prefix}, logger)
 	if err != nil {
 		t.Fatalf("writer redis client: %v", err)
 	}
@@ -751,7 +751,7 @@ func startSeedRedisFlags(t *testing.T, cfg *pconf.Main) redisstate.Keys {
 		t.Fatalf("NewKeys: %v", err)
 	}
 	fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
-	opts, release := seedLease(t, &config.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp", Prefix: cfg.Storage.Redis.Connection.Prefix}, keys, fingerprint)
+	opts, release := seedLease(t, &config.RedisConfig{Host: cfg.Storage.Redis.Connection.Host, Port: cfg.Storage.Redis.Connection.Port, Database: 0, Network: "tcp", Prefix: cfg.Storage.Redis.Connection.Prefix}, keys, fingerprint)
 	w, err := redisstate.NewWriter(wclient, keys, fingerprint, opts, logger)
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)

@@ -254,7 +254,7 @@ func TestReader_CursorFromMetaNotMaxItem(t *testing.T) {
 	s.hash(k.Meta(), map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "5", k.SegmentCursorField("s1"): "3"})
 	s.hash(k.FlagData(), map[string]string{"f1": rdFlagJSON(t, "f1", statusActive, 9, "s1")})
 	s.scores(k.FlagIndex(), map[string]int64{"f1": 9})
-	s.scores(k.SegmentActive("s1"), map[string]int64{"k1": 8})
+	s.scores(k.SegmentActive("s1"), map[string]int64{"k1": 2})
 
 	state, segs, err := rdRead(context.Background(), s.reader())
 	require.NoError(t, err)
@@ -396,7 +396,7 @@ func TestReader_SegmentLargerThanOnePage(t *testing.T) {
 		FingerprintField:                rdFp,
 		k.FlagCursorField():             "10",
 		k.RuleBasedSegmentCursorField(): "20",
-		k.SegmentCursorField("big"):     "40",
+		k.SegmentCursorField("big"):     "44",
 	})
 	s.hash(k.FlagData(), map[string]string{"f1": rdFlagJSON(t, "f1", statusActive, 10, "big")})
 	s.scores(k.FlagIndex(), map[string]int64{"f1": 10})
@@ -597,14 +597,15 @@ func TestReader_MinusOneCursorIsSkippedWithoutScan(t *testing.T) {
 	t.Run("key in both sets resolves by change number and does not skip", func(t *testing.T) {
 		s := newRdFixture(t)
 		s.seedValid()
-		s.scores(s.keys.SegmentTombstones("s2"), map[string]int64{"k9": 32})
+		s.fake.zsets[s.keys.SegmentActive("s2")] = []string{"k9", "30"}
+		s.scores(s.keys.SegmentTombstones("s2"), map[string]int64{"k9": 31})
 
 		state, segs, err := rdRead(context.Background(), s.reader())
 		require.NoError(t, err)
 		assert.Empty(t, state.SkippedSegments)
 		require.Len(t, segs, 2)
 		assert.Empty(t, segs[1].Active, "the tombstone is newer, so the active side is dropped")
-		assert.Equal(t, map[string]int64{"k9": 32}, segs[1].Removed)
+		assert.Equal(t, map[string]int64{"k9": 31}, segs[1].Removed)
 	})
 }
 
@@ -662,6 +663,7 @@ func TestReader_SegmentNamesFromMetaOnly(t *testing.T) {
 		"ZCard " + k.SegmentActive("s1"), "ZCard " + k.SegmentTombstones("s1"),
 		"ZScan " + k.SegmentActive("s2"), "ZScan " + k.SegmentTombstones("s2"), "HGet " + k.Meta() + " " + k.SegmentCursorField("s2"),
 		"ZCard " + k.SegmentActive("s2"), "ZCard " + k.SegmentTombstones("s2"),
+		"HGetAll " + k.Meta(),
 	}
 	assert.Equal(t, want, s.fake.calls, "no SCAN or SMEMBERS-style key discovery: only meta-named segments are read")
 }
@@ -897,6 +899,11 @@ func TestReader_BudgetSentinel(t *testing.T) {
 	assert.False(t, state.BudgetExhausted)
 }
 
+func TestDefaultRestoreBudgetIsFiveMinutes(t *testing.T) {
+	s := newRdFixture(t)
+	assert.Equal(t, 5*time.Minute, s.reader().budget)
+}
+
 func TestIsTransientConnectionErrors(t *testing.T) {
 	for _, msg := range []string{"dial tcp: connection refused", "write: broken pipe", "EOF", "read tcp: EOF"} {
 		assert.True(t, isTransient(errors.New(msg)), msg)
@@ -1109,6 +1116,15 @@ func TestReadMetaStatuses(t *testing.T) {
 		{"foreign", func(k Keys) map[string]string {
 			return map[string]string{FingerprintField: "other", k.FlagCursorField(): "10"}
 		}, BootForeign, -1},
+		{"schema 1", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", SchemaField: "1"}
+		}, BootValid, 10},
+		{"schema 2", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", SchemaField: "2"}
+		}, BootForeign, -1},
+		{"schema x", func(k Keys) map[string]string {
+			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "10", SchemaField: "x"}
+		}, BootForeign, -1},
 		{"unparsable flag cursor", func(k Keys) map[string]string {
 			return map[string]string{FingerprintField: rdFp, k.FlagCursorField(): "abc"}
 		}, BootCorrupt, -1},
@@ -1179,4 +1195,238 @@ func TestReadMetaAgreesWithRead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, full.Status, meta.Status)
 	assert.Equal(t, BootCorrupt, meta.Status)
+
+	for _, tc := range []struct {
+		schema     string
+		wantStatus BootStatus
+	}{
+		{schema: "1", wantStatus: BootValid},
+		{schema: "2", wantStatus: BootForeign},
+		{schema: "x", wantStatus: BootForeign},
+	} {
+		t.Run("schema="+tc.schema, func(t *testing.T) {
+			s := newRdFixture(t)
+			s.hash(s.keys.Meta(), map[string]string{FingerprintField: rdFp, s.keys.FlagCursorField(): "10", SchemaField: tc.schema})
+			meta, err := s.reader().ReadMeta(context.Background())
+			require.NoError(t, err)
+			full, err := s.reader().Read(context.Background(), func(SegmentState) error { return nil })
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStatus, meta.Status)
+			assert.Equal(t, full.Status, meta.Status)
+			if tc.wantStatus == BootForeign {
+				assert.Equal(t, ReasonUnsupportedSchema, meta.Reason)
+				assert.Equal(t, ReasonUnsupportedSchema, full.Reason)
+			}
+		})
+	}
+}
+
+// A foreign fingerprint with an unsupported schema reports the combined reason from both read paths.
+func TestForeignFingerprintUnsupportedSchemaReason(t *testing.T) {
+	s := newRdFixture(t)
+	s.hash(s.keys.Meta(), map[string]string{FingerprintField: "other-fp", s.keys.FlagCursorField(): "10", SchemaField: "2"})
+	meta, err := s.reader().ReadMeta(context.Background())
+	require.NoError(t, err)
+	full, err := s.reader().Read(context.Background(), func(SegmentState) error { return nil })
+	require.NoError(t, err)
+	assert.Equal(t, BootForeign, meta.Status)
+	assert.Equal(t, BootForeign, full.Status)
+	assert.Equal(t, ReasonForeignUnsupportedSchema, meta.Reason)
+	assert.Equal(t, ReasonForeignUnsupportedSchema, full.Reason)
+}
+
+type rdCommitClient struct {
+	*rdFake
+	key       string
+	commit    func()
+	committed bool
+}
+
+func (c *rdCommitClient) ZCard(ctx context.Context, key string) (int64, error) {
+	card, err := c.rdFake.ZCard(ctx, key)
+	if err == nil && key == c.key && !c.committed {
+		c.committed = true
+		c.commit()
+	}
+	return card, err
+}
+
+func TestReaderAboveCursorEntriesRetryThenSkip(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		removed bool
+	}{
+		{name: "active"},
+		{name: "removed", removed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRdFixture(t)
+			s.seedValid()
+			key := s.keys.SegmentActive("s1")
+			member := "k1"
+			if tc.removed {
+				key = s.keys.SegmentTombstones("s1")
+				member = "k3"
+			}
+			s.fake.zsets[key] = []string{member, "31"}
+
+			state, segs, err := rdRead(context.Background(), s.reader())
+			require.NoError(t, err)
+			assert.Equal(t, BootValid, state.Status)
+			assert.Equal(t, []string{"s1"}, state.SkippedSegments)
+			assert.Contains(t, state.SkipReasons["s1"], "above cursor")
+			assert.Equal(t, map[string]int64{"s2": 31}, state.SegmentCursors)
+			require.Len(t, segs, 1, "the torn segment must not reach the SDK-facing callback")
+			assert.Equal(t, "s2", segs[0].Name)
+			assert.Equal(t, tornReadAttempts, rdCountCalls(s.fake, "ZScan "+key), "torn retries must be bounded")
+		})
+	}
+
+	t.Run("commit during retry", func(t *testing.T) {
+		s := newRdFixture(t)
+		s.seedValid()
+		s.fake.zsets[s.keys.SegmentActive("s1")] = []string{"k1", "31", "k2", "25"}
+		client := &rdCommitClient{rdFake: s.fake, key: s.keys.SegmentTombstones("s1")}
+		client.commit = func() {
+			s.hash(s.keys.Meta(), map[string]string{s.keys.SegmentCursorField("s1"): "31"})
+		}
+		reader, err := NewReader(client, s.keys, rdFp, withSegmentParallelism(1), withRetryPause(0))
+		require.NoError(t, err)
+
+		state, segs, err := rdRead(context.Background(), reader)
+		require.NoError(t, err)
+		assert.Equal(t, BootValid, state.Status)
+		assert.Empty(t, state.SkippedSegments)
+		assert.Equal(t, int64(31), state.SegmentCursors["s1"])
+		require.Len(t, segs, 2)
+		assert.Equal(t, int64(31), segs[0].ChangeNumber)
+		assert.Equal(t, map[string]int64{"k1": 31, "k2": 25}, segs[0].Active)
+	})
+
+	t.Run("equal cursor", func(t *testing.T) {
+		s := newRdFixture(t)
+		s.seedValid()
+		state, segs, err := rdRead(context.Background(), s.reader())
+		require.NoError(t, err)
+		assert.Empty(t, state.SkippedSegments)
+		assert.Equal(t, int64(30), state.SegmentCursors["s1"])
+		require.Len(t, segs, 2)
+		assert.Equal(t, int64(30), segs[0].ChangeNumber)
+		assert.Equal(t, int64(30), segs[0].Active["k1"])
+	})
+}
+
+func TestReaderRejectsNonemptyRBSWithNonpositiveCursor(t *testing.T) {
+	for _, cursor := range []string{"0", "-1"} {
+		t.Run("cursor="+cursor, func(t *testing.T) {
+			s := newRdFixture(t)
+			s.seedValid()
+			s.hash(s.keys.Meta(), map[string]string{s.keys.RuleBasedSegmentCursorField(): cursor})
+			sink := &rdSink{}
+
+			state, err := s.reader().ReadInto(context.Background(), sink)
+			require.NoError(t, err)
+			assert.Equal(t, BootCorrupt, state.Status)
+			assert.Contains(t, state.Reason, "rule-based segments stored without a cursor")
+			assert.Equal(t, int64(noCursor), state.FlagCursor)
+			assert.Equal(t, int64(noCursor), state.RuleBasedSegmentCursor)
+			assert.Empty(t, state.Flags)
+			assert.Empty(t, state.RuleBasedSegments)
+			assert.Empty(t, state.Segments)
+			assert.Empty(t, sink.events, "a partial RBS generation must be rejected before sink delivery")
+		})
+	}
+
+	t.Run("empty legacy zero remains valid", func(t *testing.T) {
+		s := newRdFixture(t)
+		s.hash(s.keys.Meta(), map[string]string{
+			FingerprintField:                     rdFp,
+			s.keys.FlagCursorField():             "10",
+			s.keys.RuleBasedSegmentCursorField(): "0",
+		})
+		sink := &rdSink{}
+
+		state, err := s.reader().ReadInto(context.Background(), sink)
+		require.NoError(t, err)
+		assert.Equal(t, BootValid, state.Status)
+		assert.Equal(t, int64(0), state.RuleBasedSegmentCursor)
+		assert.Empty(t, state.RuleBasedSegments)
+		assert.Equal(t, []string{"entities"}, sink.events)
+	})
+}
+
+type rdFinalMetaClient struct {
+	*rdFake
+	meta         string
+	reads        int
+	secondSchema string
+	secondErr    error
+}
+
+func (c *rdFinalMetaClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
+	out, err := c.rdFake.HGetAll(ctx, key)
+	if key == c.meta && err == nil {
+		c.reads++
+		if c.reads > 1 {
+			if c.secondErr != nil {
+				return nil, c.secondErr
+			}
+			if c.secondSchema != "" {
+				out[SchemaField] = c.secondSchema
+			}
+		}
+	}
+	return out, err
+}
+
+func TestReaderSchemaChangeDuringRestoreIsRefused(t *testing.T) {
+	s := newRdFixture(t)
+	s.seedValid()
+	s.hash(s.keys.Meta(), map[string]string{SchemaField: SchemaVersion})
+	client := &rdFinalMetaClient{rdFake: s.fake, meta: s.keys.Meta(), secondSchema: "2"}
+	reader, err := NewReader(client, s.keys, rdFp, withSegmentParallelism(1), withRetryPause(0))
+	require.NoError(t, err)
+	visits := 0
+
+	state, err := reader.Read(context.Background(), func(SegmentState) error {
+		visits++
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, visits, "the schema transition must happen after restoration reads, not before them")
+	assert.Equal(t, 2, client.reads)
+	assert.Equal(t, BootForeign, state.Status)
+	assert.Equal(t, ReasonUnsupportedSchema, state.Reason)
+	assert.Equal(t, int64(noCursor), state.FlagCursor)
+	assert.Equal(t, int64(noCursor), state.RuleBasedSegmentCursor)
+	assert.Empty(t, state.Flags)
+	assert.Empty(t, state.RuleBasedSegments)
+	assert.Empty(t, state.Segments)
+	assert.Empty(t, state.SegmentCursors)
+}
+
+func TestReaderFinalMetaReadFailurePreservesError(t *testing.T) {
+	s := newRdFixture(t)
+	s.seedValid()
+	sentinel := errors.New("final metadata sentinel")
+	client := &rdFinalMetaClient{rdFake: s.fake, meta: s.keys.Meta(), secondErr: sentinel}
+	reader, err := NewReader(client, s.keys, rdFp, withSegmentParallelism(1), withRetryPause(0))
+	require.NoError(t, err)
+	visits := 0
+
+	state, err := reader.Read(context.Background(), func(SegmentState) error {
+		visits++
+		return nil
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnreachable)
+	assert.ErrorIs(t, err, sentinel)
+	assert.Equal(t, 2, visits)
+	assert.Equal(t, 2, client.reads)
+	assert.Equal(t, BootUnreachable, state.Status)
+	assert.Equal(t, int64(noCursor), state.FlagCursor)
+	assert.Equal(t, int64(noCursor), state.RuleBasedSegmentCursor)
+	assert.Empty(t, state.Flags)
+	assert.Empty(t, state.RuleBasedSegments)
+	assert.Empty(t, state.Segments)
 }

@@ -100,7 +100,7 @@ func (s *rdFixture) seedEight() []string {
 	s.hash(k.Meta(), meta)
 	s.hash(k.FlagData(), map[string]string{"f1": rdFlagJSON(s.t, "f1", statusActive, 10, names...)})
 	for i := 3; i <= 8; i++ {
-		s.scores(k.SegmentActive(names[i-1]), map[string]int64{"k" + names[i-1]: int64(100 + i)})
+		s.scores(k.SegmentActive(names[i-1]), map[string]int64{"k" + names[i-1]: int64(40 + i)})
 	}
 	return names
 }
@@ -260,7 +260,7 @@ func (s *rdFixture) seedN(n int) []string {
 		names = append(names, name)
 		meta[k.SegmentCursorField(name)] = strconv.Itoa(40 + i)
 		if i >= 3 {
-			s.scores(k.SegmentActive(name), map[string]int64{"k" + name: int64(100 + i)})
+			s.scores(k.SegmentActive(name), map[string]int64{"k" + name: int64(40 + i)})
 		}
 	}
 	s.hash(k.Meta(), meta)

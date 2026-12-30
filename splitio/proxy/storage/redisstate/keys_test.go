@@ -44,6 +44,8 @@ func TestKeyAccessorsAreTheSliceLayout(t *testing.T) {
 
 	assert.Equal(t, "fingerprint", FingerprintField)
 	assert.Equal(t, "updatedAtMs", UpdatedAtField)
+	assert.Equal(t, "schema", SchemaField)
+	assert.Equal(t, "1", SchemaVersion)
 }
 
 func TestNewKeys(t *testing.T) {

@@ -598,8 +598,9 @@ func TestTransientErrorsAreRetriedBounded(t *testing.T) {
 			if err != nil || state.Status != BootValid {
 				t.Fatalf("status = %s, err = %v, want valid", state.Status, err)
 			}
-			if n := c.countCall(metaCall); n != readAttempts {
-				t.Errorf("meta read %d times, want %d", n, readAttempts)
+			// readAttempts-1 failed meta reads, one successful meta read, then the final meta revalidation read in read() after the segments are restored.
+			if n := c.countCall(metaCall); n != readAttempts+1 {
+				t.Errorf("meta read %d times, want %d", n, readAttempts+1)
 			}
 		})
 		t.Run("gives up on "+msg, func(t *testing.T) {
