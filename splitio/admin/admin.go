@@ -79,7 +79,8 @@ func NewServer(options *Options) (*AdminServer, error) {
 	admin := router.Group(baseAdminPath)
 	info := router.Group(baseInfoPath)
 	shutdown := router.Group(baseShutdownPath)
-	if options.Username != "" && options.Password != "" {
+	authEnabled := options.Username != "" && options.Password != ""
+	if authEnabled {
 		admin = router.Group(baseAdminPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
 		info = router.Group(baseInfoPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
 		shutdown = router.Group(baseShutdownPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
@@ -138,7 +139,7 @@ func NewServer(options *Options) (*AdminServer, error) {
 		snapshotController.Register(admin)
 		if options.CellSnapshotProvider != nil {
 			// A cell export can read every cell, so unlike the legacy /snapshot it is never served without admin auth.
-			if options.Username == "" || options.Password == "" {
+			if !authEnabled {
 				if options.Logger != nil {
 					options.Logger.Warning("Cell snapshot export is disabled: set both admin-username and admin-password to enable it.")
 				}
