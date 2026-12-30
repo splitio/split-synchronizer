@@ -1657,6 +1657,8 @@ func newPurgeACLClient(t *testing.T, e *scriptEnv, srv *ftServer, command string
 	require.NoError(t, srv.admin.Do(ctx, "ACL", "SETUSER", user, "on", ">pw", "~*", "&*", "+@all", "-"+command).Err())
 	cfg := srv.cfg(e.prefix)
 	cfg.Username, cfg.Password = user, "pw"
+	// The toolkit's PrefixedRedisClient has no Close method, so this client cannot be closed in t.Cleanup. Its pooled
+	// connections end when the test's private redis-server is killed at cleanup.
 	client, err := commonsredis.NewRedisClient(cfg, logging.NewLogger(nil))
 	require.NoError(t, err)
 	limited := &scriptEnv{t: t, client: client, prefix: e.prefix, keys: e.keys}
