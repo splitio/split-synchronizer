@@ -611,7 +611,7 @@ func TestResyncDoesNotTombstoneFailedBoltRowsAfterCursorAdvance(t *testing.T) {
 	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logger, false)
 	segments := NewProxySegmentStorage(dbw, logger, false)
 
-	w, err := redisstate.NewWriter(wclient, keys, "f2-fingerprint", opts, logger)
+	w, err := redisstate.NewWriter(noScoresClient{wclient}, keys, "f2-fingerprint", opts, logger)
 	require.NoError(t, err)
 	source := &resyncCountingSource{RedisStateSource: NewRedisStateSource(splits, rbs, segments)}
 	require.NoError(t, w.Start(source))

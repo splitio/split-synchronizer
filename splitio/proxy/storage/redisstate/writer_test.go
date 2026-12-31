@@ -189,7 +189,7 @@ func wtResetFixture(t *testing.T, c *wtClient) (*wtEnv, []string) {
 	t.Helper()
 	opts := wtOptions()
 	e := &wtEnv{t: t, opts: opts, client: c, clock: newWtClock(), log: &wtLogger{}}
-	w, err := NewWriter(c, wtKeys(t), wtFingerprint, opts, e.log)
+	w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	e.w = w
 	c.meta = map[string]string{"flags.till": "1", "rbs.till": "1", "seg.s1.till": "1", "seg.s2.till": "-1"}
@@ -521,7 +521,7 @@ func wtKeys(t *testing.T) Keys {
 func newWtEnv(t *testing.T, opts Options) *wtEnv {
 	t.Helper()
 	e := &wtEnv{t: t, opts: opts, client: &wtClient{}, clock: newWtClock(), log: &wtLogger{}}
-	w, err := NewWriter(e.client, wtKeys(t), wtFingerprint, opts, e.log)
+	w, err := NewWriter(withScores(e.client), wtKeys(t), wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	w.now = e.clock.Now
 	w.wait = func(d time.Duration) bool {
@@ -732,30 +732,30 @@ func TestWriterRejectsInvalidOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o := wtOptions()
 			mutate(&o)
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			assert.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
-	_, err := NewWriter(&wtClient{}, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	assert.NoError(t, err)
 }
 
 func TestWriterOptionsCarryOwnerAndToken(t *testing.T) {
 	keys := wtKeys(t)
 	o := DefaultOptions()
-	_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "empty owner")
 
 	o.Owner = testOwner
-	_, err = NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err = NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "zero token")
 
 	o.Token = MaxToken + 1
-	_, err = NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err = NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "token above max")
 
 	o.Token = testToken
-	_, err = NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err = NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.NoError(t, err)
 }
 
@@ -769,7 +769,7 @@ func TestWriterDefaultOptions(t *testing.T) {
 	assert.Equal(t, 500, o.PurgeBatch)
 	assert.Equal(t, int64(10000), o.StopTimeoutMs)
 
-	_, err := NewWriter(&wtClient{}, keys, wtFingerprint, Options{}, &wtLogger{})
+	_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, Options{}, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "zero Options must be rejected")
 
 	bounds := map[string]func(o *Options){
@@ -781,7 +781,7 @@ func TestWriterDefaultOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o := wtOptions()
 			set(&o)
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			assert.NoError(t, err)
 		})
 	}
@@ -801,7 +801,7 @@ func TestWriterDefaultOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o := wtOptions()
 			mutate(&o)
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			assert.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
@@ -1024,7 +1024,7 @@ func TestWriterCrashBetweenDataAndCursor(t *testing.T) {
 		assert.Equal(t, int64(-1), wtFlagCursor(c.args), "no call before the stop carries the real cursor")
 	}
 
-	w2, err := NewWriter(e.client, e.w.keys, wtFingerprint, opts, e.log)
+	w2, err := NewWriter(withScores(e.client), e.w.keys, wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	w2.now = e.clock.Now
 	w2.wait = func(time.Duration) bool { return !w2.stopped() }
@@ -3185,7 +3185,7 @@ func TestMirrorOnlyRestartAcceptedGap(t *testing.T) {
 	wtWaitUntil(t, "the refused flag write", func() bool { return e.client.count() == 2 && e.w.Status().PendingChanges == 0 })
 	e.stop()
 
-	restarted, err := NewWriter(e.client, wtKeys(t), wtFingerprint, wtOptions(), e.log)
+	restarted, err := NewWriter(withScores(e.client), wtKeys(t), wtFingerprint, wtOptions(), e.log)
 	require.NoError(t, err)
 	t.Cleanup(restarted.Stop)
 	if err := restarted.Start(nil); err != nil {
@@ -3203,7 +3203,7 @@ func TestPurgeLoopHonorsStop(t *testing.T) {
 	c := &wtClient{meta: map[string]string{}}
 	opts := wtOptions()
 	opts.PurgeBatch = 2
-	w, err := NewWriter(c, wtKeys(t), wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	c.purgeFail = func(n int, call wtCall) error {
 		if call.script != PurgeScript {
@@ -4028,7 +4028,7 @@ func TestStartProbeFailsOnScriptErrorWithMinimumVersion(t *testing.T) {
 		}}
 		opts := wtOptions()
 		log := &wtLogger{}
-		w, err := NewWriter(c, wtKeys(t), wtFingerprint, opts, log)
+		w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, opts, log)
 		require.NoError(t, err)
 
 		startErr := w.Start(nil)
@@ -4057,7 +4057,7 @@ func TestStartProbeFailsOnScriptErrorWithMinimumVersion(t *testing.T) {
 			return &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 		}}
 		e := &wtEnv{t: t, opts: wtOptions(), client: c, clock: newWtClock(), log: &wtLogger{}}
-		w, err := NewWriter(c, wtKeys(t), wtFingerprint, e.opts, e.log)
+		w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, e.opts, e.log)
 		require.NoError(t, err)
 		e.w = w
 
@@ -4076,7 +4076,7 @@ func TestStartProbeAuthErrorKeepsOwnMessage(t *testing.T) {
 	} {
 		t.Run(msg, func(t *testing.T) {
 			c := &wtClient{probeFail: func() error { return redisReply(msg) }}
-			w, err := NewWriter(c, wtKeys(t), wtFingerprint, wtOptions(), &wtLogger{})
+			w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, wtOptions(), &wtLogger{})
 			require.NoError(t, err)
 
 			startErr := w.Start(nil)
@@ -4095,12 +4095,12 @@ func TestNewWriterRejectsPrefixMismatch(t *testing.T) {
 	c := &wtClient{}
 	keys, err := NewKeys("other", "test-api-key", "")
 	require.NoError(t, err)
-	_, err = NewWriter(c, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	_, err = NewWriter(withScores(c), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	require.ErrorIs(t, err, ErrInvalidOptions)
 
 	keys, err = NewKeys("", "test-api-key", "")
 	require.NoError(t, err)
-	w, err := NewWriter(c, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	w, err := NewWriter(withScores(c), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	require.NoError(t, err)
 	w.Stop()
 }
@@ -4120,7 +4120,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 			opts.StopTimeoutMs = 200
 			cut := &cutClient{PrefixedRedisClient: e.client}
 			log := &wtLogger{}
-			w, err := NewWriter(cut, e.keys, wtFingerprint, opts, log)
+			w, err := NewWriter(withScores(cut), e.keys, wtFingerprint, opts, log)
 			require.NoError(t, err)
 			t.Cleanup(w.Stop)
 			src := newSegDoneSource(&wtSource{flags: wtFlags("f1"), flagsCn: 1})
@@ -4150,7 +4150,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 			assert.NotContains(t, d[e.keys.Meta()].Fields, e.keys.SegmentCursorField("s"), "the dropped segment change has no cursor")
 
 			if tc.src {
-				restart, err := NewWriter(&cutClient{PrefixedRedisClient: e.client}, e.keys, wtFingerprint, opts, &wtLogger{})
+				restart, err := NewWriter(withScores(&cutClient{PrefixedRedisClient: e.client}), e.keys, wtFingerprint, opts, &wtLogger{})
 				require.NoError(t, err)
 				t.Cleanup(restart.Stop)
 				src2 := newSegDoneSource(&wtSource{flags: wtFlags("f1", "f2"), flagsCn: 2, segs: []SegmentState{
@@ -4169,7 +4169,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 				return
 			}
 
-			restart, err := NewWriter(&cutClient{PrefixedRedisClient: e.client}, e.keys, wtFingerprint, opts, &wtLogger{})
+			restart, err := NewWriter(withScores(&cutClient{PrefixedRedisClient: e.client}), e.keys, wtFingerprint, opts, &wtLogger{})
 			require.NoError(t, err)
 			t.Cleanup(restart.Stop)
 			if err := restart.Start(nil); err != nil {
@@ -5352,7 +5352,7 @@ func ftWriter(t *testing.T, srv *ftServer, prefix string, opts Options, log *wtL
 	keys, err := NewKeys(client.Prefix(), "ft-key", "")
 	require.NoError(t, err)
 	ftSeedLease(t, srv, keys)
-	w, err := NewWriter(client, keys, wtFingerprint, opts, log)
+	w, err := NewWriter(withScores(client), keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return w, keys, cfg
@@ -5497,7 +5497,7 @@ func TestWriterAclRefusalIsPermanentAndBounded(t *testing.T) {
 		require.NoError(t, err)
 		keys, err := NewKeys(client.Prefix(), "ft-key", "")
 		require.NoError(t, err)
-		w, err := NewWriter(client, keys, wtFingerprint, ftOpts(), log)
+		w, err := NewWriter(withScores(client), keys, wtFingerprint, ftOpts(), log)
 		require.NoError(t, err)
 		t.Cleanup(w.Stop)
 		before := srv.evalCalls(t)
@@ -5524,7 +5524,7 @@ func TestWriterAclRefusalIsPermanentAndBounded(t *testing.T) {
 		keys, err := NewKeys(client.Prefix(), "ft-key", "")
 		require.NoError(t, err)
 		ftSeedLease(t, srv, keys)
-		w, err := NewWriter(client, keys, wtFingerprint, ftOpts(), log)
+		w, err := NewWriter(withScores(client), keys, wtFingerprint, ftOpts(), log)
 		require.NoError(t, err)
 		t.Cleanup(w.Stop)
 		err = w.Start(nil)
@@ -5646,7 +5646,7 @@ func TestNewWriterRequiresOwnerAndToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			o := wtOptions()
 			tc.mut(&o)
-			_, err := NewWriter(&wtClient{}, wtKeys(t), wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), wtKeys(t), wtFingerprint, o, &wtLogger{})
 			require.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
@@ -5743,7 +5743,7 @@ func TestResetStopsWithErrFencedWhenLeaseMoves(t *testing.T) {
 	require.NoError(t, err)
 
 	mover := &ftFenceMover{Client: client, admin: srv.admin, lease: keys.Lease()}
-	w, err := NewWriter(mover, keys, wtFingerprint, ftOpts(), log)
+	w, err := NewWriter(withScores(mover), keys, wtFingerprint, ftOpts(), log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
@@ -5826,7 +5826,7 @@ func TestFencedWriteIsNotRetried(t *testing.T) {
 	counter := &ftEvalCounter{Client: client}
 	opts := ftOpts()
 	opts.Token = testToken + 1
-	w, err := NewWriter(counter, keys, wtFingerprint, opts, log)
+	w, err := NewWriter(withScores(counter), keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	require.NoError(t, w.Start(nil))
@@ -6092,7 +6092,7 @@ func TestMaxmemoryPolicyProbe(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			log := &wtLogger{}
-			w, err := NewWriter(tc.client(), wtKeys(t), wtFingerprint, wtOptions(), log)
+			w, err := NewWriter(withScores(tc.client()), wtKeys(t), wtFingerprint, wtOptions(), log)
 			require.NoError(t, err)
 			assert.Equal(t, "not-probed", w.Status().MaxmemoryPolicyState)
 			require.NoError(t, w.Start(nil))
@@ -6214,7 +6214,7 @@ func TestWriterPurgeInvalidIsPermanent(t *testing.T) {
 				opts := wtOptions()
 				opts.Retention = time.Millisecond
 				rec := &recordingClient{PrefixedRedisClient: e.client}
-				w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
+				w, err := NewWriter(withScores(rec), e.keys, testFp, opts, &wtLogger{})
 				require.NoError(t, err)
 				newest := e.dump()[k[3]].Scores[member]
 				wtWaitUntil(t, "the Redis clock to pass the retention of the tombstones", func() bool {

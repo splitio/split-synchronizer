@@ -57,7 +57,7 @@ func (e *TestResetFEnv) writer(t *testing.T, c Client, token int64) *Writer {
 	t.Helper()
 	opts := ftOpts()
 	opts.Token = token
-	w, err := NewWriter(c, e.keys, wtFingerprint, opts, e.log)
+	w, err := NewWriter(withScores(c), e.keys, wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return w

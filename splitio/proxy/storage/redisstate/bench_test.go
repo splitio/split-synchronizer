@@ -163,7 +163,7 @@ func newBenchEnv(b testing.TB) benchEnv {
 	opts := DefaultOptions()
 	opts.Owner = testOwner
 	opts.Token = testToken
-	w, err := NewWriter(client, keys, "bench-fingerprint", opts, benchLogger{tb: b})
+	w, err := NewWriter(withScores(client), keys, "bench-fingerprint", opts, benchLogger{tb: b})
 	if err != nil {
 		b.Fatalf("writer: %v", err)
 	}

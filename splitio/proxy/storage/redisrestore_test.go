@@ -739,7 +739,7 @@ func benchReaderBootIntoBolt(b *testing.B, segments, keysPerSeg int) {
 	b.Cleanup(resetPrefix)
 	wkeys, err := redisstate.NewKeys(wclient.Prefix(), "bench-key", "")
 	require.NoError(b, err)
-	w, err := redisstate.NewWriter(wclient, wkeys, benchFingerprint, redisstate.DefaultOptions(), logger)
+	w, err := redisstate.NewWriter(noScoresClient{wclient}, wkeys, benchFingerprint, redisstate.DefaultOptions(), logger)
 	require.NoError(b, err)
 	require.NoError(b, w.Start(nil))
 	b.Cleanup(w.Stop)

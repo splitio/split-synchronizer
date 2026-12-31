@@ -736,7 +736,7 @@ func TestResetAfterPartialSegmentWriteLeavesNoKeys(t *testing.T) {
 	opts.ChunkSize = 1
 	opts.MaxAttempts = 1
 	opts.Owner, opts.Token = testOwner, testToken
-	w, err := NewWriter(rc, e.keys, testFp, opts, logging.NewLogger(nil))
+	w, err := NewWriter(withScores(rc), e.keys, testFp, opts, logging.NewLogger(nil))
 	require.Nil(t, err)
 	_, err = w.writeSegment("seg.one", []segKey{{"k1", 1}, {"k2", 1}}, nil, 1, false)
 	require.ErrorIs(t, err, errDropped, "an unclassified failure on chunk 2 drops the change")
@@ -749,7 +749,7 @@ func TestResetAfterPartialSegmentWriteLeavesNoKeys(t *testing.T) {
 
 	w2Opts := DefaultOptions()
 	w2Opts.Owner, w2Opts.Token = testOwner, testToken
-	w2, err := NewWriter(e.client, e.keys, testFp, w2Opts, logging.NewLogger(nil))
+	w2, err := NewWriter(withScores(e.client), e.keys, testFp, w2Opts, logging.NewLogger(nil))
 	require.Nil(t, err)
 	require.Nil(t, w2.Reset())
 
@@ -1012,7 +1012,7 @@ func TestSegmentTieAcrossChunks(t *testing.T) {
 	opts := DefaultOptions()
 	opts.ChunkSize = 1
 	opts.Owner, opts.Token = testOwner, testToken
-	w, err := NewWriter(rc, e.keys, testFp, opts, logging.NewLogger(nil))
+	w, err := NewWriter(withScores(rc), e.keys, testFp, opts, logging.NewLogger(nil))
 	require.Nil(t, err)
 	_, err = w.writeSegment("seg.chunk", []segKey{{"k4", 5}, {"k5", 5}}, []segKey{{"k4", 5}}, 5, false)
 	require.Nil(t, err)
@@ -1081,7 +1081,7 @@ func TestPurgeRefusesForeignFingerprint(t *testing.T) {
 	assert.True(t, ErrorHasMarker(err, EnvMismatchMarker), err.Error())
 	assert.Equal(t, before, e.dump(), "a foreign fingerprint deletes nothing, even an expired removal")
 
-	w, werr := NewWriter(e.client, e.keys, "fp-B", wtOptions(), &wtLogger{})
+	w, werr := NewWriter(withScores(e.client), e.keys, "fp-B", wtOptions(), &wtLogger{})
 	require.NoError(t, werr)
 	assert.ErrorIs(t, w.purge(), ErrEnvironmentMismatch)
 	assert.True(t, w.Status().EnvironmentMismatch)
@@ -1095,7 +1095,7 @@ func TestPurgeRunsWithoutSource(t *testing.T) {
 
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
-	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	require.NoError(t, w.purge())
 
@@ -2405,15 +2405,20 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
 	opts.PurgeBatch = 100
+	hold := &firstReadHold{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseRead := func() { releaseOnce.Do(func() { close(hold.release) }) }
 	var reads atomic.Int64
 	var batches atomic.Int32
 	var overlapped atomic.Bool
 	purgeBegun := make(chan struct{})
-	w, err := NewWriter(&purgeSignalClient{PrefixedRedisClient: e.client, begun: func() {
+	w, err := NewWriter(withScores(&purgeSignalClient{PrefixedRedisClient: e.client, begun: func() {
 		switch batches.Add(1) {
 		case 1:
 			close(purgeBegun)
 		case 2:
+			// The first read has been held since before the purge; it now completes mid-purge.
+			releaseRead()
 			// Holds the purge between batches until a whole read has run: two more, as one may already be in flight.
 			want := reads.Load() + 2
 			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
@@ -2423,7 +2428,7 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 				}
 			}
 		}
-	}}, e.keys, testFp, opts, &wtLogger{})
+	}}), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 
 	rc, err := NewReadClient(&conf.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp", Prefix: e.prefix})
@@ -2434,10 +2439,7 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 	r, err := NewReader(rc, rkeys, testFp)
 	require.NoError(t, err)
 
-	hold := &firstReadHold{entered: make(chan struct{}), release: make(chan struct{})}
 	rc.client.AddHook(hold)
-	var releaseOnce sync.Once
-	releaseRead := func() { releaseOnce.Do(func() { close(hold.release) }) }
 	t.Cleanup(releaseRead)
 
 	stop := make(chan struct{})
@@ -2483,7 +2485,6 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 		require.FailNow(t, "large purge did not start while the read was in flight")
 	}
 
-	releaseRead()
 	select {
 	case err := <-purged:
 		require.NoError(t, err)

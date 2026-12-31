@@ -504,7 +504,7 @@ func TestLowerLiveWritePreservesEntityRollbackDetection(t *testing.T) {
 		for _, sourceCn := range []int64{50, 0} {
 			t.Run(kind+"/"+strconv.FormatInt(sourceCn, 10), func(t *testing.T) {
 				e := newScriptEnv(t)
-				w, err := NewWriter(e.client, e.keys, testFp, wtOptions(), &wtLogger{})
+				w, err := NewWriter(withScores(e.client), e.keys, testFp, wtOptions(), &wtLogger{})
 				require.NoError(t, err)
 				write := func(name string, cn int64) error {
 					return lostWriteEntityWrite(w, e.keys, kind, []entity{{name: name, cn: cn, json: `{}`}}, cn)
@@ -553,7 +553,7 @@ func TestLowerLiveWritePreservesEntityRollbackDetection(t *testing.T) {
 
 func TestLowerLiveWritePreservesSegmentRollbackDetection(t *testing.T) {
 	e := newScriptEnv(t)
-	w, err := NewWriter(e.client, e.keys, testFp, wtOptions(), &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, wtOptions(), &wtLogger{})
 	require.NoError(t, err)
 	_, err = w.writeSegment("s", []segmentKey{{key: "a", cn: 100}}, nil, 100, false)
 	require.NoError(t, err)
@@ -629,7 +629,7 @@ func lostWriteRestore(t *testing.T, e *scriptEnv, snapshot map[string]dumped) {
 func TestRollbackWithLeaseIsRepaired(t *testing.T) {
 	e := newScriptEnv(t)
 	opts := wtOptions()
-	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	src := &wtSource{}
@@ -703,7 +703,7 @@ func TestMalformedCursorWithLeaseIsRefusedAndRepaired(t *testing.T) {
 		t.Run(tc.kind+"/"+tc.stored, func(t *testing.T) {
 			e := newScriptEnv(t)
 			log := &wtLogger{}
-			w, err := NewWriter(e.client, e.keys, testFp, wtOptions(), log)
+			w, err := NewWriter(withScores(e.client), e.keys, testFp, wtOptions(), log)
 			require.NoError(t, err)
 			t.Cleanup(w.Stop)
 			src := &wtSource{}

@@ -833,6 +833,9 @@ func TestDiscardNeverDeletesUserSuppliedSnapshot(t *testing.T) {
 	if err := seed.Discard(); err != nil {
 		t.Fatalf("Discard seed: %v", err)
 	}
+	if _, err := os.Stat(userPath); err != nil {
+		t.Fatalf("published snapshot removed by Discard: %v", err)
+	}
 
 	db, err := NewBoltWrapper(userPath, nil)
 	if err != nil {
@@ -871,24 +874,49 @@ func TestDecodeErrorsNameTheRecord(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			if err := b.Put([]byte("garbage"), []byte("not a gob record")); err != nil {
+				return err
+			}
 			return b.Put([]byte("damaged"), record.Bytes())
 		}); err != nil {
 			t.Fatalf("seed: %v", err)
 		}
 	}
 
-	if _, skipped, err := flags.FetchAllWithStats(); err != nil || skipped != 1 {
+	if _, skipped, err := flags.FetchAllWithStats(); err != nil || skipped != 2 {
 		t.Fatalf("flags: skipped=%d err=%v", skipped, err)
 	}
-	if _, skipped, err := rbs.FetchAllWithStats(); err != nil || skipped != 1 {
+	if _, skipped, err := rbs.FetchAllWithStats(); err != nil || skipped != 2 {
 		t.Fatalf("rule-based segments: skipped=%d err=%v", skipped, err)
 	}
-	if len(logger.errors) != 2 {
+	var named []string
+	gobErrors := 0
+	for _, msg := range logger.errors {
+		if strings.HasPrefix(msg, "decode error: ") {
+			gobErrors++
+			continue
+		}
+		named = append(named, msg)
+	}
+	if gobErrors != 2 || len(named) != 2 {
 		t.Fatalf("errors = %q", logger.errors)
 	}
-	for _, msg := range logger.errors {
+	for _, msg := range named {
 		if !strings.Contains(msg, `"damaged"`) || strings.Contains(msg, "secret") {
 			t.Errorf("log %q must name the record and omit its payload", msg)
 		}
+	}
+}
+
+func TestNewGeneratedBoltWrapperRemovesTheFileItCannotOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.db")
+	if err := os.WriteFile(path, []byte(strings.Repeat("not bolt", 2048)), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := NewGeneratedBoltWrapper(path); err == nil {
+		t.Fatal("expected an open error")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("generated file must be removed, stat error = %v", err)
 	}
 }

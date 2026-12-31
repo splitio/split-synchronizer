@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -300,21 +301,20 @@ func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO,
 	for _, d := range listed {
 		in[d.Name] = true
 	}
-	for name, raw := range stored {
-		if in[name] {
-			continue
-		}
+	names := unlistedNames(stored, in)
+	scores, err := w.indexScores(w.keys.FlagIndex(), names)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for _, name := range names {
+		raw := stored[name]
 		var d dtos.SplitDTO
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			w.logger.Error(fmt.Sprintf("redis state: stored flag %q has unreadable JSON, its removal is not written", name))
 			skipped = append(skipped, name)
 			continue
 		}
-		mismatch, err := w.indexScoreMismatch(w.keys.FlagIndex(), name, d.ChangeNumber)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		if mismatch {
+		if score, found := scores[name]; found && score != float64(d.ChangeNumber) {
 			w.logger.Error(fmt.Sprintf("redis state: stored flag %q has a change number that differs from its index score, its removal is not written", name))
 			skipped = append(skipped, name)
 			continue
@@ -330,27 +330,40 @@ func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO,
 	return out, skipped, newer, nil
 }
 
-// indexScoreMismatch reports whether the index sorted set key holds name with a score other than cn. A client without
-// ScoreReader, or a name absent from the index, is not a mismatch. Errors are retried like a failed hash read.
-func (w *Writer) indexScoreMismatch(key, name string, cn int64) (bool, error) {
-	reader, ok := w.client.(ScoreReader)
-	if !ok {
-		return false, nil
-	}
-	if err := w.readOnlyGate("redis score read"); err != nil {
-		return false, err
-	}
-	var score float64
-	var found bool
-	err := w.retry("redis score read", func() error {
-		s, f, e := reader.ZScore(key, name)
-		if e == nil {
-			score, found = s, f
-			w.recordSuccess()
+// indexScores returns the scores the index sorted set key holds for names, ChunkSize names per round trip. Errors are
+// retried like a failed hash read.
+func (w *Writer) indexScores(key string, names []string) (map[string]float64, error) {
+	scores := make(map[string]float64, len(names))
+	for len(names) > 0 {
+		part := names[:min(len(names), w.opts.ChunkSize)]
+		names = names[len(part):]
+		if err := w.readOnlyGate("redis score read"); err != nil {
+			return nil, err
 		}
-		return e
-	})
-	return found && score != float64(cn), err
+		err := w.retry("redis score read", func() error {
+			found, e := w.scores.ZScores(key, part)
+			if e == nil {
+				maps.Copy(scores, found)
+				w.recordSuccess()
+			}
+			return e
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return scores, nil
+}
+
+// unlistedNames returns the names of stored that are not listed
+func unlistedNames(stored map[string]string, listed map[string]bool) []string {
+	names := make([]string, 0)
+	for name := range stored {
+		if !listed[name] {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // unlistedRuleBasedSegments is unlistedFlags for rule-based segments
@@ -359,21 +372,20 @@ func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dt
 	for _, d := range listed {
 		in[d.Name] = true
 	}
-	for name, raw := range stored {
-		if in[name] {
-			continue
-		}
+	names := unlistedNames(stored, in)
+	scores, err := w.indexScores(w.keys.RuleBasedSegmentIndex(), names)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for _, name := range names {
+		raw := stored[name]
 		var d dtos.RuleBasedSegmentDTO
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			w.logger.Error(fmt.Sprintf("redis state: stored rule-based segment %q has unreadable JSON, its removal is not written", name))
 			skipped = append(skipped, name)
 			continue
 		}
-		mismatch, err := w.indexScoreMismatch(w.keys.RuleBasedSegmentIndex(), name, d.ChangeNumber)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		if mismatch {
+		if score, found := scores[name]; found && score != float64(d.ChangeNumber) {
 			w.logger.Error(fmt.Sprintf("redis state: stored rule-based segment %q has a change number that differs from its index score, its removal is not written", name))
 			skipped = append(skipped, name)
 			continue

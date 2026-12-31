@@ -497,7 +497,7 @@ func TestResyncNeverDropsSegmentsTheSourceDoesNotList(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &dropRecordingClient{}
-	w, err := redisstate.NewWriter(client, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
+	w, err := redisstate.NewWriter(noScoresClient{client}, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -685,9 +685,17 @@ func isolatedStartTest(t *testing.T) bool {
 	if os.Getenv(startChildEnv) == t.Name() {
 		return true
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
-	cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
-	out, err := cmd.CombinedOutput()
+	var out []byte
+	var err error
+	// The child picks free ports before it listens on them, so another test binary can take one in between.
+	for attempt := 0; attempt < 3; attempt++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
+		out, err = cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "bind: address already in use") {
+			break
+		}
+	}
 	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatalf("child run of %s failed: %v\n%s", t.Name(), err, out)
 	}
@@ -754,7 +762,7 @@ func startSeedRedisFlags(t *testing.T, cfg *pconf.Main) redisstate.Keys {
 	}
 	fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
 	opts, release := seedLease(t, &config.RedisConfig{Host: cfg.Storage.Redis.Connection.Host, Port: cfg.Storage.Redis.Connection.Port, Database: 0, Network: "tcp", Prefix: cfg.Storage.Redis.Connection.Prefix}, keys, fingerprint)
-	w, err := redisstate.NewWriter(wclient, keys, fingerprint, opts, logger)
+	w, err := redisstate.NewWriter(noScoresClient{wclient}, keys, fingerprint, opts, logger)
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
 	}

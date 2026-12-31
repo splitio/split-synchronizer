@@ -76,7 +76,7 @@ func newRealRedisEnv(tb testing.TB) *realRedisEnv {
 	if n, err := strconv.Atoi(os.Getenv("PROXY_BENCH_MAX_PENDING")); err == nil && n > 0 {
 		wopts.MaxPendingChanges = n
 	}
-	w, err := NewWriter(wclient, wkeys, rdFp, wopts, logger)
+	w, err := NewWriter(withScores(wclient), wkeys, rdFp, wopts, logger)
 	require.NoError(tb, err)
 	require.NoError(tb, w.Start(nil))
 	tb.Cleanup(w.Stop)

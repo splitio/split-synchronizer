@@ -1063,15 +1063,12 @@ func TestOfflineDoubleFailurePreservesDBExitAndBothErrors(t *testing.T) {
 	assert.ErrorContains(t, err, "redis state: initialization error: error instantiating boltdb:")
 }
 
-func TestStartOfflineReadOnlyDirectoryUsesDBExit(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
-	}
+func TestStartOfflineUnusableTempDirUsesDBExit(t *testing.T) {
 	startRequireRedis(t)
-	readOnly := t.TempDir()
-	require.NoError(t, os.Chmod(readOnly, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o700) })
-	t.Setenv("TMPDIR", readOnly)
+	// A regular file as TMPDIR fails for every user, root included.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
+	t.Setenv("TMPDIR", notADir)
 
 	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
 	cfg.Offline = true

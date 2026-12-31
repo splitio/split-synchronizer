@@ -221,11 +221,11 @@ type ConfigReader interface {
 	ConfigGet(parameter string) (string, error)
 }
 
-// ScoreReader is implemented by a Client that can run ZSCORE on a full prefixed key. It is optional: a resync compares
-// the index score of an unlisted stored entity with its change number only when the client has it. found is false
-// when the member is absent.
+// ScoreReader reads sorted set scores of a full prefixed key in one round trip. The Client given to NewWriter must
+// implement it: a resync compares the index score of each unlisted stored entity with its change number. A member that
+// is absent from the set is absent from the result.
 type ScoreReader interface {
-	ZScore(key, member string) (score float64, found bool, err error)
+	ZScores(key string, members []string) (map[string]float64, error)
 }
 
 // FlagWriter receives feature flag changes
@@ -400,6 +400,7 @@ type Writer struct {
 	refusedInResync bool
 
 	client      Client
+	scores      ScoreReader
 	keys        Keys
 	fingerprint string
 	opts        Options
@@ -466,6 +467,11 @@ type Writer struct {
 	purgeDue     bool
 }
 
+func readsScores(client Client) bool {
+	_, ok := client.(ScoreReader)
+	return ok
+}
+
 // NewWriter validates opts (all > 0, else an error wrapping ErrInvalidOptions) and builds a Writer. It does not touch Redis.
 // The writer assumes a single-master Redis (standalone or Sentinel-managed master, both accepted by common/redis.go):
 // the client does not prefix the Eval KEYS in cluster mode, so cluster deployments are unsupported for now.
@@ -473,6 +479,8 @@ func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logge
 	switch {
 	case client == nil:
 		return nil, fmt.Errorf("%w: client is required", ErrInvalidOptions)
+	case !readsScores(client):
+		return nil, fmt.Errorf("%w: client must read sorted set scores", ErrInvalidOptions)
 	case logger == nil:
 		return nil, fmt.Errorf("%w: logger is required", ErrInvalidOptions)
 	case fingerprint == "":
@@ -499,6 +507,7 @@ func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logge
 
 	w := &Writer{
 		client:      client,
+		scores:      client.(ScoreReader), // checked above
 		keys:        keys,
 		fingerprint: fingerprint,
 		opts:        opts,
@@ -1983,8 +1992,7 @@ func (w *Writer) flagEntities(list []dtos.SplitDTO, removals []bool) ([]entity, 
 	var skipped []string
 	for i := range list {
 		d := &list[i]
-		if d.Name == "" {
-			w.reject("redis state: a feature flag with an empty name is dropped, not written")
+		if w.dropUnnamed("feature flag", d.Name) {
 			skipped = append(skipped, d.Name)
 			continue
 		}
@@ -2005,8 +2013,7 @@ func (w *Writer) rbsEntities(list []dtos.RuleBasedSegmentDTO, removals []bool) (
 	var skipped []string
 	for i := range list {
 		d := &list[i]
-		if d.Name == "" {
-			w.reject("redis state: a rule-based segment with an empty name is dropped, not written")
+		if w.dropUnnamed("rule-based segment", d.Name) {
 			skipped = append(skipped, d.Name)
 			continue
 		}
@@ -2019,6 +2026,15 @@ func (w *Writer) rbsEntities(list []dtos.RuleBasedSegmentDTO, removals []bool) (
 		ents = append(ents, e)
 	}
 	return ents, skipped
+}
+
+// dropUnnamed rejects an entity with an empty name, which cannot be stored, and reports whether it did
+func (w *Writer) dropUnnamed(kind, name string) bool {
+	if name != "" {
+		return false
+	}
+	w.reject("redis state: a " + kind + " with an empty name is dropped, not written")
+	return true
 }
 
 // newEntity serializes a DTO. The caller sets removed from the DTO status and the removals list.

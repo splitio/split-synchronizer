@@ -590,6 +590,9 @@ func (c *BoltDBCollectionWrapper) Logger() logging.LoggerInterface {
 func NewGeneratedBoltWrapper(path string) (*BoltDBWrapper, error) {
 	wrapper, err := NewBoltWrapper(path, nil)
 	if err != nil {
+		if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			err = fmt.Errorf("%w (also failed to remove %s: %v)", err, path, rmErr)
+		}
 		return nil, err
 	}
 	wrapper.temp = true

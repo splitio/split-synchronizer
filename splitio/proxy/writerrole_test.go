@@ -2271,7 +2271,7 @@ func TestTwoSupervisorsOneRedisSingleWriter(t *testing.T) {
 	staleOpts.Owner = holderWriter.owner
 	staleOpts.Token = holderWriter.token
 	fp := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
-	stale, err := redisstate.NewWriter(client, keys, fp, staleOpts, logging.NewLogger(nil))
+	stale, err := redisstate.NewWriter(noScoresClient{client}, keys, fp, staleOpts, logging.NewLogger(nil))
 	require.NoError(t, err)
 	err = stale.Reset()
 	require.Error(t, err)
