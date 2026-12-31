@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3185,16 +3186,34 @@ func newOuterPreAuthTestServerConfigured(t *testing.T, configureOptions func(*Op
 
 	var listener net.Listener
 	if useStart {
-		reservation, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("reserve outer pre-auth Start address: %v", err)
+		bound := make(chan struct{})
+		api.server.BaseContext = func(net.Listener) context.Context {
+			close(bound)
+			return context.Background()
 		}
-		s.address = reservation.Addr().String()
-		if err := reservation.Close(); err != nil {
-			t.Fatalf("release outer pre-auth Start address: %v", err)
+	start:
+		for attempt := 1; ; attempt++ {
+			reservation, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("reserve outer pre-auth Start address: %v", err)
+			}
+			s.address = reservation.Addr().String()
+			if err := reservation.Close(); err != nil {
+				t.Fatalf("release outer pre-auth Start address: %v", err)
+			}
+			api.server.Addr = s.address
+			go func() { s.done <- api.Start() }()
+			select {
+			case <-bound:
+				break start
+			case err := <-s.done:
+				if attempt == 5 || !errors.Is(err, syscall.EADDRINUSE) {
+					t.Fatalf("start outer pre-auth server: %v", err)
+				}
+			case <-time.After(outerPreAuthTestWait):
+				t.Fatal("Start did not bind")
+			}
 		}
-		api.server.Addr = s.address
-		go func() { s.done <- api.Start() }()
 	} else {
 		var err error
 		listener, err = net.Listen("tcp", "127.0.0.1:0")
@@ -3605,7 +3624,7 @@ func (l *outerPreAuthBlockingLogger) warningMessages() []string {
 }
 
 func TestOuterPreAuthConfiguredValuesReachServer(t *testing.T) {
-	maxWriteMs := int64(math.MaxInt64) / int64(time.Millisecond)
+	maxWriteMs := int64(10 * time.Minute / time.Millisecond)
 	tests := []struct {
 		name               string
 		configure          func(*pconf.Server)
@@ -3623,12 +3642,12 @@ func TestOuterPreAuthConfiguredValuesReachServer(t *testing.T) {
 			wantWriteTimeout:   45 * time.Second,
 		},
 		{
-			name: "largest safe write timeout",
+			name: "largest allowed write timeout",
 			configure: func(server *pconf.Server) {
 				server.WriteTimeoutMs = maxWriteMs
 			},
 			wantMaxConnections: 1024,
-			wantWriteTimeout:   time.Duration(math.MaxInt64) - 775807*time.Nanosecond,
+			wantWriteTimeout:   10 * time.Minute,
 		},
 	}
 	for _, tt := range tests {
@@ -3765,20 +3784,17 @@ func TestOuterPreAuthRejectionCloseDoesNotWaitForLogging(t *testing.T) {
 	}
 
 	closeDone := make(chan error, 1)
-	go func() { closeDone <- bounded.Close() }()
+	closeStarted := make(chan uint64, 1)
+	go func() {
+		closeStarted <- captureTestGoroutineID()
+		closeDone <- bounded.Close()
+	}()
 	select {
 	case <-listener.closeStarted:
 	case <-time.After(outerPreAuthTestWait):
 		t.Fatal("listener Close did not reach the underlying listener")
 	}
-	require.Never(t, func() bool {
-		select {
-		case <-closeDone:
-			return true
-		default:
-			return false
-		}
-	}, 20*time.Millisecond, time.Millisecond, "Close returned while the rejection warning was blocked")
+	requireSelectBlockedGoroutine(t, closeStarted, "listener Close", "(*connectionBoundListener).Close.")
 	release()
 	select {
 	case err := <-closeDone:
@@ -3852,38 +3868,58 @@ func TestOuterPreAuthConcurrentRejectionsAreRaceSafe(t *testing.T) {
 
 func TestOuterPreAuthRejectionWarningsAreTimeLimited(t *testing.T) {
 	logs := &syncBuffer{}
-	bounded := newConnectionBoundListener(nil, 1, logging.NewLogger(&logging.LoggerOptions{
+	// No logger goroutine: the test drives flushes and the clock marker itself.
+	bounded := &connectionBoundListener{logger: logging.NewLogger(&logging.LoggerOptions{
 		LogLevel:      logging.LevelInfo,
 		WarningWriter: logs,
-	}))
-	defer func() { _ = bounded.Close() }() // Best-effort worker cleanup on assertion failure.
-	bounded.slots <- struct{}{}
-	reject := func(count int) {
-		for i := 0; i < count; i++ {
-			bounded.Listener = &outerPreAuthOneConnListener{conn: &outerPreAuthCloseErrorConn{}}
-			_, err := bounded.Accept()
-			require.ErrorIs(t, err, net.ErrClosed)
+	})}
+	state := outerPreAuthRejectionLogState{}
+	flush := func(rejections uint64, sinceLastWarning time.Duration) []string {
+		bounded.rejections = rejections
+		if !state.lastWarning.IsZero() {
+			state.lastWarning = time.Now().Add(-sinceLastWarning)
 		}
-	}
-	warningCount := func() int {
-		return strings.Count(logs.String(), "outer pre-auth connection limit reached")
+		bounded.flushRejectionWarnings(&state, false)
+		return strings.Split(strings.TrimSpace(logs.String()), "\n")
 	}
 
-	reject(1)
-	require.Eventually(t, func() bool { return warningCount() == 1 }, outerPreAuthTestWait, 10*time.Millisecond)
-	reject(100)
-	require.Never(t, func() bool { return warningCount() != 1 }, 20*time.Millisecond, time.Millisecond)
-	require.Eventually(t, func() bool { return warningCount() == 2 }, outerPreAuthTestWait, 10*time.Millisecond)
-	reject(100)
-	require.Never(t, func() bool { return warningCount() != 2 }, 20*time.Millisecond, time.Millisecond)
-	require.Eventually(t, func() bool { return warningCount() == 3 }, outerPreAuthTestWait, 10*time.Millisecond)
-	require.NoError(t, bounded.Close())
-
-	warnings := strings.Split(strings.TrimSpace(logs.String()), "\n")
-	require.Equal(t, 3, len(warnings))
+	require.Len(t, flush(1, 0), 1)
+	require.Len(t, flush(101, 0), 1, "a warning inside the interval must be held back")
+	require.Len(t, flush(101, outerPreAuthRejectionLogInterval), 2)
+	require.Len(t, flush(201, 0), 2)
+	warnings := flush(201, outerPreAuthRejectionLogInterval)
+	require.Len(t, warnings, 3)
 	require.NotContains(t, warnings[0], "suppressed=")
 	require.Contains(t, warnings[1], "suppressed=100")
-	require.Contains(t, warnings[2], "suppressed=200")
+	require.Contains(t, warnings[2], "suppressed=100", "each warning reports only rejections not yet logged")
+}
+
+func TestOuterPreAuthCloseAbandonsBlockedLogger(t *testing.T) {
+	logger := &outerPreAuthBlockingLogger{
+		warningStarted: make(chan struct{}),
+		releaseWarning: make(chan struct{}),
+	}
+	listener := &outerPreAuthConcurrentListener{}
+	listener.remaining.Store(1)
+	bounded := newConnectionBoundListener(listener, 1, logger)
+	defer close(logger.releaseWarning)
+	bounded.slots <- struct{}{}
+	_, err := bounded.Accept()
+	require.ErrorIs(t, err, net.ErrClosed)
+	select {
+	case <-logger.warningStarted:
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("rejection warning did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- bounded.Close() }()
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(outerPreAuthTestWait):
+		t.Fatal("Close waited on a blocked logger beyond its bound")
+	}
 }
 
 func TestOuterPreAuthRecoveryFlushesAndResetsRejectionSummary(t *testing.T) {

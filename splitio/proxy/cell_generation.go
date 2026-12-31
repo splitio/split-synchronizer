@@ -556,8 +556,8 @@ func (c *GenerationCandidate) Abort() {
 	}
 }
 
-// GenerationPin holds one generation until release. Retain and Insert fail as
-// soon as that generation retires; an already-running insertion still drains.
+// GenerationPin holds one generation until release. Retain fails as soon as
+// that generation retires.
 type GenerationPin struct {
 	generation *generation
 	snapshot   GenerationSnapshot
@@ -588,9 +588,8 @@ func (p *GenerationPin) Retain() (*GenerationPin, error) {
 	return p.generation.addPin()
 }
 
-// Insert runs one generation-equivalent insertion while holding a pending
-// insertion reference. It never invokes fn after retirement or pin release.
-// Responses returns the response map owned by this pinned generation.
+// Responses returns the response map owned by this pinned generation. Release
+// does not fence the map; callers must use it only while they hold the pin.
 func (p *GenerationPin) Responses() *caching.ResponseMap {
 	return p.generation.responses
 }

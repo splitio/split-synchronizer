@@ -13,10 +13,7 @@ import (
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/provisional/observability"
-	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
-	"github.com/splitio/split-synchronizer/v5/splitio/proxy/controllers/middleware"
 
-	"github.com/gin-gonic/gin"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/storage/mocks"
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
@@ -292,33 +289,7 @@ type adminCellHealthProviderFunc func() []adminCommon.CellHealth
 
 func (f adminCellHealthProviderFunc) CellHealth() []adminCommon.CellHealth { return f() }
 
-func TestNewServerCellSnapshotRequiresAuthAndReference(t *testing.T) {
-	provider := adminCellSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
-		return adminCommon.CellSnapshotSource{}, errors.New("not reached")
-	})
-	for _, testCase := range []struct {
-		name      string
-		configure func(*Options)
-	}{
-		{name: "missing authentication", configure: func(options *Options) {
-			options.CellSnapshotReference = func(*gin.Context) string { return "cell-a" }
-		}},
-		{name: "missing authenticated reference", configure: func(options *Options) {
-			options.CellSnapshotAuth = func(ctx *gin.Context) { ctx.Next() }
-		}},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			options := newTestServerOptions(&warningRecorder{}, "", "")
-			options.CellSnapshotProvider = provider
-			testCase.configure(options)
-			if _, err := NewServer(options); err == nil {
-				t.Fatal("NewServer accepted a cell snapshot provider without complete authentication wiring")
-			}
-		})
-	}
-}
-
-func TestNewServerCellRoutesUseSeparateAuthentication(t *testing.T) {
+func TestNewServerCellRoutesUseAdminAuthentication(t *testing.T) {
 	options := newTestServerOptions(&warningRecorder{}, "admin", "password")
 	options.HcAppMonitor = healthStubMonitor{}
 	providerCalls := 0
@@ -328,14 +299,6 @@ func TestNewServerCellRoutesUseSeparateAuthentication(t *testing.T) {
 		providerReference = reference
 		return adminCommon.CellSnapshotSource{}, errors.New("provider secret")
 	})
-	registry, err := middleware.NewCredentialRegistry([]pconf.CredentialBinding{
-		{Credential: "sdk-secret", CellReference: "cell-a", Scopes: []string{pconf.ScopeSDK}},
-		{Credential: "events-secret", CellReference: "cell-a", Scopes: []string{pconf.ScopeEvents}},
-	}, nil)
-	require.NoError(t, err)
-	resolver := middleware.NewRequestResolver(registry, nil)
-	options.CellSnapshotAuth = resolver.ResolveCredentials(pconf.ScopeSDK)
-	options.CellSnapshotReference = middleware.ResolvedCellReference
 	options.CellHealthProvider = adminCellHealthProviderFunc(func() []adminCommon.CellHealth {
 		return []adminCommon.CellHealth{{Cell: "cell-a", Ready: true}}
 	})
@@ -354,9 +317,9 @@ func TestNewServerCellRoutesUseSeparateAuthentication(t *testing.T) {
 		return response
 	}
 
-	cellResponse := request("/admin/cells/cell-a/snapshot", "Bearer sdk-secret")
+	cellResponse := request("/admin/cells/cell-a/snapshot", "Basic YWRtaW46cGFzc3dvcmQ=")
 	if cellResponse.Code != http.StatusInternalServerError {
-		t.Fatalf("cell snapshot without Basic Auth status = %d, want provider result 500", cellResponse.Code)
+		t.Fatalf("cell snapshot with Basic Auth status = %d, want provider result 500", cellResponse.Code)
 	}
 	if providerCalls != 1 || providerReference != "cell-a" {
 		t.Fatalf("provider calls/reference = %d/%q, want 1/cell-a", providerCalls, providerReference)
@@ -364,22 +327,11 @@ func TestNewServerCellRoutesUseSeparateAuthentication(t *testing.T) {
 	if strings.Contains(cellResponse.Body.String(), "provider secret") {
 		t.Fatalf("cell snapshot response leaked provider error: %s", cellResponse.Body.String())
 	}
-
-	basicOnly := request("/admin/cells/cell-a/snapshot", "Basic YWRtaW46cGFzc3dvcmQ=")
-	if basicOnly.Code != http.StatusUnauthorized || providerCalls != 1 {
-		t.Fatalf("Basic Auth replaced cell Bearer auth: status/calls = %d/%d", basicOnly.Code, providerCalls)
-	}
-	forbiddenScope := request("/admin/cells/cell-a/snapshot", "Bearer events-secret")
-	if forbiddenScope.Code != http.StatusForbidden || providerCalls != 1 {
-		t.Fatalf("non-SDK scope status/calls = %d/%d, want 403/1", forbiddenScope.Code, providerCalls)
-	}
-	unknownCredential := request("/admin/cells/cell-a/snapshot", "Bearer unknown")
-	if unknownCredential.Code != http.StatusUnauthorized || providerCalls != 1 {
-		t.Fatalf("unknown credential status/calls = %d/%d, want 401/1", unknownCredential.Code, providerCalls)
-	}
-	wrongScope := request("/admin/cells/cell-b/snapshot", "Bearer sdk-secret")
-	if wrongScope.Code != http.StatusForbidden || providerCalls != 1 {
-		t.Fatalf("wrong cell scope status/calls = %d/%d, want 403/1", wrongScope.Code, providerCalls)
+	for _, authorization := range []string{"", "Bearer sdk-key"} {
+		rejected := request("/admin/cells/cell-a/snapshot", authorization)
+		if rejected.Code != http.StatusUnauthorized || providerCalls != 1 {
+			t.Fatalf("authorization %q status/calls = %d/%d, want 401/1", authorization, rejected.Code, providerCalls)
+		}
 	}
 
 	healthWithoutBasic := request("/admin/health/cells", "")
@@ -405,10 +357,39 @@ func TestNewServerCellRoutesUseSeparateAuthentication(t *testing.T) {
 	}
 }
 
+func TestNewServerCellSnapshotRequiresAdminCredentials(t *testing.T) {
+	for name, credentials := range map[string][2]string{
+		"both empty":    {"", ""},
+		"only username": {"admin", ""},
+		"only password": {"", "password"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logger := &warningRecorder{}
+			options := newTestServerOptions(logger, credentials[0], credentials[1])
+			options.CellSnapshotProvider = adminCellSnapshotProviderFunc(func(context.Context, string) (adminCommon.CellSnapshotSource, error) {
+				t.Error("cell snapshot provider must not be called")
+				return adminCommon.CellSnapshotSource{}, adminCommon.ErrUnknownCell
+			})
+			server, err := NewServer(options)
+			require.NoError(t, err)
+			response := httptest.NewRecorder()
+			server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/admin/cells/cell-a/snapshot", nil))
+
+			require.Equal(t, http.StatusNotFound, response.Code)
+			require.Equal(t, "404 page not found", response.Body.String(), "want the router 404, not the handler's unknown-cell body")
+			require.Contains(t, strings.Join(logger.warnings, "\n"), "Cell snapshot export is disabled")
+		})
+	}
+}
+
 func TestAdminServerShutdownDrainsRequests(t *testing.T) {
 	requestStarted := make(chan struct{})
 	releaseRequest := make(chan struct{})
-	admin := &AdminServer{server: &http.Server{Handler: http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+	admin := &AdminServer{server: &http.Server{Handler: http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/probe" { // answer intake probes so only the in-flight request blocks
+			response.WriteHeader(http.StatusNoContent)
+			return
+		}
 		close(requestStarted)
 		<-releaseRequest
 		response.WriteHeader(http.StatusNoContent)
@@ -438,7 +419,7 @@ func TestAdminServerShutdownDrainsRequests(t *testing.T) {
 	go func() { shutdownDone <- admin.Shutdown(ctx) }()
 	freshClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	require.Eventually(t, func() bool {
-		response, err := freshClient.Get(url)
+		response, err := freshClient.Get(url + "/probe")
 		if err != nil {
 			return true
 		}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -888,13 +889,12 @@ func TestWholeFlightDeadlineAndUnknownOutcomeReconciliation(t *testing.T) {
 		}
 		t.Cleanup(func() { newBoltWrapper = previous })
 		require.Error(t, cell.runFlight(ctx))
-		newBoltWrapper = previous
 
 		health := cellHealth(t, runtime, "cell-a")
 		require.True(t, health.Degraded)
 		require.True(t, health.RestartRequired)
 		require.False(t, health.Ready)
-		require.Error(t, cell.runFlight(ctx), "a restart-required cell refuses later writes")
+		require.ErrorIs(t, cell.runFlight(ctx), errCellRestartRequired, "a restart-required cell refuses later writes")
 		require.Empty(t, upstreams["cell-a"].take(), "a restart-required cell fetches nothing")
 	})
 }
@@ -1549,4 +1549,189 @@ func TestLargeSegmentMembershipDeterministicWithinGeneration(t *testing.T) {
 	mount.handler.ServeHTTP(nextCached, request())
 	require.Equal(t, next.Body.String(), nextCached.Body.String())
 	require.Equal(t, int32(1), nextCounted.reads.Load())
+}
+
+func TestCellRefreshRejectsInvalidStateBeforePublishing(t *testing.T) {
+	t.Run("pre-canceled context", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err = cell.refresh(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, upstreams["cell-a"].take(), "a canceled refresh fetches nothing")
+	})
+
+	t.Run("durable open failure", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+		openErr := errors.New("injected durable open failure")
+		previousOpen := newBoltWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			if path == cell.entry.BoltPath() {
+				return nil, openErr
+			}
+			return previousOpen(path, options)
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+
+		err = cell.refresh(context.Background())
+		newBoltWrapper = previousOpen
+		require.ErrorIs(t, err, openErr)
+		var refreshErr *cellRefreshError
+		require.ErrorAs(t, err, &refreshErr)
+		require.Equal(t, "durable state", refreshErr.stage)
+		require.Empty(t, upstreams["cell-a"].take(), "an unreadable durable state prevents fetches")
+	})
+
+	t.Run("negative serving generation", func(t *testing.T) {
+		runtime, upstreams := newRefreshRuntime(t)
+		require.NoError(t, runtime.refreshCell(context.Background(), "cell-a"))
+		upstreams["cell-a"].take()
+		cell, err := runtime.resolve("cell-a")
+		require.NoError(t, err)
+
+		cell.generations.mu.Lock()
+		current := cell.generations.current
+		previousNumber := current.identity.Number
+		current.identity.Number = -1
+		cell.generations.mu.Unlock()
+		t.Cleanup(func() {
+			cell.generations.mu.Lock()
+			defer cell.generations.mu.Unlock()
+			current.identity.Number = previousNumber
+		})
+
+		err = cell.refresh(context.Background())
+		var refreshErr *cellRefreshError
+		require.ErrorAs(t, err, &refreshErr)
+		require.Equal(t, "serving generation", refreshErr.stage)
+		require.Empty(t, upstreams["cell-a"].take(), "an invalid serving generation prevents fetches")
+		cell.generations.mu.Lock()
+		after := cell.generations.current
+		cell.generations.mu.Unlock()
+		require.Same(t, current, after, "the serving generation does not advance")
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), manifest.Generation)
+	})
+}
+
+func TestRestoreDurableFailuresRetainServingState(t *testing.T) {
+	assertStage := func(t *testing.T, err error, stage string) {
+		t.Helper()
+		var refreshErr *cellRefreshError
+		require.ErrorAs(t, err, &refreshErr)
+		require.Equal(t, stage, refreshErr.stage)
+	}
+
+	t.Run("restore open failure", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		openErr := errors.New("injected restore open failure")
+		previousOpen := newBoltWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			if path == cell.entry.BoltPath() {
+				return nil, openErr
+			}
+			return previousOpen(path, options)
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+
+		err = cell.restoreDurable(context.Background(), manifest)
+		newBoltWrapper = previousOpen
+		require.ErrorIs(t, err, openErr)
+		assertStage(t, err, "restore open")
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("candidate conflict", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		candidate, err := cell.generations.TryStartCandidate()
+		require.NoError(t, err)
+		t.Cleanup(candidate.Abort)
+
+		err = cell.restoreDurable(context.Background(), manifest)
+		assertStage(t, err, "restore candidate")
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("generation overflow", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		manifest.Generation = math.MaxUint64
+		previousOpen := newBoltWrapper
+		var clone *persistent.BoltDBWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			db, openErr := previousOpen(path, options)
+			if path == persistent.BoltInMemoryMode && openErr == nil {
+				clone = db
+			}
+			return db, openErr
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+
+		err = cell.restoreDurable(context.Background(), manifest)
+		newBoltWrapper = previousOpen
+		assertStage(t, err, "restore generation")
+		require.NotNil(t, clone)
+		require.ErrorIs(t, clone.View(func(*bolt.Tx) error { return nil }), bolt.ErrDatabaseNotOpen)
+		probe, err := cell.generations.TryStartCandidate()
+		require.NoError(t, err, "the failed restore releases the candidate slot")
+		probe.Abort()
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("scope mismatch", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		manifest.Cursors.Segments = map[string]int64{"missing-segment": 1}
+		previousOpen := newBoltWrapper
+		var clone *persistent.BoltDBWrapper
+		newBoltWrapper = func(path string, options *bolt.Options) (*persistent.BoltDBWrapper, error) {
+			db, openErr := previousOpen(path, options)
+			if path == persistent.BoltInMemoryMode && openErr == nil {
+				clone = db
+			}
+			return db, openErr
+		}
+		t.Cleanup(func() { newBoltWrapper = previousOpen })
+
+		err = cell.restoreDurable(context.Background(), manifest)
+		newBoltWrapper = previousOpen
+		assertStage(t, err, "restore scope")
+		require.NotNil(t, clone)
+		require.ErrorIs(t, clone.View(func(*bolt.Tx) error { return nil }), bolt.ErrDatabaseNotOpen)
+		probe, err := cell.generations.TryStartCandidate()
+		require.NoError(t, err, "the failed restore releases the candidate slot")
+		probe.Abort()
+		requireCellGenerationOneState(t, runtime, cell)
+	})
+
+	t.Run("plain sync failure", func(t *testing.T) {
+		runtime, cell, _, _ := newOfflineImportFailureFixture(t)
+		manifest, err := durableManifest(t, runtime, "cell-a")
+		require.NoError(t, err)
+		syncErr := errors.New("injected restore sync failure")
+		previousCommit := cell.commit
+		cell.commit = func(context.Context, *storage.CandidatePersistence, string, storage.GenerationManifest) error {
+			return syncErr
+		}
+		t.Cleanup(func() { cell.commit = previousCommit })
+
+		err = cell.restoreDurable(context.Background(), manifest)
+		require.ErrorIs(t, err, syncErr)
+		assertStage(t, err, "restore sync")
+		require.Nil(t, cell.pending)
+		require.False(t, cell.health.restartRequired())
+		requireCellGenerationOneState(t, runtime, cell)
+	})
 }

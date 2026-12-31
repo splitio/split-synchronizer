@@ -24,10 +24,10 @@ import (
 var errResponseEncodingMismatch = errors.New("final response encoding differs from its generation key")
 
 const (
-	generationPinContextKey      = "fme22954-" + "generation-pin"
-	generationKeyContextKey      = "fme22954-" + "generation-key"
-	generationFlagSetsContextKey = "fme22954-" + "generation-flag-sets"
-	generationSkipCacheKey       = "fme22954-" + "generation-skip-cache"
+	generationPinContextKey      = "proxy.generation-pin"
+	generationKeyContextKey      = "proxy.generation-key"
+	generationFlagSetsContextKey = "proxy.generation-flag-sets"
+	generationSkipCacheKey       = "proxy.generation-skip-cache"
 )
 
 // SDKDependencies is the complete SDK serving view supplied by one pinned generation.
@@ -176,11 +176,14 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			}
 			if err := permit.Rollback(returnCopyCharge); err != nil {
 				_ = ctx.Error(err) // Record the rollback failure without changing the response.
+				logger.Error("generation response charge rollback failed ", requestLogContext(ctx), ": ", err)
 			}
 		}()
 		writeResponse := func(response caching.GenerationResponse, charge int64) {
 			if err := finishGenerationWrite(ctx, response, charge); err != nil {
 				_ = ctx.Error(err) // Surface the write error to post-handler observers.
+				// Debug level: a client that disconnects mid-response is expected.
+				logger.Debug("generation response write failed ", requestLogContext(ctx), ": ", err)
 				return
 			}
 			writeSucceeded = true
@@ -258,7 +261,12 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 		}
 		var charge int64
 		if !cacheable {
-			charge = caching.RetainedGenerationResponseSize(response) + additionalCharge
+			// Charge the copy as a return copy so that a failed write refunds it.
+			if err := chargeReturnCopy(caching.RetainedGenerationResponseSize(response)); err != nil {
+				serveGenerationError(ctx, err, logger)
+				return
+			}
+			charge = additionalCharge
 		} else if captured && leader {
 			// Capture already charged the body bytes; only the non-body retained overhead remains.
 			charge = additionalCharge
@@ -558,7 +566,7 @@ func serveGenerationError(ctx *gin.Context, err error, logger logging.LoggerInte
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
-	logger.Error("generation response failed (route ", ctx.FullPath(), ", cell ", middleware.ResolvedCellReference(ctx), "): ", err)
+	logger.Error("generation response failed ", requestLogContext(ctx), ": ", err)
 	ctx.AbortWithStatus(http.StatusInternalServerError)
 }
 

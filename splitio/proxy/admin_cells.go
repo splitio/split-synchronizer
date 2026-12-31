@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	commonSnapshot "github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
@@ -24,10 +23,6 @@ func (r *MultiEnvironmentRuntime) CellHealth() []adminCommon.CellHealth {
 	health := r.Health()
 	result := make([]adminCommon.CellHealth, 0, len(health))
 	for _, current := range health {
-		lastSuccess := make(map[string]time.Time, len(current.LastSuccess))
-		for class, at := range current.LastSuccess {
-			lastSuccess[class] = at
-		}
 		result = append(result, adminCommon.CellHealth{
 			Cell:            current.CellReference,
 			Ready:           current.Ready,
@@ -35,13 +30,21 @@ func (r *MultiEnvironmentRuntime) CellHealth() []adminCommon.CellHealth {
 			Degraded:        current.Degraded,
 			RestartRequired: current.RestartRequired,
 			LastError:       current.LastError,
-			LastSuccess:     lastSuccess,
+			LastSuccess:     current.LastSuccess,
 		})
 	}
 	return result
 }
 
-// CellSnapshot pins exactly the authenticated cell's complete serving generation. The caller owns Release.
+// releaseAfterFailure releases a pin that will not reach the caller and marks a release failure in the returned error.
+func releaseAfterFailure(cause error, release func() error) error {
+	if err := release(); err != nil {
+		return errors.Join(cause, fmt.Errorf("%w: %w", adminCommon.ErrSnapshotRelease, err))
+	}
+	return cause
+}
+
+// CellSnapshot pins exactly the requested cell's complete serving generation. The caller owns Release.
 func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference string) (adminCommon.CellSnapshotSource, error) {
 	if ctx == nil {
 		return adminCommon.CellSnapshotSource{}, errors.New("cell snapshot requires a context")
@@ -50,6 +53,9 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 		return adminCommon.CellSnapshotSource{}, err
 	}
 	cell, err := r.resolve(reference)
+	if errors.Is(err, ErrUnknownCellReference) {
+		return adminCommon.CellSnapshotSource{}, fmt.Errorf("%w: %w", adminCommon.ErrUnknownCell, err)
+	}
 	if err != nil {
 		return adminCommon.CellSnapshotSource{}, err
 	}
@@ -59,15 +65,14 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 	}
 	serving, err := pin.Snapshot()
 	if err != nil {
-		return adminCommon.CellSnapshotSource{}, errors.Join(err, pin.Release())
+		return adminCommon.CellSnapshotSource{}, releaseAfterFailure(err, pin.Release)
 	}
 	snapshotter, ok := serving.Stores[cellDatabaseStore].(commonStorage.Snapshotter)
 	if !ok {
-		_ = pin.Release()
-		return adminCommon.CellSnapshotSource{}, fmt.Errorf("cell %q snapshot source is incomplete", reference)
+		return adminCommon.CellSnapshotSource{}, releaseAfterFailure(fmt.Errorf("cell %q snapshot source is incomplete", reference), pin.Release)
 	}
 	if err := ctx.Err(); err != nil {
-		return adminCommon.CellSnapshotSource{}, errors.Join(err, pin.Release())
+		return adminCommon.CellSnapshotSource{}, releaseAfterFailure(err, pin.Release)
 	}
 
 	metadata := &commonSnapshot.CellSnapshotMetadata{
@@ -93,10 +98,8 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 		}
 	}
 	return adminCommon.CellSnapshotSource{
-		Snapshotter:     snapshotter,
-		FlagSpecVersion: serving.FlagSpecVersion,
-		FlagSets:        append([]string(nil), serving.FlagSets...),
-		Cell:            metadata,
-		Release:         pin.Release,
+		Snapshotter: snapshotter,
+		Cell:        metadata,
+		Release:     pin.Release,
 	}, nil
 }

@@ -50,12 +50,8 @@ type Options struct {
 	FlagSetsFilter []string
 	// CellHealthProvider enables cell health on the existing authenticated admin group.
 	CellHealthProvider adminCommon.CellHealthProvider
-	// CellSnapshotProvider enables selected-cell exports on a separately authenticated group.
+	// CellSnapshotProvider enables selected-cell exports on the admin group, only when admin basic auth is configured.
 	CellSnapshotProvider adminCommon.CellSnapshotProvider
-	// CellSnapshotAuth authenticates SDK scope without inheriting admin Basic Auth.
-	CellSnapshotAuth gin.HandlerFunc
-	// CellSnapshotReference returns the exact cell reference authenticated by CellSnapshotAuth.
-	CellSnapshotReference func(*gin.Context) string
 }
 
 type AdminServer struct {
@@ -77,16 +73,14 @@ func warnIfAdminUnauthenticated(logger logging.LoggerInterface, host string, por
 
 // NewServer instantiates a new admin server
 func NewServer(options *Options) (*AdminServer, error) {
-	if options.CellSnapshotProvider != nil && (options.CellSnapshotAuth == nil || options.CellSnapshotReference == nil) {
-		return nil, fmt.Errorf("cell snapshot provider requires authentication and authenticated cell reference")
-	}
 	warnIfAdminUnauthenticated(options.Logger, options.Host, options.Port, options.Username, options.Password)
 
 	router := gin.New()
 	admin := router.Group(baseAdminPath)
 	info := router.Group(baseInfoPath)
 	shutdown := router.Group(baseShutdownPath)
-	if options.Username != "" && options.Password != "" {
+	authEnabled := options.Username != "" && options.Password != ""
+	if authEnabled {
 		admin = router.Group(baseAdminPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
 		info = router.Group(baseInfoPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
 		shutdown = router.Group(baseShutdownPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
@@ -144,8 +138,15 @@ func NewServer(options *Options) (*AdminServer, error) {
 		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter)
 		snapshotController.Register(admin)
 		if options.CellSnapshotProvider != nil {
-			snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider, options.CellSnapshotReference)
-			snapshotController.RegisterCellSnapshots(router.Group(baseAdminPath+"/cells", options.CellSnapshotAuth))
+			// A cell export can read every cell, so unlike the legacy /snapshot it is never served without admin auth.
+			if !authEnabled {
+				if options.Logger != nil {
+					options.Logger.Warning("Cell snapshot export is disabled: set both admin-username and admin-password to enable it.")
+				}
+			} else {
+				snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider)
+				snapshotController.RegisterCellSnapshots(admin)
+			}
 		}
 	}
 

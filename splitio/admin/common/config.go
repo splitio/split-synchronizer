@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
@@ -57,17 +58,21 @@ type CellHealthProvider interface {
 	CellHealth() []CellHealth
 }
 
+// ErrUnknownCell is returned by a CellSnapshotProvider for a cell that does not exist.
+var ErrUnknownCell = errors.New("unknown cell")
+
+// ErrSnapshotRelease marks a CellSnapshotProvider error that also failed to release its generation pin.
+var ErrSnapshotRelease = errors.New("cell snapshot release failed")
+
 // CellSnapshotSource owns one selected-cell snapshot source and its generation pin.
 type CellSnapshotSource struct {
-	Snapshotter     commonStorage.Snapshotter
-	Hash            string
-	FlagSpecVersion string
-	FlagSets        []string
-	Cell            *commonSnapshot.CellSnapshotMetadata
-	Release         func() error
+	Snapshotter commonStorage.Snapshotter
+	Hash        string
+	Cell        *commonSnapshot.CellSnapshotMetadata
+	Release     func() error
 }
 
-// CellSnapshotProvider materializes a source only for the exact authenticated cell reference.
+// CellSnapshotProvider materializes a source only for the exact cell reference.
 type CellSnapshotProvider interface {
 	CellSnapshot(ctx context.Context, cellReference string) (CellSnapshotSource, error)
 }
