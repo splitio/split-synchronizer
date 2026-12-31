@@ -11,6 +11,8 @@ import (
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestRBFromDisk(t *testing.T) {
@@ -340,4 +342,79 @@ func TestRBSWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
 
 	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 201, Status: "ACTIVE"}}, nil, 201))
 	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
+}
+
+func TestRuleBasedSegmentUpdateNormalizesListsByStatus(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logger, false)
+
+	// the streaming path hands the lists over swapped: ACTIVE in toRemove, ARCHIVED in toAdd
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb-seed", ChangeNumber: 4, Status: "ACTIVE", TrafficTypeName: "user"}}, nil, 4))
+	toAdd := []dtos.RuleBasedSegmentDTO{{Name: "rb-archived", ChangeNumber: 5, Status: "ARCHIVED"}}
+	toRemove := []dtos.RuleBasedSegmentDTO{{Name: "rb-active", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "user"}}
+	assert.Nil(t, rbs.Update(toAdd, toRemove, 5))
+
+	assert.ElementsMatch(t, []dtos.RuleBasedSegmentDTO{
+		{Name: "rb-seed", ChangeNumber: 4, Status: "ACTIVE", TrafficTypeName: "user"},
+		{Name: "rb-active", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "user"},
+	}, rbs.All())
+	changes, err := rbs.ChangesSince(4)
+	assert.Nil(t, err)
+	assert.ElementsMatch(t, []dtos.RuleBasedSegmentDTO{
+		{Name: "rb-archived", ChangeNumber: 5, Status: "ARCHIVED"},
+		{Name: "rb-active", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "user"},
+	}, changes.RuleBasedSegments)
+
+	// a restart reloads the same state from Bolt
+	reloaded := NewProxyRuleBasedSegmentsStorage(dbw, logger, true)
+	assert.ElementsMatch(t, []dtos.RuleBasedSegmentDTO{
+		{Name: "rb-seed", ChangeNumber: 4, Status: "ACTIVE", TrafficTypeName: "user"},
+		{Name: "rb-active", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "user"},
+	}, reloaded.All())
+
+	// the normal order keeps working
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb-new", ChangeNumber: 6, Status: "ACTIVE", TrafficTypeName: "user"}},
+		[]dtos.RuleBasedSegmentDTO{{Name: "rb-active", ChangeNumber: 6, Status: "ARCHIVED"}}, 6))
+	assert.ElementsMatch(t, []dtos.RuleBasedSegmentDTO{
+		{Name: "rb-seed", ChangeNumber: 4, Status: "ACTIVE", TrafficTypeName: "user"},
+		{Name: "rb-new", ChangeNumber: 6, Status: "ACTIVE", TrafficTypeName: "user"},
+	}, rbs.All())
+}
+
+func TestRBSStorageNormalizesStreamingListsForRedisWriter(t *testing.T) {
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	rbs := NewProxyRuleBasedSegmentsStorage(dbw, logging.NewLogger(nil), false)
+	w := &recordingRBWriter{}
+	rbs.WithRedisWriter(w)
+
+	active := dtos.RuleBasedSegmentDTO{Name: "rb-active", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "user"}
+	archived := dtos.RuleBasedSegmentDTO{Name: "rb-archived", ChangeNumber: 5, Status: "ARCHIVED"}
+	assert.Nil(t, rbs.Update([]dtos.RuleBasedSegmentDTO{archived}, []dtos.RuleBasedSegmentDTO{active}, 5))
+
+	assert.Equal(t, 1, w.calls)
+	assert.Equal(t, []dtos.RuleBasedSegmentDTO{active}, w.toAdd)
+	assert.Equal(t, []dtos.RuleBasedSegmentDTO{archived}, w.toRemove)
+	assert.Equal(t, int64(5), w.cn)
+}
+
+func TestRuleBasedSegmentStorageRestoreStatsCountsSkippedRecords(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	disk := persistent.NewRBChangesCollection(dbw, logger)
+	disk.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10)
+	require.NoError(t, dbw.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("RULE_BASED_SEGMENTS_CHANGES_COLLECTION")).Put([]byte("garbage"), []byte("not a gob record"))
+	}))
+
+	rbStorage := NewProxyRuleBasedSegmentsStorage(dbw, logger, true)
+
+	count, skipped := rbStorage.RestoreStats()
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 1, skipped)
+	assert.Equal(t, 1, rbStorage.RestoreCount())
 }

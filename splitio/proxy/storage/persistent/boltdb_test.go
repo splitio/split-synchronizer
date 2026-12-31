@@ -1,7 +1,9 @@
 package persistent
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -788,5 +790,181 @@ func TestMoveToErrorDoesNotBackslashQuoteDirectoryPath(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), `\"`) {
 		t.Errorf("MoveTo error backslash-quotes the directory path: %s", err)
+	}
+}
+
+func TestMoveToLockTimeoutSaysInUse(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	locked, err := bolt.Open(destination, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open locked destination: %v", err)
+	}
+	t.Cleanup(func() {
+		// Cleanup is best-effort after the explicit lock release.
+		_ = locked.Close()
+	})
+
+	err = db.MoveTo(destination)
+	if err == nil {
+		t.Fatal("MoveTo accepted a locked database")
+	}
+	if !strings.Contains(err.Error(), "in use") {
+		t.Errorf("MoveTo error = %q, want in-use remedy", err)
+	}
+	if strings.Contains(err.Error(), "delete") {
+		t.Errorf("MoveTo error = %q, must not suggest deleting a locked file", err)
+	}
+	if err := locked.Close(); err != nil {
+		t.Fatalf("unlock destination: %v", err)
+	}
+	requireMoveTestValue(t, db, "candidate")
+	requireNoMoveTempFiles(t, destination)
+}
+
+func TestDiscardNeverDeletesUserSuppliedSnapshot(t *testing.T) {
+	seed := newMoveTestWrapper(t)
+	putMoveTestValue(t, seed, "user")
+	userPath := filepath.Join(t.TempDir(), "user.snapshot")
+	if err := seed.MoveTo(userPath); err != nil {
+		t.Fatalf("MoveTo user file: %v", err)
+	}
+	if err := seed.Discard(); err != nil {
+		t.Fatalf("Discard seed: %v", err)
+	}
+	if _, err := os.Stat(userPath); err != nil {
+		t.Fatalf("published snapshot removed by Discard: %v", err)
+	}
+
+	db, err := NewBoltWrapper(userPath, nil)
+	if err != nil {
+		t.Fatalf("open user snapshot: %v", err)
+	}
+	requireMoveTestValue(t, db, "user")
+	if err := db.Discard(); err != nil {
+		t.Fatalf("Discard user snapshot: %v", err)
+	}
+	if _, err := os.Stat(userPath); err != nil {
+		t.Fatalf("user snapshot removed by Discard: %v", err)
+	}
+}
+
+type recordingErrorLogger struct {
+	logging.LoggerInterface
+	errors []string
+}
+
+func (l *recordingErrorLogger) Error(msg ...interface{}) {
+	l.errors = append(l.errors, fmt.Sprint(msg...))
+}
+
+func TestDecodeErrorsNameTheRecord(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	logger := &recordingErrorLogger{LoggerInterface: logging.NewLogger(nil)}
+	var record bytes.Buffer
+	if err := gob.NewEncoder(&record).Encode(ChangesItem{Name: "damaged", JSON: "{secret"}); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	flags := NewSplitChangesCollection(db, logger)
+	rbs := NewRBChangesCollection(db, logger)
+	for _, bucket := range []string{splitChangesCollectionName, ruleBasedSegmentsChangesCollectionName} {
+		if err := db.Update(func(tx *bolt.Tx) error {
+			b, err := tx.CreateBucketIfNotExists([]byte(bucket))
+			if err != nil {
+				return err
+			}
+			if err := b.Put([]byte("garbage"), []byte("not a gob record")); err != nil {
+				return err
+			}
+			return b.Put([]byte("damaged"), record.Bytes())
+		}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	if _, skipped, err := flags.FetchAllWithStats(); err != nil || skipped != 2 {
+		t.Fatalf("flags: skipped=%d err=%v", skipped, err)
+	}
+	if _, skipped, err := rbs.FetchAllWithStats(); err != nil || skipped != 2 {
+		t.Fatalf("rule-based segments: skipped=%d err=%v", skipped, err)
+	}
+	var named []string
+	gobErrors := 0
+	for _, msg := range logger.errors {
+		if strings.HasPrefix(msg, "decode error: ") {
+			gobErrors++
+			continue
+		}
+		named = append(named, msg)
+	}
+	if gobErrors != 2 || len(named) != 2 {
+		t.Fatalf("errors = %q", logger.errors)
+	}
+	for _, msg := range named {
+		if !strings.Contains(msg, `"damaged"`) || strings.Contains(msg, "secret") {
+			t.Errorf("log %q must name the record and omit its payload", msg)
+		}
+	}
+}
+
+func TestNewGeneratedBoltWrapperRemovesTheFileItCannotOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.db")
+	if err := os.WriteFile(path, []byte(strings.Repeat("not bolt", 2048)), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := NewGeneratedBoltWrapper(path); err == nil {
+		t.Fatal("expected an open error")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("generated file must be removed, stat error = %v", err)
+	}
+}
+
+func TestNewGeneratedBoltWrapperReportsCleanupFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.db")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("create invalid generated path: %v", err)
+	}
+	blocker := filepath.Join(path, "blocker")
+	if err := os.WriteFile(blocker, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("prevent directory removal: %v", err)
+	}
+
+	_, err := NewGeneratedBoltWrapper(path)
+
+	if err == nil || !strings.Contains(err.Error(), "also failed to remove") {
+		t.Fatalf("NewGeneratedBoltWrapper error = %v, want cleanup failure context", err)
+	}
+	if _, statErr := os.Stat(blocker); statErr != nil {
+		t.Errorf("cleanup failure fixture was removed: %v", statErr)
+	}
+}
+
+func TestNewGeneratedBoltWrapperDiscardRemovesGeneratedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.db")
+	db, err := NewGeneratedBoltWrapper(path)
+	if err != nil {
+		t.Fatalf("NewGeneratedBoltWrapper: %v", err)
+	}
+	if !db.temp {
+		t.Fatal("generated database must be owned by Discard")
+	}
+	if err := db.Discard(); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("generated file remains after Discard: %v", err)
+	}
+}
+
+func TestSaveAllAsReturnsBucketCreationError(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	coll := &BoltDBCollectionWrapper{db: db, name: "", logger: logging.NewLogger(nil)}
+
+	err := coll.SaveAllAs(nil)
+
+	if !errors.Is(err, bolt.ErrBucketNameRequired) {
+		t.Fatalf("SaveAllAs error = %v, want bolt.ErrBucketNameRequired", err)
 	}
 }

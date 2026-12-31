@@ -129,6 +129,9 @@ func (b *BoltDBWrapper) MoveTo(path string) (err error) {
 		}
 		if info.Size() > 0 {
 			existing, openErr := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: persistentDBOpenTimeout})
+			if errors.Is(openErr, bolt.ErrTimeout) {
+				return fmt.Errorf("persistent database destination %q is in use by another process: %w", path, openErr)
+			}
 			if openErr != nil {
 				return fmt.Errorf("validating persistent database destination %q: %w; if this file is the proxy's own persistent file, delete it, the contents are rebuilt at start", path, openErr)
 			}
@@ -320,6 +323,7 @@ type CollectionItem interface {
 type CollectionWrapper interface {
 	Delete(key []byte) error
 	SaveAs(key []byte, item interface{}) error
+	SaveAllAs(items []KeyedItem) error
 	Save(item CollectionItem) (uint64, error)
 	Update(item CollectionItem) error
 	Fetch(id uint64) ([]byte, error)
@@ -384,6 +388,36 @@ func (c *BoltDBCollectionWrapper) SaveAs(key []byte, item interface{}) error {
 		}
 
 		return bucket.Put(key, encoded)
+	})
+}
+
+// KeyedItem is an item to store under Key
+type KeyedItem struct {
+	Key  []byte
+	Item interface{}
+}
+
+// SaveAllAs saves every item under its key in one transaction. Either all items are stored or none is.
+func (c *BoltDBCollectionWrapper) SaveAllAs(items []KeyedItem) error {
+	c.db.Lock()
+	defer c.db.Unlock()
+
+	return c.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(c.name))
+		if err != nil {
+			return err
+		}
+
+		for _, it := range items {
+			encoded, err := encodeItem(it.Item)
+			if err != nil {
+				return fmt.Errorf("item %q: %w", it.Key, err)
+			}
+			if err := bucket.Put(it.Key, encoded); err != nil {
+				return fmt.Errorf("item %q: %w", it.Key, err)
+			}
+		}
+		return nil
 	})
 }
 
@@ -549,6 +583,20 @@ func (c *BoltDBCollectionWrapper) FetchAll() ([][]byte, error) {
 // Logger returns a reference to a logger
 func (c *BoltDBCollectionWrapper) Logger() logging.LoggerInterface {
 	return c.logger
+}
+
+// NewGeneratedBoltWrapper opens a database file the caller generated for this run. Discard removes it until MoveTo
+// publishes it elsewhere.
+func NewGeneratedBoltWrapper(path string) (*BoltDBWrapper, error) {
+	wrapper, err := NewBoltWrapper(path, nil)
+	if err != nil {
+		if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			err = fmt.Errorf("%w (also failed to remove %s: %v)", err, path, rmErr)
+		}
+		return nil, err
+	}
+	wrapper.temp = true
+	return wrapper, nil
 }
 
 // NewBoltWrapper creates a new instance of BoltDB wrapper

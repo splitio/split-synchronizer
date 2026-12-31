@@ -9,9 +9,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/splitio/go-split-commons/v10/conf"
 	commonsredis "github.com/splitio/go-split-commons/v10/storage/redis"
 	"github.com/splitio/go-toolkit/v5/logging"
@@ -64,6 +67,7 @@ type dumped struct {
 
 func newScriptClient(t *testing.T, prefix string) *redis.PrefixedRedisClient {
 	t.Helper()
+	requireRedis(t)
 	client, err := commonsredis.NewRedisClient(&conf.RedisConfig{
 		Host:     "localhost",
 		Port:     6379,
@@ -732,7 +736,7 @@ func TestResetAfterPartialSegmentWriteLeavesNoKeys(t *testing.T) {
 	opts.ChunkSize = 1
 	opts.MaxAttempts = 1
 	opts.Owner, opts.Token = testOwner, testToken
-	w, err := NewWriter(rc, e.keys, testFp, opts, logging.NewLogger(nil))
+	w, err := NewWriter(withScores(rc), e.keys, testFp, opts, logging.NewLogger(nil))
 	require.Nil(t, err)
 	_, err = w.writeSegment("seg.one", []segKey{{"k1", 1}, {"k2", 1}}, nil, 1, false)
 	require.ErrorIs(t, err, errDropped, "an unclassified failure on chunk 2 drops the change")
@@ -745,7 +749,7 @@ func TestResetAfterPartialSegmentWriteLeavesNoKeys(t *testing.T) {
 
 	w2Opts := DefaultOptions()
 	w2Opts.Owner, w2Opts.Token = testOwner, testToken
-	w2, err := NewWriter(e.client, e.keys, testFp, w2Opts, logging.NewLogger(nil))
+	w2, err := NewWriter(withScores(e.client), e.keys, testFp, w2Opts, logging.NewLogger(nil))
 	require.Nil(t, err)
 	require.Nil(t, w2.Reset())
 
@@ -1008,7 +1012,7 @@ func TestSegmentTieAcrossChunks(t *testing.T) {
 	opts := DefaultOptions()
 	opts.ChunkSize = 1
 	opts.Owner, opts.Token = testOwner, testToken
-	w, err := NewWriter(rc, e.keys, testFp, opts, logging.NewLogger(nil))
+	w, err := NewWriter(withScores(rc), e.keys, testFp, opts, logging.NewLogger(nil))
 	require.Nil(t, err)
 	_, err = w.writeSegment("seg.chunk", []segKey{{"k4", 5}, {"k5", 5}}, []segKey{{"k4", 5}}, 5, false)
 	require.Nil(t, err)
@@ -1077,7 +1081,7 @@ func TestPurgeRefusesForeignFingerprint(t *testing.T) {
 	assert.True(t, ErrorHasMarker(err, EnvMismatchMarker), err.Error())
 	assert.Equal(t, before, e.dump(), "a foreign fingerprint deletes nothing, even an expired removal")
 
-	w, werr := NewWriter(e.client, e.keys, "fp-B", wtOptions(), &wtLogger{})
+	w, werr := NewWriter(withScores(e.client), e.keys, "fp-B", wtOptions(), &wtLogger{})
 	require.NoError(t, werr)
 	assert.ErrorIs(t, w.purge(), ErrEnvironmentMismatch)
 	assert.True(t, w.Status().EnvironmentMismatch)
@@ -1091,7 +1095,7 @@ func TestPurgeRunsWithoutSource(t *testing.T) {
 
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
-	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	require.NoError(t, w.purge())
 
@@ -2384,4 +2388,166 @@ func (e *scriptEnv) redisNowMs() float64 {
 	v, perr := strconv.ParseFloat(payload(err), 64)
 	require.Nil(e.t, perr, payload(err))
 	return v
+}
+
+// TestLargePurgeCompletesWithConcurrentReads purges a large batch of expired removals on real Redis while a Reader keeps
+// reading the same namespace. The purge must finish within a generous bound and no concurrent read may fail.
+func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
+	e := newScriptEnv(t)
+	const removals = 5000
+	ents := make([]ent, 0, removals)
+	for i := range removals {
+		ents = append(ents, ent{fmt.Sprintf("large-%05d", i), int64(i + 1), true, `{}`})
+	}
+	require.Nil(t, e.flags(testFp, removals+1, ents...))
+	time.Sleep(5 * time.Millisecond)
+
+	opts := wtOptions()
+	opts.Retention = time.Millisecond
+	opts.PurgeBatch = 100
+	hold := &firstReadHold{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseRead := func() { releaseOnce.Do(func() { close(hold.release) }) }
+	var reads atomic.Int64
+	var batches atomic.Int32
+	var overlapped atomic.Bool
+	purgeBegun := make(chan struct{})
+	w, err := NewWriter(withScores(&purgeSignalClient{PrefixedRedisClient: e.client, begun: func() {
+		switch batches.Add(1) {
+		case 1:
+			close(purgeBegun)
+		case 2:
+			// The first read has been held since before the purge; it now completes mid-purge.
+			releaseRead()
+			// Holds the purge between batches until a whole read has run: two more, as one may already be in flight.
+			want := reads.Load() + 2
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+				if reads.Load() >= want {
+					overlapped.Store(true)
+					return
+				}
+			}
+		}
+	}}), e.keys, testFp, opts, &wtLogger{})
+	require.NoError(t, err)
+
+	rc, err := NewReadClient(&conf.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp", Prefix: e.prefix})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rc.Close() })
+	rkeys, err := NewKeys(rc.Prefix(), "test-api-key", "")
+	require.NoError(t, err)
+	r, err := NewReader(rc, rkeys, testFp)
+	require.NoError(t, err)
+
+	rc.client.AddHook(hold)
+	t.Cleanup(releaseRead)
+
+	stop := make(chan struct{})
+	readDone := make(chan struct{})
+	var readErr error
+	go func() {
+		defer close(readDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := r.ReadMeta(ctx)
+			cancel()
+			if err != nil {
+				readErr = err
+				return
+			}
+			reads.Add(1)
+		}
+	}()
+
+	select {
+	case <-hold.entered:
+	case <-time.After(time.Minute):
+		releaseRead()
+		close(stop)
+		<-readDone
+		require.FailNow(t, "read did not reach redis")
+	}
+
+	purged := make(chan error, 1)
+	start := time.Now()
+	go func() { purged <- w.purge() }()
+	select {
+	case <-purgeBegun:
+	case <-time.After(time.Minute):
+		releaseRead()
+		close(stop)
+		<-readDone
+		require.FailNow(t, "large purge did not start while the read was in flight")
+	}
+
+	select {
+	case err := <-purged:
+		require.NoError(t, err)
+	case <-time.After(time.Minute):
+		close(stop)
+		<-readDone
+		require.FailNow(t, "large purge did not complete within a minute")
+	}
+	elapsed := time.Since(start)
+	close(stop)
+	<-readDone
+	require.NoError(t, readErr, "reads during the purge must succeed")
+	require.True(t, overlapped.Load(), "a read must complete while the purge is between batches")
+	t.Logf("purged %d removals in %s while %d reads succeeded", removals, elapsed, reads.Load())
+
+	fk := e.keys.FlagScriptKeys()
+	d := e.dump()
+	assert.Empty(t, d[fk[1]].Fields, "every expired removal leaves the data hash")
+	assert.Empty(t, d[fk[2]].Scores, "every index entry leaves with its data")
+	assert.Empty(t, d[fk[3]].Scores, "every removal entry leaves with its data")
+}
+
+// purgeSignalClient reports when the writer starts its first PurgeScript call.
+type purgeSignalClient struct {
+	*redis.PrefixedRedisClient
+	begun func()
+}
+
+func (c *purgeSignalClient) Eval(script string, keys []string, args ...interface{}) error {
+	if script == PurgeScript {
+		c.begun()
+	}
+	return c.PrefixedRedisClient.Eval(script, keys, args...)
+}
+
+// firstReadHold holds the first HGETALL issued on a read client until release is closed or the call context ends.
+type firstReadHold struct {
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *firstReadHold) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+
+func (h *firstReadHold) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if cmd.Name() == "hgetall" {
+			first := false
+			h.once.Do(func() {
+				first = true
+				close(h.entered)
+			})
+			if first {
+				select {
+				case <-h.release:
+				case <-ctx.Done():
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *firstReadHold) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
 }

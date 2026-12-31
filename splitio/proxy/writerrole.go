@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync/atomic"
 	"time"
 
@@ -85,6 +86,13 @@ type configClient struct {
 	redisstate.ConfigReader
 }
 
+// scoreClient is configClient plus ZSCORE, answered by the same go-redis connection. It embeds configClient, not the
+// Client interface, so CONFIG GET stays reachable.
+type scoreClient struct {
+	configClient
+	redisstate.ScoreReader
+}
+
 // withConfigReader returns the client with CONFIG GET attached, or the client itself when reader is nil.
 func withConfigReader(client redisstate.Client, reader redisstate.ConfigReader) redisstate.Client {
 	if reader == nil {
@@ -94,10 +102,15 @@ func withConfigReader(client redisstate.Client, reader redisstate.ConfigReader) 
 }
 
 // productionWriterFactory builds the writer factory. config answers the maxmemory-policy probe at writer start; nil means
-// the policy stays unknown.
+// the policy stays unknown. When config also reads sorted set scores, the writer gets ZSCORE for its resync checks.
 func productionWriterFactory(logger logging.LoggerInterface, config redisstate.ConfigReader) func(*redis.PrefixedRedisClient, redisstate.Keys, string, redisstate.Options) (roleWriter, error) {
+	scores, _ := config.(redisstate.ScoreReader)
 	return func(client *redis.PrefixedRedisClient, keys redisstate.Keys, fingerprint string, opts redisstate.Options) (roleWriter, error) {
-		w, err := redisstate.NewWriter(withConfigReader(client, config), keys, fingerprint, opts, logger)
+		wc := withConfigReader(client, config)
+		if scores != nil {
+			wc = scoreClient{configClient: configClient{Client: client, ConfigReader: config}, ScoreReader: scores}
+		}
+		w, err := redisstate.NewWriter(wc, keys, fingerprint, opts, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +201,7 @@ func (s *redisStateSupervisor) run() {
 	var cur *term
 	defer func() {
 		if r := recover(); r != nil {
-			s.logger.Error(fmt.Sprintf("redis state: role loop stopped by a panic: %v", r))
+			s.logger.Error(fmt.Sprintf("redis state: role loop stopped by a panic: %v\n%s", r, debug.Stack()))
 			reason := fmt.Sprintf("role loop stopped: %v", r)
 			if cur != nil {
 				s.abandon(cur, reason)
@@ -408,7 +421,7 @@ func (s *redisStateSupervisor) watch(t *term) {
 			aborted := make(chan struct{})
 			go func() {
 				defer close(aborted)
-				t.w.Abort()
+				_ = s.guard(t, "self-fence abort", func() error { t.w.Abort(); return nil })
 			}()
 			s.releaseBestEffort(t.keys, t.token)
 			<-aborted
@@ -447,6 +460,24 @@ func (s *redisStateSupervisor) publishWriterStopped(t *term, reason, code string
 	if first {
 		s.logger.Info(fmt.Sprintf("redis state: %s", msg))
 	}
+}
+
+// errAuxPanic marks an auxiliary step of a term that panicked. guard returns it wrapped.
+var errAuxPanic = errors.New("auxiliary step of the writer panicked")
+
+// guard runs one auxiliary step of term t. A panic is logged with its stack, the writer is detached and published as
+// stopped, and the panic comes back as an error. Callers close their completion signal in a defer, so the join still
+// returns.
+func (s *redisStateSupervisor) guard(t *term, where string, fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error(fmt.Sprintf("redis state: %s stopped by a panic: %v\n%s", where, r, debug.Stack()))
+			s.detach()
+			s.publishWriterStopped(t, fmt.Sprintf("%s stopped: %v", where, r), redisErrRoleLoopStopped)
+			err = fmt.Errorf("%w: %s: %v", errAuxPanic, where, r)
+		}
+	}()
+	return fn()
 }
 
 // errRenewSkipped means the term is fenced or its deadline passed before a Renew could be admitted.
@@ -503,7 +534,14 @@ func startBackoff(retry time.Duration, failures int) time.Duration {
 // hold runs one term until the proxy steps down or Stop is called. It returns true when the term ended because
 // Start failed with a permanent error (a *common.InitializationError such as Redis < 5.0 or a rejected probe).
 func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
-	go s.watch(t)
+	go func() {
+		// watch closes t.fenced only as its last statement, so a panic here means fenced is still open.
+		if s.guard(t, "self-fence watcher", func() error { s.watch(t); return nil }) != nil {
+			_ = s.guard(t, "self-fence admission close", func() error { t.w.BeginAbort(); return nil })
+			_ = s.guard(t, "self-fence abort", func() error { t.w.Abort(); return nil })
+			close(t.fenced)
+		}
+	}()
 	defer func() {
 		close(t.done)
 		<-t.watchDone
@@ -514,7 +552,7 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 	t.startDone = make(chan struct{})
 	go func() {
 		defer close(t.startDone)
-		startRes <- s.startWriter(t)
+		startRes <- s.guard(t, "writer start", func() error { return s.startWriter(t) })
 	}()
 
 	interval := s.leaseTTL / 3
@@ -535,7 +573,7 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 			return false
 		case err := <-startRes:
 			startRes = nil
-			if errors.Is(err, errTermFenced) || (err != nil && t.fencedNow.Load()) {
+			if errors.Is(err, errTermFenced) || (err != nil && t.fencedNow.Load() && !errors.Is(err, errAuxPanic)) {
 				// The watcher already published the stop and owns Release plus Abort. Keep the original cause,
 				// leave a failed Reset pending, and wait for t.fenced before stepping down once.
 				if err != nil {
@@ -714,8 +752,8 @@ func (s *redisStateSupervisor) shutdown(t *term, startRes <-chan error, timer ro
 	}
 	drained := make(chan struct{})
 	go func() {
-		t.w.Stop()
-		close(drained)
+		defer close(drained)
+		_ = s.guard(t, "shutdown drain", func() error { t.w.Stop(); return nil })
 	}()
 	fenced := t.fenced
 	timerC := timer.C()

@@ -257,11 +257,20 @@ func (s *segDoneSource) Segments(visit func(SegmentState) error) error {
 	return err
 }
 
+// scoredClient is the writer client plus ZSCORE from the go-redis lease client, as the production wiring builds it.
+type scoredClient struct {
+	Client
+	ScoreReader
+}
+
 // newRealWriter builds a Writer that talks to the Redis of the script env
 func newRealWriter(t *testing.T, e *scriptEnv, opts Options) (*Writer, *wtLogger) {
 	t.Helper()
 	log := &wtLogger{}
-	w, err := NewWriter(e.client, e.keys, wtFingerprint, opts, log)
+	lease, err := NewLeaseClient(&config.RedisConfig{Host: "localhost", Port: 6379, Database: 0, Network: "tcp"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lease.Close() })
+	w, err := NewWriter(scoredClient{Client: e.client, ScoreReader: lease}, e.keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return w, log
@@ -317,7 +326,7 @@ func TestOverflowThenLiveChangeThenResyncConverges(t *testing.T) {
 	opts.MaxPendingChanges = 1
 	client := &gatedClient{PrefixedRedisClient: e.client}
 	log := &wtLogger{}
-	w, err := NewWriter(client, e.keys, wtFingerprint, opts, log)
+	w, err := NewWriter(withScores(client), e.keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
@@ -517,7 +526,7 @@ func TestStartPurgesDormantTombstones(t *testing.T) {
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
 	rec := &recordingClient{PrefixedRedisClient: e.client}
-	w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(rec), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("on", 10, "ACTIVE"), wtFlag("dormant", 4, "ARCHIVED")}, flagsCn: 10}
 	if err := w.Start(src); err != nil {
@@ -548,7 +557,7 @@ func TestPurgeBatchConfigurable(t *testing.T) {
 	opts.Retention = time.Millisecond
 	opts.PurgeBatch = 1
 	rec := &recordingClient{PrefixedRedisClient: e.client}
-	w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(rec), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	require.NoError(t, w.purge())
 
@@ -660,7 +669,7 @@ func TestRestartAfterSkippedEntityRepairsGroupOnlyWithSource(t *testing.T) {
 
 			refuse = false
 			mark := len(e.client.evals())
-			w2, err := NewWriter(e.client, e.w.keys, wtFingerprint, wtOptions(), &wtLogger{})
+			w2, err := NewWriter(withScores(e.client), e.w.keys, wtFingerprint, wtOptions(), &wtLogger{})
 			require.NoError(t, err)
 			t.Cleanup(w2.Stop)
 			var src Source
@@ -859,7 +868,7 @@ func TestResyncCrashMidwayRestartKeepsCursorsBehindData(t *testing.T) {
 	}
 
 	cut := &cutClient{PrefixedRedisClient: e.client, cutAfter: 1}
-	w, err := NewWriter(cut, e.keys, wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(cut), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	if err := w.Start(newSource()); err != nil {
@@ -881,7 +890,7 @@ func TestResyncCrashMidwayRestartKeepsCursorsBehindData(t *testing.T) {
 	assert.Empty(t, d[e.keys.SegmentKeys("s3")[1]].Scores, "no data for a later segment")
 
 	restart := &cutClient{PrefixedRedisClient: e.client}
-	w2, err := NewWriter(restart, e.keys, wtFingerprint, opts, &wtLogger{})
+	w2, err := NewWriter(withScores(restart), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w2.Stop)
 	src2 := newSegDoneSource(newSource())
@@ -912,7 +921,7 @@ func TestResyncCrashMidwayRestartKeepsCursorsBehindData(t *testing.T) {
 	assert.Len(t, d[e.keys.SegmentKeys("s3")[1]].Scores, 1)
 }
 
-// a flag that Redis holds and the source no longer lists gets a tombstone at its own change number.
+// a flag that Redis holds and the source no longer lists gets a tombstone at the source cursor.
 func TestResyncTombstonesRedisOnlyFlag(t *testing.T) {
 	e := newScriptEnv(t)
 	require.NoError(t, e.flags(wtFingerprint, 7,
@@ -928,11 +937,11 @@ func TestResyncTombstonesRedisOnlyFlag(t *testing.T) {
 	d := e.dump()
 	assert.Contains(t, d[fk[3]].Scores, "b", "b is tombstoned")
 	assert.NotContains(t, d[fk[3]].Scores, "a", "a is listed by the source and stays live")
-	assert.Equal(t, float64(7), d[fk[2]].Scores["b"], "b keeps its own change number")
+	assert.Equal(t, float64(7), d[fk[2]].Scores["b"], "b is tombstoned at the source cursor")
 	assert.Equal(t, float64(5), d[fk[2]].Scores["a"], "a is untouched")
 }
 
-// a rule-based segment that Redis holds and the source no longer lists gets a tombstone at its own change number.
+// a rule-based segment that Redis holds and the source no longer lists gets a tombstone at the source cursor.
 func TestResyncTombstonesRedisOnlyRuleBasedSegment(t *testing.T) {
 	e := newScriptEnv(t)
 	require.NoError(t, e.rbs(wtFingerprint, 7,
@@ -948,7 +957,7 @@ func TestResyncTombstonesRedisOnlyRuleBasedSegment(t *testing.T) {
 	d := e.dump()
 	assert.Contains(t, d[rk[3]].Scores, "b", "b is tombstoned")
 	assert.NotContains(t, d[rk[3]].Scores, "a", "a is listed by the source and stays live")
-	assert.Equal(t, float64(7), d[rk[2]].Scores["b"], "b keeps its own change number")
+	assert.Equal(t, float64(7), d[rk[2]].Scores["b"], "b is tombstoned at the source cursor")
 	assert.Equal(t, float64(5), d[rk[2]].Scores["a"], "a is untouched")
 }
 
@@ -960,7 +969,7 @@ func TestPurgeReadsOnlyPurgeLastField(t *testing.T) {
 		meta[keys.SegmentCursorField(fmt.Sprint(i))] = "1"
 	}
 	c := &wtClient{meta: meta}
-	w, err := NewWriter(c, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	w, err := NewWriter(withScores(c), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	require.NoError(t, err)
 	require.NoError(t, w.startupPurge())
 	assert.Len(t, c.purgeHget, 1, "meta is read once, at the start of the purge")
@@ -1005,7 +1014,7 @@ func TestResyncSegmentExtraKeysConverges(t *testing.T) {
 	assert.Equal(t, map[string]float64{"a": 5, "b": 5}, e.dump()[e.keys.SegmentKeys("s")[1]].Scores, "the extra key x is gone")
 
 	cut := &cutClient{PrefixedRedisClient: e.client}
-	w2, err := NewWriter(cut, e.keys, wtFingerprint, wtOptions(), &wtLogger{})
+	w2, err := NewWriter(withScores(cut), e.keys, wtFingerprint, wtOptions(), &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w2.Stop)
 	src2 := newSegDoneSource(&wtSource{segs: []SegmentState{seg}})
@@ -1114,7 +1123,7 @@ func TestRepairCountMismatchSurvivesFailedRewrite(t *testing.T) {
 	opts := wtOptions()
 	opts.MaxAttempts = 2
 	opts.BackoffMaxWait = 10 * time.Millisecond
-	w, err := NewWriter(&segFailClient{PrefixedRedisClient: e.client}, e.keys, wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(&segFailClient{PrefixedRedisClient: e.client}), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
@@ -1185,7 +1194,7 @@ func TestResyncRewritesSegmentAfterDroppedWrite(t *testing.T) {
 	cut := &cutClient{PrefixedRedisClient: e.client}
 	opts := wtOptions()
 	opts.BackoffMaxWait = 20 * time.Millisecond
-	w, err := NewWriter(cut, e.keys, wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(cut), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	src := newSegDoneSource(&wtSource{segs: []SegmentState{seg}})
@@ -1263,7 +1272,7 @@ func newMidRewriteWriter(t *testing.T, e *scriptEnv) (*Writer, *midRewriteClient
 	opts.ChunkSize = 1
 	opts.BackoffMaxWait = 5 * time.Millisecond
 	c := &midRewriteClient{PrefixedRedisClient: e.client}
-	w, err := NewWriter(c, e.keys, wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(c), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	_, err = w.writeSegment("s", []segmentKey{{key: "a", cn: 5}}, nil, 5, false)
@@ -1343,7 +1352,7 @@ func TestRepairBeforeEveryRewriteSurvivesFailedRewrite(t *testing.T) {
 	opts := wtOptions()
 	opts.MaxAttempts = 2
 	opts.BackoffMaxWait = 10 * time.Millisecond
-	w, err := NewWriter(&segFailClient{PrefixedRedisClient: e.client}, e.keys, wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(&segFailClient{PrefixedRedisClient: e.client}), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
@@ -1386,7 +1395,7 @@ func TestResyncSegmentStreamRetrySkipsFinishedSegments(t *testing.T) {
 	cut := &cutClient{PrefixedRedisClient: e.client}
 	opts := wtOptions()
 	opts.BackoffMaxWait = 10 * time.Millisecond
-	w, err := NewWriter(cut, e.keys, wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(cut), e.keys, wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	src := &partialSegSource{segs: []SegmentState{
@@ -1610,7 +1619,7 @@ func TestSegmentTombstonesSurviveBothPurgePaths(t *testing.T) {
 	require.NoError(t, e.segmentWithRetention(testFp, testLongRetention, "purged", 9, []segKey{{"later", 9}}, nil))
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
-	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	require.NoError(t, w.purge())
@@ -1649,7 +1658,7 @@ func TestFlagAndRuleBasedSegmentTombstonesStillExpire(t *testing.T) {
 	e.advanceClock(t, base, func() error { return e.flags(testFp, 5) })
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
-	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
@@ -1875,4 +1884,213 @@ func TestResyncAfterRestartDoesNotRecreatePurgedArchivedEntities(t *testing.T) {
 			assert.Equal(t, float64(5), d[c.keys[4]].Scores[c.name], "watermark unchanged")
 		}
 	}
+}
+
+func TestPurgeRepairKeepsOverflowDegradedAndSchedulesResync(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var passes atomic.Int64
+	thirdStarted := make(chan struct{})
+	releaseThird := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseThird) }) }
+	t.Cleanup(release)
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() {
+		if passes.Add(1) == 3 {
+			close(thirdStarted)
+			<-releaseThird
+		}
+	}}
+	e.client.purgeFail = func(int, wtCall) error {
+		return fmt.Errorf("ERR user_script:12: %s member=%q", PurgeInvalidMarker, "broken")
+	}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the initial purge-invalid refusal", func() bool {
+		return passes.Load() == 1 && len(e.client.purgeEvals()) == 1 && !e.w.Status().Healthy
+	})
+
+	e.w.mtx.Lock()
+	e.w.overflow = true
+	e.w.overflowEpoch++
+	e.w.mtx.Unlock()
+	e.client.purgeFail = nil
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the repair resync and purge recheck", func() bool { return passes.Load() >= 2 && len(e.client.purgeEvals()) > 1 })
+
+	select {
+	case <-thirdStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a resync was not scheduled after the purge recheck while the overflow remains")
+	}
+	st := e.w.Status()
+	assert.False(t, st.Healthy, "an overflow that survives the purge repair keeps health degraded")
+	release()
+	wtWaitUntil(t, "the scheduled resync clears the overflow", func() bool {
+		st := e.w.Status()
+		return st.Healthy && st.PendingChanges == 0
+	})
+	e.w.mtx.Lock()
+	assert.False(t, e.w.overflow, "a clean resync after the repair ends the overflow freeze")
+	e.w.mtx.Unlock()
+}
+
+func TestResyncInvalidSegmentNameDegradesWithoutReschedule(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	src := &wtSource{
+		flags:   wtFlags("a"),
+		flagsCn: 3,
+		segs: []SegmentState{
+			{Name: "bad*name", Active: wtKeyMap(wtKeysOf(2, "k"), 1), ChangeNumber: 1},
+			{Name: "valid", Active: wtKeyMap(wtKeysOf(2, "v"), 2), ChangeNumber: 2},
+		},
+	}
+	require.NoError(t, e.w.resync(src))
+
+	st := e.w.Status()
+	assert.False(t, st.Healthy, "a segment the pass could not write leaves health degraded")
+	assert.NotEmpty(t, st.LastError)
+	assert.Equal(t, int64(1), st.RejectedChanges)
+	assert.Equal(t, int64(0), st.Resyncs, "the invalid name schedules no resync")
+	e.w.mtx.Lock()
+	assert.False(t, e.w.needResync, "the invalid name schedules no resync")
+	e.w.mtx.Unlock()
+	assert.True(t, e.w.slowResyncAt.IsZero(), "the invalid name arms no slow retry")
+	_, held := e.w.groups[e.w.keys.SegmentCursorField("bad*name")]
+	assert.False(t, held, "the invalid name holds no cursor group")
+	assert.Contains(t, e.log.errorText(), "bad*name", "the invalid name is logged")
+}
+
+// a stored flag or rule-based segment whose JSON change number differs from its index score is not tombstoned by a
+// resync: the pass records a skip, so it is not clean, and nothing is repaired automatically.
+func TestResyncJSONIndexMismatchRecordsSkip(t *testing.T) {
+	t.Run("flags", func(t *testing.T) {
+		e := newScriptEnv(t)
+		require.NoError(t, e.flags(wtFingerprint, 7,
+			ent{"a", 5, false, `{"name":"a","changeNumber":5,"status":"ACTIVE"}`},
+			ent{"b", 7, false, `{"name":"b","changeNumber":5,"status":"ACTIVE"}`}))
+		w, _ := newRealWriter(t, e, wtOptions())
+		src := &wtSource{flags: []dtos.SplitDTO{wtFlag("a", 5, "ACTIVE")}, flagsCn: 7}
+
+		require.NoError(t, w.resync(src))
+
+		fk := e.keys.FlagScriptKeys()
+		d := e.dump()
+		assert.Contains(t, d[fk[2]].Scores, "b", "b is not tombstoned by a mismatched index score")
+		assert.True(t, w.skipsSeen, "the mismatch makes the pass not clean")
+		assert.False(t, w.Status().Healthy, "an unresolved mismatch must show in health")
+	})
+	t.Run("rule-based segments", func(t *testing.T) {
+		e := newScriptEnv(t)
+		require.NoError(t, e.rbs(wtFingerprint, 7,
+			ent{"a", 5, false, `{"name":"a","changeNumber":5,"status":"ACTIVE"}`},
+			ent{"b", 7, false, `{"name":"b","changeNumber":5,"status":"ACTIVE"}`}))
+		w, _ := newRealWriter(t, e, wtOptions())
+		src := &wtSource{rbs: []dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 5, Status: "ACTIVE"}}, rbsCn: 7}
+
+		require.NoError(t, w.resync(src))
+
+		rk := e.keys.RuleBasedSegmentScriptKeys()
+		d := e.dump()
+		assert.Contains(t, d[rk[2]].Scores, "b", "b is not tombstoned by a mismatched index score")
+		assert.True(t, w.skipsSeen, "the mismatch makes the pass not clean")
+		assert.False(t, w.Status().Healthy, "an unresolved mismatch must show in health")
+	})
+	t.Run("flags newer than the source", func(t *testing.T) {
+		e := newScriptEnv(t)
+		require.NoError(t, e.flags(wtFingerprint, 7,
+			ent{"a", 5, false, `{"name":"a","changeNumber":5,"status":"ACTIVE"}`},
+			ent{"b", 5, false, `{"name":"b","changeNumber":9,"status":"ACTIVE"}`}))
+		w, _ := newRealWriter(t, e, wtOptions())
+		src := &wtSource{flags: []dtos.SplitDTO{wtFlag("a", 5, "ACTIVE")}, flagsCn: 7}
+
+		require.NoError(t, w.resync(src))
+
+		assert.Contains(t, e.dump()[e.keys.FlagScriptKeys()[2]].Scores, "b")
+		assert.True(t, w.skipsSeen, "the mismatch makes the pass not clean")
+	})
+	t.Run("rule-based segments newer than the source", func(t *testing.T) {
+		e := newScriptEnv(t)
+		require.NoError(t, e.rbs(wtFingerprint, 7,
+			ent{"a", 5, false, `{"name":"a","changeNumber":5,"status":"ACTIVE"}`},
+			ent{"b", 5, false, `{"name":"b","changeNumber":9,"status":"ACTIVE"}`}))
+		w, _ := newRealWriter(t, e, wtOptions())
+		src := &wtSource{rbs: []dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 5, Status: "ACTIVE"}}, rbsCn: 7}
+
+		require.NoError(t, w.resync(src))
+
+		assert.Contains(t, e.dump()[e.keys.RuleBasedSegmentScriptKeys()[2]].Scores, "b")
+		assert.True(t, w.skipsSeen, "the mismatch makes the pass not clean")
+	})
+}
+
+// failingScores is a ScoreReader whose every read fails.
+type failingScores struct{}
+
+func (failingScores) ZScores(string, []string) (map[string]float64, error) {
+	return nil, errors.New("score read failed")
+}
+
+func TestResyncIndexScoreReadErrorFailsPass(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.flags(wtFingerprint, 7,
+		ent{"b", 7, false, `{"name":"b","changeNumber":5,"status":"ACTIVE"}`}))
+	opts := wtOptions()
+	opts.BackoffMaxWait = time.Millisecond
+	w, err := NewWriter(scoredClient{Client: e.client, ScoreReader: failingScores{}}, e.keys, wtFingerprint, opts, &wtLogger{})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+	src := &wtSource{flags: []dtos.SplitDTO{wtFlag("a", 5, "ACTIVE")}, flagsCn: 7}
+
+	err = w.resync(src)
+
+	require.ErrorContains(t, err, "reading flag index scores")
+	fk := e.keys.FlagScriptKeys()
+	assert.Contains(t, e.dump()[fk[2]].Scores, "b", "nothing is written when the score read fails")
+}
+
+func TestNewWriterRequiresScoreReader(t *testing.T) {
+	_, err := NewWriter(&wtClient{}, wtKeys(t), wtFingerprint, wtOptions(), &wtLogger{})
+	require.ErrorIs(t, err, ErrInvalidOptions)
+	assert.ErrorContains(t, err, "sorted set scores")
+}
+
+func TestResyncRuleBasedSegmentIndexScoreReadErrorFailsPass(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.rbs(wtFingerprint, 7,
+		ent{"b", 7, false, `{"name":"b","changeNumber":5,"status":"ACTIVE"}`}))
+	opts := wtOptions()
+	opts.BackoffMaxWait = time.Millisecond
+	w, err := NewWriter(scoredClient{Client: e.client, ScoreReader: failingScores{}}, e.keys, wtFingerprint, opts, &wtLogger{})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+	src := &wtSource{rbs: []dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 5, Status: "ACTIVE"}}, rbsCn: 7}
+
+	err = w.resync(src)
+
+	require.ErrorContains(t, err, "reading rule-based segment index scores")
+	rk := e.keys.RuleBasedSegmentScriptKeys()
+	assert.Contains(t, e.dump()[rk[2]].Scores, "b", "nothing is written when the score read fails")
+}
+
+type countingScores struct{ calls int }
+
+func (c *countingScores) ZScores(string, []string) (map[string]float64, error) {
+	c.calls++
+	return nil, nil
+}
+
+func TestIndexScoresSkipsRedisWhileReadOnlyGateIsActive(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	scores := &countingScores{}
+	e.w.scores = scores
+	require.ErrorIs(t, e.w.enterReadOnly("test", errors.New("READONLY replica")), errReadOnly)
+
+	_, err := e.w.indexScores(e.w.keys.FlagIndex(), []string{"flag"})
+
+	require.ErrorIs(t, err, errDropped)
+	require.ErrorIs(t, err, errReadOnly)
+	assert.Zero(t, scores.calls, "the active READONLY gate prevents another Redis call")
 }

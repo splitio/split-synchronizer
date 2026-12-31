@@ -23,7 +23,7 @@ func fencedWriterSetup(t *testing.T) (*ftServer, *Writer, Keys, *ftEvalCounter) 
 	ftSeedLease(t, srv, keys)
 
 	counter := &ftEvalCounter{Client: client}
-	w, err := NewWriter(counter, keys, wtFingerprint, ftOpts(), log)
+	w, err := NewWriter(withScores(counter), keys, wtFingerprint, ftOpts(), log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return srv, w, keys, counter
@@ -117,7 +117,7 @@ func fencedWriterSetupChunked(t *testing.T, chunk int) (*ftServer, *Writer, Keys
 	counter := &ftEvalCounter{Client: client}
 	opts := ftOpts()
 	opts.ChunkSize = chunk
-	w, err := NewWriter(counter, keys, wtFingerprint, opts, log)
+	w, err := NewWriter(withScores(counter), keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return srv, w, keys, counter

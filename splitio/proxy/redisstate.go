@@ -234,7 +234,8 @@ func newRedisStateSupervisor(cfg *pconf.Main, logger logging.LoggerInterface, sp
 	return s
 }
 
-// newLeaseOwner returns an id that is stable for this process and unique across proxies.
+// newLeaseOwner returns an id that is stable for this process and unique across proxies. A failed hostname or random read
+// is ignored: the pid and the random bytes keep the id unique, with less margin when the random read fails.
 func newLeaseOwner() string {
 	host, _ := os.Hostname()
 	b := make([]byte, 6)
@@ -397,17 +398,17 @@ const (
 	redisRoleSelfFenced = "self-fenced"
 	redisRoleStopped    = "stopped"
 
-	redisErrUnavailable     = "redis-unavailable"
-	redisErrAcquire         = "lease-acquire-failed"
-	redisErrReadOnly        = "redis-read-only"
-	redisErrMismatch        = "environment-mismatch"
-	redisErrWriterStart     = "writer-start-failed"
-	redisErrWriterUnhealthy = "writer-unhealthy"
-	redisErrSelfFenced      = "lease-self-fenced"
-	redisErrLeaseLost       = "lease-lost"
-	redisErrRenew           = "lease-renew-failed"
-	redisErrWriterStopped   = "writer-stopped"
-	redisErrRoleLoopStopped = "role-loop-stopped"
+	redisErrUnavailable     = redisstate.ErrorCodeRedisUnavailable
+	redisErrAcquire         = redisstate.ErrorCodeLeaseAcquireFailed
+	redisErrReadOnly        = redisstate.ErrorCodeRedisReadOnly
+	redisErrMismatch        = redisstate.ErrorCodeEnvironmentMismatch
+	redisErrWriterStart     = redisstate.ErrorCodeWriterStartFailed
+	redisErrWriterUnhealthy = redisstate.ErrorCodeWriterUnhealthy
+	redisErrSelfFenced      = redisstate.ErrorCodeLeaseSelfFenced
+	redisErrLeaseLost       = redisstate.ErrorCodeLeaseLost
+	redisErrRenew           = redisstate.ErrorCodeLeaseRenewFailed
+	redisErrWriterStopped   = redisstate.ErrorCodeWriterStopped
+	redisErrRoleLoopStopped = redisstate.ErrorCodeRoleLoopStopped
 )
 
 // Snapshot returns a coherent role/lease view and writer counters from that same term. It reads everything in one

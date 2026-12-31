@@ -23,6 +23,8 @@ const (
 	// FencedMarker is the error text a fenced script returns when the caller no longer holds the writer lease, or when
 	// its fencing token is not the one stored in the meta hash. A refused call writes nothing.
 	FencedMarker = "PROXY_FENCED"
+	// FenceInvalidMarker is raised by the acquire script when the stored fence is not a positive integer
+	FenceInvalidMarker = "PROXY_FENCE_INVALID"
 )
 
 // wrongTypeMarker is the Redis error for a key that holds another type. Retrying can not fix it, so the writer treats

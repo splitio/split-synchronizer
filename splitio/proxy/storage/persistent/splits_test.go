@@ -113,6 +113,19 @@ func TestCollectionWritesReturnEncodeErrors(t *testing.T) {
 		item.SetID(1)
 		assert.Error(t, coll.Update(item))
 	})
+	t.Run("SaveAllAs rolls back the batch", func(t *testing.T) {
+		require.NoError(t, coll.SaveAs([]byte("before"), ChangesItem{Name: "before"}))
+		err := coll.SaveAllAs([]KeyedItem{
+			{Key: []byte("good"), Item: ChangesItem{Name: "good"}},
+			{Key: []byte("bad"), Item: &unencodable{}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `item "bad"`)
+		_, err = coll.FetchBy([]byte("good"))
+		assert.ErrorIs(t, err, ErrorKeyNotFound, "an earlier item in the failed batch must roll back")
+		_, err = coll.FetchBy([]byte("before"))
+		assert.NoError(t, err, "records committed before the batch remain intact")
+	})
 }
 
 func TestSplitPersistentStorage(t *testing.T) {
@@ -173,7 +186,7 @@ type saveFailCollection struct {
 	logger logging.LoggerInterface
 }
 
-func (f *saveFailCollection) SaveAs(key []byte, item interface{}) error {
+func (f *saveFailCollection) SaveAllAs(items []KeyedItem) error {
 	if f.fail {
 		return errors.New("save failed")
 	}
@@ -181,6 +194,24 @@ func (f *saveFailCollection) SaveAs(key []byte, item interface{}) error {
 }
 
 func (f *saveFailCollection) Logger() logging.LoggerInterface { return f.logger }
+
+type fetchFailCollection struct {
+	CollectionWrapper
+	err error
+}
+
+func (f *fetchFailCollection) FetchAll() ([][]byte, error) { return nil, f.err }
+
+func TestSplitFetchAllWithStatsPropagatesReadFailure(t *testing.T) {
+	readErr := errors.New("fetch failed")
+	c := &SplitChangesCollection{collection: &fetchFailCollection{err: readErr}}
+
+	items, skipped, err := c.FetchAllWithStats()
+
+	assert.ErrorIs(t, err, readErr)
+	assert.Nil(t, items)
+	assert.Zero(t, skipped)
+}
 
 func TestSplitChangesCollectionCursorAdvancesOnlyWhenSaved(t *testing.T) {
 	logger := logging.NewLogger(nil)
@@ -279,9 +310,11 @@ type failOnKeyCollection struct {
 	logger  logging.LoggerInterface
 }
 
-func (f *failOnKeyCollection) SaveAs(key []byte, item interface{}) error {
-	if string(key) == f.failKey {
-		return errors.New("save failed")
+func (f *failOnKeyCollection) SaveAllAs(items []KeyedItem) error {
+	for _, it := range items {
+		if string(it.Key) == f.failKey {
+			return fmt.Errorf("save failed for %q", it.Key)
+		}
 	}
 	return nil
 }
@@ -297,4 +330,144 @@ func TestSplitChangesCollectionCursorHoldsOnPartialFailure(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bad")
 	assert.Equal(t, int64(0), c.ChangeNumber(), "cursor must not advance when any item failed")
+}
+
+// putRawRecord writes bytes under key in the bucket of a collection, bypassing the collection encoder.
+func putRawRecord(t *testing.T, dbw *BoltDBWrapper, bucket string, key string, value []byte) {
+	t.Helper()
+	require.NoError(t, dbw.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucket))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), value)
+	}))
+}
+
+// encodedChangesItem returns the gob record a flag or rule-based segment collection stores for item.
+func encodedChangesItem(t *testing.T, item ChangesItem) []byte {
+	t.Helper()
+	encoded, err := encodeItem(item)
+	require.NoError(t, err)
+	return encoded
+}
+
+// TestFetchAllWithStatsCountsUndecodableRecords checks that flag, rule-based segment and segment loaders
+// skip undecodable records and count them, keeping the readable ones.
+func TestFetchAllWithStatsCountsUndecodableRecords(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	t.Run("flags", func(t *testing.T) {
+		dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
+		splitC := NewSplitChangesCollection(dbw, logger)
+		require.NoError(t, splitC.UpdateWithError([]dtos.SplitDTO{{Name: "good", ChangeNumber: 1, Status: "ACTIVE"}}, nil, 1))
+
+		putRawRecord(t, dbw, splitChangesCollectionName, "garbage", []byte("not a gob record"))
+		putRawRecord(t, dbw, splitChangesCollectionName, "badjson", encodedChangesItem(t, ChangesItem{Name: "badjson", JSON: "{"}))
+
+		items, skipped, err := splitC.FetchAllWithStats()
+		require.NoError(t, err)
+		assert.Equal(t, 2, skipped)
+		require.Len(t, items, 1)
+		assert.Equal(t, "good", items[0].Name)
+
+		plain, err := splitC.FetchAll()
+		require.NoError(t, err)
+		assert.Len(t, plain, 1)
+	})
+
+	t.Run("rule-based segments", func(t *testing.T) {
+		dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
+		rbC := NewRBChangesCollection(dbw, logger)
+		require.NoError(t, rbC.UpdateWithError([]dtos.RuleBasedSegmentDTO{{Name: "good", ChangeNumber: 1, Status: "ACTIVE"}}, nil, 1))
+
+		putRawRecord(t, dbw, ruleBasedSegmentsChangesCollectionName, "garbage", []byte("not a gob record"))
+		putRawRecord(t, dbw, ruleBasedSegmentsChangesCollectionName, "badjson", encodedChangesItem(t, ChangesItem{Name: "badjson", JSON: "{"}))
+
+		items, skipped, err := rbC.FetchAllWithStats()
+		require.NoError(t, err)
+		assert.Equal(t, 2, skipped)
+		require.Len(t, items, 1)
+		assert.Equal(t, "good", items[0].Name)
+	})
+
+	t.Run("segments", func(t *testing.T) {
+		dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
+		segC := NewSegmentChangesCollection(dbw, logger)
+		require.NoError(t, segC.Restore(SegmentChangesItem{Name: "good", Keys: map[string]SegmentKey{"k": {Name: "k", ChangeNumber: 1}}}))
+
+		putRawRecord(t, dbw, segmentChangesCollectionName, "garbage", []byte("not a gob record"))
+
+		items, skipped, err := segC.FetchAllWithStats()
+		require.NoError(t, err)
+		assert.Equal(t, 1, skipped)
+		require.Len(t, items, 1)
+		assert.Equal(t, "good", items[0].Name)
+	})
+}
+
+// TestFlagAndRBSUpdateBatchIsAtomic checks that a flag or rule-based segment batch is written in one transaction:
+// when one item fails mid-batch, the items written before it are rolled back and the cursor does not move.
+func TestFlagAndRBSUpdateBatchIsAtomic(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	t.Run("flags", func(t *testing.T) {
+		dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
+		splitC := NewSplitChangesCollection(dbw, logger)
+		require.NoError(t, splitC.UpdateWithError([]dtos.SplitDTO{{Name: "before", ChangeNumber: 1, Status: "ACTIVE"}}, nil, 1))
+
+		// Bolt rejects the empty key after "batched" was put in the same transaction
+		err = splitC.UpdateWithError([]dtos.SplitDTO{
+			{Name: "batched", ChangeNumber: 2, Status: "ACTIVE"},
+			{Name: "", ChangeNumber: 2, Status: "ACTIVE"},
+		}, nil, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `item ""`, "the error names the record that failed")
+		assert.Equal(t, int64(1), splitC.ChangeNumber(), "cursor must not advance when the batch fails")
+
+		items, _, err := splitC.FetchAllWithStats()
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		assert.Equal(t, "before", items[0].Name)
+
+		raw, err := dbw.GetRawSnapshot()
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "batched", "no part of a failed batch may reach the stored file")
+
+		require.NoError(t, splitC.UpdateWithError([]dtos.SplitDTO{{Name: "batched", ChangeNumber: 2, Status: "ACTIVE"}}, nil, 2))
+		assert.Equal(t, int64(2), splitC.ChangeNumber())
+	})
+
+	t.Run("rule-based segments", func(t *testing.T) {
+		dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbw.Discard() })
+		rbC := NewRBChangesCollection(dbw, logger)
+		require.NoError(t, rbC.UpdateWithError([]dtos.RuleBasedSegmentDTO{{Name: "before", ChangeNumber: 1, Status: "ACTIVE"}}, nil, 1))
+
+		err = rbC.UpdateWithError([]dtos.RuleBasedSegmentDTO{
+			{Name: "batched", ChangeNumber: 2, Status: "ACTIVE"},
+			{Name: "", ChangeNumber: 2, Status: "ACTIVE"},
+		}, nil, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `item ""`, "the error names the record that failed")
+		assert.Equal(t, int64(1), rbC.ChangeNumber(), "cursor must not advance when the batch fails")
+
+		items, _, err := rbC.FetchAllWithStats()
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		assert.Equal(t, "before", items[0].Name)
+
+		raw, err := dbw.GetRawSnapshot()
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "batched", "no part of a failed batch may reach the stored file")
+	})
 }

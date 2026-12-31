@@ -102,6 +102,15 @@ func TestProxyRedisStateDefaults(t *testing.T) {
 }
 
 func TestProxyRedisStateHelpMatchesBehavior(t *testing.T) {
+	mt := reflect.TypeOf(Main{})
+	fsf, ok := mt.FieldByName("FlagSetsFilter")
+	if !ok {
+		t.Fatal("FlagSetsFilter field not found")
+	}
+	if desc := fsf.Tag.Get("s-desc"); !strings.Contains(desc, "same stable order") {
+		t.Errorf("FlagSetsFilter s-desc must require the same stable order on every proxy: %q", desc)
+	}
+
 	rt := reflect.TypeOf(RedisState{})
 
 	mpc, ok := rt.FieldByName("MaxPendingChanges")
@@ -110,6 +119,14 @@ func TestProxyRedisStateHelpMatchesBehavior(t *testing.T) {
 	}
 	if desc := mpc.Tag.Get("s-desc"); strings.Contains(desc, "rewrites its whole state") {
 		t.Errorf("MaxPendingChanges s-desc is stale: %q", desc)
+	}
+
+	enabled, ok := rt.FieldByName("Enabled")
+	if !ok {
+		t.Fatal("Enabled field not found")
+	}
+	if desc := enabled.Tag.Get("s-desc"); strings.Contains(desc, "must not evict") || !strings.Contains(desc, "noeviction (recommended)") || !strings.Contains(desc, "volatile-*") {
+		t.Errorf("Enabled s-desc must recommend noeviction and tolerate volatile-* policies: %q", desc)
 	}
 
 	wma, ok := rt.FieldByName("WriteMaxAttempts")

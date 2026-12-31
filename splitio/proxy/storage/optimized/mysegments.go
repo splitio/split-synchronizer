@@ -11,6 +11,7 @@ import (
 // MySegmentsCache defines the interface for a per-user optimized segment storage
 type MySegmentsCache interface {
 	Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet) error
+	Replace(name string, keys *set.ThreadUnsafeSet) error
 	SegmentsForUser(key string) []string
 	KeyCount() int
 }
@@ -79,6 +80,38 @@ func (m *MySegmentsCacheImpl) Update(name string, toAdd *set.ThreadUnsafeSet, to
 			strings.Join(invalidAdded, ","), strings.Join(invalidRemoved, ","))
 	}
 
+	return nil
+}
+
+// Replace sets the memberships of one segment to exactly the given keys. It runs under one lock, so readers never see
+// a partial replacement, and the memberships of other segments are kept.
+func (m *MySegmentsCacheImpl) Replace(name string, keys *set.ThreadUnsafeSet) error {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+
+	invalid := []string{}
+	wanted := make(map[string]struct{}, keys.Size())
+	for _, key := range keys.List() {
+		strKey, ok := key.(string)
+		if !ok {
+			invalid = append(invalid, fmt.Sprintf("%T::%+v", key, key))
+			continue
+		}
+		wanted[strKey] = struct{}{}
+	}
+
+	for key, userSegments := range m.mySegments {
+		if _, ok := wanted[key]; !ok && m.isInSegment(name, userSegments) {
+			m.removeSegmentForUser(key, name)
+		}
+	}
+	for key := range wanted {
+		m.addSegmentToUser(key, name)
+	}
+
+	if len(invalid) > 0 {
+		return fmt.Errorf("invalid keys found: %s", strings.Join(invalid, ","))
+	}
 	return nil
 }
 

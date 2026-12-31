@@ -345,7 +345,7 @@ func TestStopRedisStateLogsDrainWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := redisstate.NewWriter(resyncCountingClient{}, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
+	w, err := redisstate.NewWriter(noScoresClient{resyncCountingClient{}}, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,7 +675,7 @@ func TestStopRedisStateTimeout(t *testing.T) {
 	logger := &warnLogger{LoggerInterface: logging.NewLogger(nil)}
 	keys, err := redisstate.NewKeys("", "apikey-test", "")
 	assert.NoError(t, err)
-	writer, err := redisstate.NewWriter(client, keys, "fp-test", testWriterOptions(), logger)
+	writer, err := redisstate.NewWriter(noScoresClient{client}, keys, "fp-test", testWriterOptions(), logger)
 	assert.NoError(t, err)
 	writer.Start(emptyRedisStateSource{})
 	select {
@@ -786,7 +786,7 @@ func TestStopNotBlockedByHungEval(t *testing.T) {
 	logger := &warnLogger{LoggerInterface: logging.NewLogger(nil)}
 	keys, err := redisstate.NewKeys("", "apikey-test", "")
 	assert.NoError(t, err)
-	writer, err := redisstate.NewWriter(client, keys, "fp-test", testWriterOptions(), logger)
+	writer, err := redisstate.NewWriter(noScoresClient{client}, keys, "fp-test", testWriterOptions(), logger)
 	assert.NoError(t, err)
 	assert.NoError(t, writer.Start(emptyRedisStateSource{}))
 	client.armed.Store(true)
@@ -1223,7 +1223,7 @@ func TestStopReturnsBeforeBoundOnSilentRedis(t *testing.T) {
 
 	keys, err := redisstate.NewKeys("", "apikey-test", "")
 	assert.NoError(t, err)
-	writer, err := redisstate.NewWriter(client, keys, "fp-test", testWriterOptions(), logger)
+	writer, err := redisstate.NewWriter(noScoresClient{client}, keys, "fp-test", testWriterOptions(), logger)
 	assert.NoError(t, err)
 	assert.NoError(t, writer.Start(emptyRedisStateSource{}))
 	client.armed.Store(true)

@@ -18,6 +18,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // boltDownDBWrapper makes every local store write fail; reads go to the real in-memory wrapper
@@ -416,6 +417,25 @@ func TestSplitSnapshotFromDiskWithSuccess(t *testing.T) {
 
 	assert.ElementsMatch(t, splits, splitStorage.All())
 	assert.Equal(t, int64(10), splitStorage.oldestKnownCN)
+}
+
+func TestSplitStorageRestoreStatsCountsSkippedRecords(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	disk := persistent.NewSplitChangesCollection(dbw, logger)
+	disk.Update([]dtos.SplitDTO{{Name: "split1", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10)
+	require.NoError(t, dbw.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("SPLIT_CHANGES_COLLECTION")).Put([]byte("garbage"), []byte("not a gob record"))
+	}))
+
+	splitStorage := NewProxySplitStorage(dbw, logger, flagsets.NewFlagSetFilter(nil), true)
+
+	count, skipped := splitStorage.RestoreStats()
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 1, skipped)
+	assert.Equal(t, 1, splitStorage.RestoreCount())
 }
 
 type recordingFlagWriter struct {

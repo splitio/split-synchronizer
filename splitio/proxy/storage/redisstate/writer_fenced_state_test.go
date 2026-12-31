@@ -74,7 +74,7 @@ func fsNewWriter(t *testing.T, srv *ftServer, prefix, script string, hold, enter
 	require.NoError(t, err)
 	ftSeedLease(t, srv, keys)
 	mover := &fsFenceMover{Client: client, admin: srv.admin, lease: keys.Lease(), script: script, hold: hold, entered: entered, calls: map[string]int{}}
-	w, err := NewWriter(mover, keys, wtFingerprint, ftOpts(), log)
+	w, err := NewWriter(withScores(mover), keys, wtFingerprint, ftOpts(), log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return w, mover, log
@@ -211,7 +211,7 @@ func TestFencedStateAbortLogLevel(t *testing.T) {
 
 	t.Run("nothing pending logs info", func(t *testing.T) {
 		log := &wtLogger{}
-		w, err := NewWriter(&wtClient{}, keys, wtFingerprint, wtOptions(), log)
+		w, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, wtOptions(), log)
 		require.NoError(t, err)
 		w.Abort()
 		assert.Zero(t, log.errorCount(), "an abort that drops nothing is not an error")
@@ -220,7 +220,7 @@ func TestFencedStateAbortLogLevel(t *testing.T) {
 
 	t.Run("pending logs error", func(t *testing.T) {
 		log := &wtLogger{}
-		w, err := NewWriter(&wtClient{}, keys, wtFingerprint, wtOptions(), log)
+		w, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, wtOptions(), log)
 		require.NoError(t, err)
 		w.PutSegment("s1", []string{"a"}, nil, 1)
 		require.Equal(t, 1, w.Status().PendingChanges)
@@ -246,7 +246,7 @@ func TestFencedStateTokenBounds(t *testing.T) {
 		t.Run("token "+strconv.FormatInt(tc.token, 10), func(t *testing.T) {
 			o := wtOptions()
 			o.Token = tc.token
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			if tc.ok {
 				assert.NoError(t, err)
 				return

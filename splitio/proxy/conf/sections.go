@@ -14,7 +14,7 @@ import (
 type Main struct {
 	Apikey                string            `json:"apikey" s-cli:"apikey" s-def:"" s-desc:"Split server side SDK key"`
 	IPAddressEnabled      bool              `json:"ipAddressEnabled" s-cli:"ip-address-enabled" s-def:"true" s-desc:"Bundle host's ip address when sending data to Split"`
-	FlagSetsFilter        []string          `json:"flagSetsFilter" s-cli:"flag-sets-filter" s-def:"" s-desc:"Flag Sets Filter provided"`
+	FlagSetsFilter        []string          `json:"flagSetsFilter" s-cli:"flag-sets-filter" s-def:"" s-desc:"Flag Sets Filter provided. With Redis state, list the flag sets in the same stable order on every proxy sharing a namespace: the order is part of the Redis state fingerprint"`
 	FlagSetStrictMatching bool              `json:"flagSetStrictMatching" s-cli:"flag-sets-strict-matching" s-def:"false" s-desc:"filter sets not present in cache when building splitChanges responses"`
 	Initialization        Initialization    `json:"initialization" s-nested:"true"`
 	Server                Server            `json:"server" s-nested:"true"`
@@ -70,10 +70,10 @@ type Storage struct {
 }
 
 // RedisState configuration options (the proxy writes its state to Redis; the proxy reads it back at boot).
-// The proxy state keys have no TTL and the reader cannot detect keys evicted by Redis, so the database must use
-// maxmemory-policy noeviction (or have no maxmemory limit).
+// The proxy state keys have no TTL and the reader cannot detect keys evicted by Redis, so maxmemory-policy noeviction
+// is recommended (or no maxmemory limit). A volatile-* policy is tolerated, but evicted lease keys can force a full resync.
 type RedisState struct {
-	Enabled            bool       `json:"enabled" s-cli:"redis-state-enabled" s-def:"false" s-desc:"Write the proxy state to Redis and read it back at boot. With Redis enabled and online, proxies sharing a namespace elect one writer through a lease in Redis (needs permission to run EVAL/EVALSHA and SET/DEL); the other proxies only read Redis at boot. The Redis wipe of force-fresh-startup happens when this proxy first becomes the writer. The Redis database must not evict keys (maxmemory-policy noeviction)"`
+	Enabled            bool       `json:"enabled" s-cli:"redis-state-enabled" s-def:"false" s-desc:"Write the proxy state to Redis and read it back at boot. With Redis enabled and online, proxies sharing a namespace elect one writer through a lease in Redis (needs permission to run EVAL/EVALSHA and SET/DEL); the other proxies only read Redis at boot. The Redis wipe of force-fresh-startup happens when this proxy first becomes the writer. The Redis database should use maxmemory-policy noeviction (recommended); a volatile-* policy is tolerated, but evicted lease keys can force a full resync"`
 	Namespace          string     `json:"namespace" s-cli:"redis-state-namespace" s-def:"" s-desc:"Optional readable name for this environment in Redis (letters, digits, - and _); default is a hash of the API key, so proxies with the same API key share it. Proxies with the same namespace and API key share one writer chosen by lease; the fingerprint changes with the flag sets and the flag spec version, so proxies must use the same ones"`
 	RetentionHours     int64      `json:"retentionHours" s-cli:"redis-state-retention-hours" s-def:"168" s-desc:"How long removed flags and rule-based segments stay in Redis; removed segment keys are kept (1 to 2562047 hours)"`
 	WriteMaxAttempts   int64      `json:"writeMaxAttempts" s-cli:"redis-state-write-max-attempts" s-def:"3" s-desc:"Attempts per Redis write (1 to 100) before the change is dropped; the next resync repairs a dropped change"`

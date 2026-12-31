@@ -8,15 +8,18 @@ package redisstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	"github.com/stretchr/testify/assert"
 )
 
 // BenchmarkReaderBoot times one Reader.Read over all segments of a state written by the Writer. The write is
@@ -127,8 +130,16 @@ func benchReaderBoot(b *testing.B, segments, keysPerSeg int, into bool) {
 			}
 		}
 	}()
+	stopSampling := sync.OnceFunc(func() {
+		close(stop)
+		<-done
+	})
+	b.Cleanup(stopSampling)
 
-	rssBase := peakRSSBytes()
+	rssBase, err := peakRSSBytes()
+	if err != nil {
+		b.Fatalf("peak rss: %v", err)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -142,29 +153,39 @@ func benchReaderBoot(b *testing.B, segments, keysPerSeg int, into bool) {
 		}
 	}
 	b.StopTimer()
-	close(stop)
-	<-done
+	stopSampling()
 
 	var delta float64
 	if peak > base.HeapAlloc {
 		delta = float64(peak - base.HeapAlloc)
 	}
 	b.ReportMetric(delta, "peak-heap-B")
+	rssEnd, err := peakRSSBytes()
+	if err != nil {
+		b.Fatalf("peak rss: %v", err)
+	}
 	// Peak RSS is the process-lifetime high-water mark, so the delta only shows growth past the setup phase.
-	b.ReportMetric(float64(peakRSSBytes()-rssBase), "peak-rss-delta-B")
-	b.ReportMetric(float64(peakRSSBytes()), "peak-rss-B")
+	var rssDelta float64
+	if rssEnd > rssBase {
+		rssDelta = float64(rssEnd - rssBase)
+	}
+	b.ReportMetric(rssDelta, "peak-rss-delta-B")
+	b.ReportMetric(float64(rssEnd), "peak-rss-B")
 }
 
+// getrusage is a variable so the error path of peakRSSBytes can be tested.
+var getrusage = syscall.Getrusage
+
 // peakRSSBytes returns the process peak resident set size. ru_maxrss is bytes on darwin and kilobytes on linux.
-func peakRSSBytes() uint64 {
+func peakRSSBytes() (uint64, error) {
 	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		return 0
+	if err := getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0, fmt.Errorf("getrusage: %w", err)
 	}
 	if runtime.GOOS == "darwin" {
-		return uint64(ru.Maxrss)
+		return uint64(ru.Maxrss), nil
 	}
-	return uint64(ru.Maxrss) * 1024
+	return uint64(ru.Maxrss) * 1024, nil
 }
 
 // benchFlagCount returns PROXY_BENCH_FLAGS when it is a positive int, otherwise 20.
@@ -191,4 +212,14 @@ func benchFlagSized(i int) dtos.SplitDTO {
 		Whitelist:   &dtos.WhitelistMatcherDataDTO{Whitelist: users},
 	}}}}}
 	return d
+}
+
+func TestPeakRSSBytesReportsError(t *testing.T) {
+	want := errors.New("getrusage failed")
+	orig := getrusage
+	getrusage = func(int, *syscall.Rusage) error { return want }
+	t.Cleanup(func() { getrusage = orig })
+
+	_, err := peakRSSBytes()
+	assert.ErrorIs(t, err, want)
 }

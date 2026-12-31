@@ -72,6 +72,7 @@ type offlineBoot struct {
 	segmentStorage   *storage.ProxySegmentStorageImpl
 	restore          BootRestoreStats
 	state            *redisstate.BootState // redis source only; the boot report reads its skipped segments
+	exportDebt       *exportDebtState      // owed while a skipped segment is in the served state
 }
 
 // bootOffline picks the state an offline proxy serves. A usable snapshot file wins. With redis enabled an absent or
@@ -99,11 +100,31 @@ func bootOffline(logger logging.LoggerInterface, cfg *pconf.Main) (*offlineBoot,
 	boot, err := bootOfflineRedis(logger, cfg)
 	if err != nil {
 		if snapErr != nil {
-			return nil, common.NewInitError(fmt.Errorf("no usable offline state: snapshot file: %v; redis state: %v", snapErr, err), common.ExitInvalidConfiguration)
+			return nil, offlineBootFailure(snapErr, err)
 		}
 		return nil, err
 	}
 	return boot, nil
+}
+
+// offlineBootFailure reports that neither source is usable. Both errors are kept. A database exit from either source
+// is kept too, since it names the remedy for the operator.
+func offlineBootFailure(snapErr, redisErr error) error {
+	exitCode := common.ExitInvalidConfiguration
+	for _, sourceErr := range []error{snapErr, redisErr} {
+		var initErr *common.InitializationError
+		if errors.As(sourceErr, &initErr) && initErr.ExitCode() == common.ExitErrorDB {
+			exitCode = common.ExitErrorDB
+		}
+	}
+	return common.NewInitError(fmt.Errorf("no usable offline state: snapshot file: %w; redis state: %w", snapErr, redisErr), exitCode)
+}
+
+// removeOfflineTempFile deletes the temporary database built from a snapshot. A failure is logged, not returned: the boot error is the one to report.
+func removeOfflineTempFile(logger logging.LoggerInterface, dbpath string) {
+	if rerr := removeSnapshotFile(dbpath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		logger.Warning(fmt.Sprintf("error removing the temporary snapshot database: %v", rerr))
+	}
 }
 
 // bootOfflineSnapshot serves the snapshot file through a Bolt database built from its payload.
@@ -120,22 +141,57 @@ func bootOfflineSnapshot(logger logging.LoggerInterface, cfg *pconf.Main) (*offl
 	}
 	logger.Debug("Database created from snapshot at", dbpath)
 
-	dbInstance, err := persistent.NewBoltWrapper(dbpath, nil)
+	dbInstance, err := persistent.NewGeneratedBoltWrapper(dbpath)
 	if err != nil {
-		_ = os.Remove(dbpath)
+		removeOfflineTempFile(logger, dbpath)
 		return nil, common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
 	}
 
 	// Flag-set filtering of a loaded snapshot is a follow-up. Serve the file as stored.
 	emptyFilter := commonsflagsets.NewFlagSetFilter(nil)
+	splitStorage := storage.NewProxySplitStorage(dbInstance, logger, emptyFilter, true)
+	ruleBasedStorage := storage.NewProxyRuleBasedSegmentsStorage(dbInstance, logger, true)
+	segmentStorage := storage.NewProxySegmentStorage(dbInstance, logger, true)
+	if err := checkOfflineRecords(splitStorage, ruleBasedStorage, segmentStorage); err != nil {
+		if derr := dbInstance.Discard(); derr != nil {
+			logger.Warning(fmt.Sprintf("error discarding the rejected snapshot database: %v", derr))
+		}
+		removeOfflineTempFile(logger, dbpath)
+		return nil, common.NewInitError(err, common.ExitInvalidConfiguration)
+	}
 	return &offlineBoot{
 		source:           BootSourceSnapshotFile,
 		snapSpec:         snap.Meta().FlagSpecVersion,
 		dbInstance:       dbInstance,
-		splitStorage:     storage.NewProxySplitStorage(dbInstance, logger, emptyFilter, true),
-		ruleBasedStorage: storage.NewProxyRuleBasedSegmentsStorage(dbInstance, logger, true),
-		segmentStorage:   storage.NewProxySegmentStorage(dbInstance, logger, true),
+		splitStorage:     splitStorage,
+		ruleBasedStorage: ruleBasedStorage,
+		segmentStorage:   segmentStorage,
+		exportDebt:       &exportDebtState{},
 	}, nil
+}
+
+// checkOfflineRecords refuses an offline snapshot with an undecodable flag, rule-based segment or segment record, or with
+// a collection that could not be read at all. Offline has no first sync to recover a skipped segment, so a segment skip makes the snapshot ineligible as well.
+func checkOfflineRecords(splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) error {
+	_, flagSkips := splits.RestoreStats()
+	_, rbSkips := rbs.RestoreStats()
+	if flagSkips == storage.RestoreUnreadable {
+		return errors.New("snapshot is not eligible offline: the feature flags could not be read")
+	}
+	if rbSkips == storage.RestoreUnreadable {
+		return errors.New("snapshot is not eligible offline: the rule-based segments could not be read")
+	}
+	if err := flagRecordsError(flagSkips, rbSkips); err != nil {
+		return err
+	}
+	_, segSkips := segs.RestoreStats()
+	if segSkips == storage.RestoreUnreadable {
+		return errors.New("snapshot is not eligible offline: the segments could not be read")
+	}
+	if segSkips > 0 {
+		return fmt.Errorf("snapshot is not eligible offline: %d undecodable segments", segSkips)
+	}
+	return nil
 }
 
 // bootOfflineRedis restores the redis state into an in-memory database with the online boot read. The read client
@@ -160,8 +216,7 @@ func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offline
 		err = applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage)
 	}
 	if err == nil {
-		// Offline never runs a first sync, so nothing else would lift the till cap the cursors set.
-		liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
+		err = liftSettledRestoreCaps(boot, splitStorage, ruleBasedStorage, segmentStorage)
 	}
 	if err != nil {
 		if derr := dbInstance.Discard(); derr != nil {
@@ -170,6 +225,9 @@ func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offline
 		return nil, err
 	}
 	logger.Info("Split Proxy offline mode: serving the redis state")
+	// Offline runs no first sync, so a skipped segment in the redis state keeps export refused for the whole run.
+	exportDebt := &exportDebtState{}
+	exportDebt.owed.Store(boot.State != nil && len(boot.State.SkippedSegments) > 0)
 	return &offlineBoot{
 		source:           BootSourceRedis,
 		snapSpec:         cfg.FlagSpecVersion,
@@ -179,6 +237,7 @@ func bootOfflineRedis(logger logging.LoggerInterface, cfg *pconf.Main) (*offline
 		segmentStorage:   segmentStorage,
 		restore:          boot.Restore,
 		state:            boot.State,
+		exportDebt:       exportDebt,
 	}, nil
 }
 
@@ -190,9 +249,9 @@ func warnOfflineFlagSetsFilter(logger logging.LoggerInterface, filter []string) 
 	logger.Warning("Split Proxy offline mode: the flag sets filter [" + strings.Join(filter, ",") + "] is ignored. The snapshot is served as stored.")
 }
 
-// warnOfflineLargeSegments tells the operator that flags referencing large segments will return the default treatment,
-// because large-segment keys are never stored in a snapshot.
-func warnOfflineLargeSegments(logger logging.LoggerInterface, names *set.ThreadUnsafeSet) {
+// warnLargeSegments tells the operator that subject references large segments whose keys it does not store. effect says
+// what the flags that use them return.
+func warnLargeSegments(logger logging.LoggerInterface, subject string, names *set.ThreadUnsafeSet, effect string) {
 	if names == nil || names.IsEmpty() {
 		return
 	}
@@ -200,16 +259,18 @@ func warnOfflineLargeSegments(logger logging.LoggerInterface, names *set.ThreadU
 	for _, name := range names.List() {
 		items = append(items, fmt.Sprint(name))
 	}
-	logger.Warning("Split Proxy offline mode: the snapshot references large segments [" + strings.Join(items, ",") + "] but large-segment keys are not stored in snapshots. Flags that use them return the default treatment.")
+	logger.Warning("Split Proxy " + subject + " references large segments [" + strings.Join(items, ",") + "] but large-segment keys are not stored there. " + effect)
 }
 
 // snapshotExportGuard gives offline startup a mode-neutral handle to the shared restore-cap guard.
 func snapshotExportGuard(
+	logger logging.LoggerInterface,
 	splitStorage *storage.ProxySplitStorageImpl,
 	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
 	segmentStorage *storage.ProxySegmentStorageImpl,
+	exportDebt *exportDebtState,
 ) func() bool {
-	return onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage)
+	return onlineSnapshotExportGuard(logger, splitStorage, ruleBasedStorage, segmentStorage, exportDebt)
 }
 
 func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
@@ -252,7 +313,15 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	cfg.Sync.Advanced.StreamingEnabled = false
 	warnOfflineFlagSetsFilter(logger, cfg.FlagSetsFilter)
-	warnOfflineLargeSegments(logger, splitStorage.LargeSegmentNames())
+	largeSegmentSubject := "offline mode: the snapshot"
+	rbsLargeSegmentSubject := "offline mode: a rule-based segment in the snapshot"
+	if boot.source == BootSourceRedis {
+		largeSegmentSubject = "offline mode: the redis state"
+		rbsLargeSegmentSubject = "offline mode: a rule-based segment in the redis state"
+	}
+	flagLargeSegments := splitStorage.LargeSegmentNames()
+	warnLargeSegments(logger, largeSegmentSubject, flagLargeSegments, "Flags that use them return the default treatment.")
+	warnLargeSegments(logger, rbsLargeSegmentSubject, largeSegmentsReferencedOnlyByRBS(flagLargeSegments, ruleBasedStorage), "Rule-based segments that use them return the default treatment.")
 	largeSegmentStorage := inmemory.NewLargeSegmentsStorage()
 	localTelemetryStorage := storage.NewTimeslicedProxyEndpointTelemetry(
 		storage.NewProxyTelemetryFacade(),
@@ -318,7 +387,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
 
-		SnapshotExportGuard: snapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
+		SnapshotExportGuard: snapshotExportGuard(logger, splitStorage, ruleBasedStorage, segmentStorage, boot.exportDebt),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -371,8 +440,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}()
 	select {
 	case <-shutdownDone:
-		_ = proxyAPI.Close()
-		<-sdkServeResult
+		closeSDKOnShutdown(logger, proxyAPI, sdkServeResult)
 		return nil
 	case serveErr := <-sdkServeResult:
 		bootAdminServer.health.stop()

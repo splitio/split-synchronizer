@@ -46,6 +46,10 @@ local cur = redis.call('GET', KEYS[1])
 if cur ~= false and cur ~= ARGV[1] then
   return {0, 0, cur}
 end
+local fence = redis.call('HGET', KEYS[2], 'fence')
+if fence ~= false and (not isint(fence) or tonumber(fence) <= 0) then
+  error('` + FenceInvalidMarker + `')
+end
 if stored == false then
   redis.call('HSET', KEYS[2], 'fingerprint', ARGV[2])
 end
@@ -199,6 +203,32 @@ func (c *LeaseClient) ConfigGet(parameter string) (string, error) {
 		return "", fmt.Errorf("config get %s: %w", parameter, err)
 	}
 	return values[parameter], nil
+}
+
+// ZScores returns the scores of members in the sorted set key, given with its full prefixed name, in one pipeline.
+// An absent member is left out of the result. It is bound by LeaseCallBound.
+func (c *LeaseClient) ZScores(key string, members []string) (map[string]float64, error) {
+	ctx, cancel := withBound(context.Background())
+	defer cancel()
+	pipe := c.client.Pipeline()
+	cmds := make([]*goredis.FloatCmd, len(members))
+	for i, m := range members {
+		cmds[i] = pipe.ZScore(ctx, key, m)
+	}
+	// Exec reports the first failed command, which is goredis.Nil for an absent member; each command is checked below.
+	_, _ = pipe.Exec(ctx)
+	scores := make(map[string]float64, len(members))
+	for i, cmd := range cmds {
+		score, err := cmd.Result()
+		if errors.Is(err, goredis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("zscore %s: %w", key, err)
+		}
+		scores[members[i]] = score
+	}
+	return scores, nil
 }
 
 // Renew extends the lease for owner and returns the current fence. ErrLeaseLost means the lease is no longer owned by

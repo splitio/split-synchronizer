@@ -29,6 +29,8 @@ import (
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
 	commonconf "github.com/splitio/split-synchronizer/v5/splitio/common/conf"
+	"github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener"
+	ilMock "github.com/splitio/split-synchronizer/v5/splitio/common/impressionlistener/mocks"
 	"github.com/splitio/split-synchronizer/v5/splitio/common/snapshot"
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
@@ -127,6 +129,34 @@ func TestInitialSyncRetryStopPreventsArming(t *testing.T) {
 	retry.Start()
 	time.Sleep(20 * time.Millisecond)
 	assert.Zero(t, attempts.Load())
+}
+
+func TestDefaultImpressionListenerLifecycle(t *testing.T) {
+	received := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("impression listener method = %s, want POST", r.Method)
+		}
+		received <- struct{}{}
+	}))
+	t.Cleanup(server.Close)
+
+	listener, err := newImpressionListener(server.URL, 1)
+	require.NoError(t, err)
+	require.NotNil(t, listener)
+	require.NoError(t, listener.Start())
+	t.Cleanup(func() {
+		if err := listener.Stop(true); err != nil && !errors.Is(err, impressionlistener.ErrNotRunning) {
+			t.Errorf("stop default impression listener: %v", err)
+		}
+	})
+	require.NoError(t, listener.Submit(nil, &dtos.Metadata{}))
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the default impression listener did not post its queued bulk")
+	}
+	require.NoError(t, listener.Stop(true))
 }
 
 // mockLogger captures warning messages for testing
@@ -495,7 +525,7 @@ func TestResyncNeverDropsSegmentsTheSourceDoesNotList(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &dropRecordingClient{}
-	w, err := redisstate.NewWriter(client, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
+	w, err := redisstate.NewWriter(noScoresClient{client}, keys, "fingerprint", testWriterOptions(), logging.NewLogger(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,9 +713,20 @@ func isolatedStartTest(t *testing.T) bool {
 	if os.Getenv(startChildEnv) == t.Name() {
 		return true
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
-	cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
-	out, err := cmd.CombinedOutput()
+	var out []byte
+	var err error
+	// The child picks free ports before it listens on them, so another test binary can take one in between.
+	for attempt := 0; attempt < 3; attempt++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), startChildEnv+"="+t.Name())
+		out, err = cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "bind: address already in use") {
+			break
+		}
+		if attempt < 2 {
+			t.Logf("child run of %s attempt %d failed with address already in use; retrying\n%s", t.Name(), attempt+1, out)
+		}
+	}
 	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatalf("child run of %s failed: %v\n%s", t.Name(), err, out)
 	}
@@ -752,7 +793,7 @@ func startSeedRedisFlags(t *testing.T, cfg *pconf.Main) redisstate.Keys {
 	}
 	fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
 	opts, release := seedLease(t, &config.RedisConfig{Host: cfg.Storage.Redis.Connection.Host, Port: cfg.Storage.Redis.Connection.Port, Database: 0, Network: "tcp", Prefix: cfg.Storage.Redis.Connection.Prefix}, keys, fingerprint)
-	w, err := redisstate.NewWriter(wclient, keys, fingerprint, opts, logger)
+	w, err := redisstate.NewWriter(noScoresClient{wclient}, keys, fingerprint, opts, logger)
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
 	}
@@ -915,6 +956,150 @@ func TestStartValidRedisBeatsBadSnapshotFile(t *testing.T) {
 	if !logger.has("snapshot file is not usable, trying the redis state") {
 		t.Errorf("the unusable snapshot file must be logged before the redis read\nlogs:\n%s", logger.dump())
 	}
+}
+
+// The meta-only comparison picks a snapshot that is not older than redis before the file is checked. Rejecting it
+// afterwards still falls through to the redis state.
+func TestStartRejectedSnapshotFallsThroughToRedis(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	startSeedRedisFlags(t, cfg)
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "RULE_BASED_SEGMENTS_CHANGES_COLLECTION", 5)
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Failed to perform initial sync", 60*time.Second)
+
+	if !logger.has("starting from redis state") {
+		t.Errorf("expected redis to be the boot source\nlogs:\n%s", logger.dump())
+	}
+}
+
+// A cursor regression during the full read leaves the first restore sink filled before the snapshot is rejected.
+// The required Redis rerun must not restore the same segments into that sink again.
+func TestStartRejectedSnapshotAfterCursorRegressionUsesFreshRestoreSink(t *testing.T) {
+	startRequireRedis(t)
+	if !isolatedStartTest(t) {
+		return
+	}
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "RULE_BASED_SEGMENTS_CHANGES_COLLECTION", 7)
+	keys := bootTestKeys(t, cfg)
+	client := &flipClient{
+		bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+		metaKey:             keys.Meta(),
+		cursor:              keys.FlagCursorField(),
+	}
+	originalOpen := newBootReadClient
+	newBootReadClient = func(*pconf.Main) (bootReadClient, error) { return client, nil }
+	t.Cleanup(func() { newBootReadClient = originalOpen })
+
+	logger := &startTestLogger{}
+	done := startInBackground(logger, cfg)
+	waitForStartLog(t, done, logger, "Failed to perform initial sync", 60*time.Second)
+
+	assert.True(t, logger.has("redis flags.till 5 is not newer than snapshot change number 7"), "the test must force the full-read cursor regression\nlogs:\n%s", logger.dump())
+	assert.True(t, logger.has("starting from redis state"), "the rejected snapshot must fall through to the rerun Redis read\nlogs:\n%s", logger.dump())
+	assert.Equal(t, 2, client.closes, "both boot reads must close their client")
+}
+
+type closeHookBootClient struct {
+	bootReadClient
+	afterClose func()
+}
+
+func (c *closeHookBootClient) Close() error {
+	err := c.bootReadClient.Close()
+	c.afterClose()
+	return err
+}
+
+// A snapshot eligibility failure can make the Redis rerun fail while allocating its fresh boot database. The original
+// DB error must survive, and the first read must already have closed its client.
+func TestStartRejectedSnapshotRerunDBFailurePreservesDBExit(t *testing.T) {
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "RULE_BASED_SEGMENTS_CHANGES_COLLECTION", 7)
+	keys := bootTestKeys(t, cfg)
+	client := &flipClient{
+		bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+		metaKey:             keys.Meta(),
+		cursor:              keys.FlagCursorField(),
+	}
+	invalidTmpDir := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(invalidTmpDir, nil, 0o600))
+	opens := 0
+	originalOpen := newBootReadClient
+	newBootReadClient = func(*pconf.Main) (bootReadClient, error) {
+		opens++
+		return &closeHookBootClient{bootReadClient: client, afterClose: func() {
+			t.Setenv("TMPDIR", invalidTmpDir)
+		}}, nil
+	}
+	t.Cleanup(func() { newBootReadClient = originalOpen })
+
+	logger := &startTestLogger{}
+	err := start(logger, cfg)
+	assertStartExit(t, err, common.ExitErrorDB, logger)
+	assert.ErrorContains(t, err, "error instantiating boltdb")
+	assert.True(t, logger.has("snapshot file is not usable, trying the redis state"), "the failed snapshot eligibility check must be logged\nlogs:\n%s", logger.dump())
+	assert.Equal(t, 1, opens, "the rerun cannot open another client when its fresh database allocation fails")
+	assert.Equal(t, 1, client.closes, "the first boot read must close its client")
+}
+
+func TestStartRejectedSnapshotReturnsRerunReadError(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "RULE_BASED_SEGMENTS_CHANGES_COLLECTION", 7)
+	keys := bootTestKeys(t, cfg)
+	client := &flipClient{
+		bootPopulatedClient: bootPopulatedRedis(t, cfg, 0),
+		metaKey:             keys.Meta(),
+		cursor:              keys.FlagCursorField(),
+	}
+	rerunErr := errors.New("rerun redis read failed")
+	opens := 0
+	originalOpen := newBootReadClient
+	newBootReadClient = func(*pconf.Main) (bootReadClient, error) {
+		opens++
+		if opens == 2 {
+			return nil, rerunErr
+		}
+		return client, nil
+	}
+	t.Cleanup(func() { newBootReadClient = originalOpen })
+
+	logger := &startTestLogger{}
+	err := start(logger, cfg)
+
+	require.ErrorIs(t, err, rerunErr)
+	assert.Equal(t, 2, opens, "the rejected snapshot must trigger the second Redis read")
+	assert.Equal(t, 1, client.closes, "the first boot read must close its client")
+	assert.True(t, logger.has("snapshot file is not usable, trying the redis state"), "logs:\n%s", logger.dump())
+	left, globErr := filepath.Glob(filepath.Join(tmpDir, "splitio_*.db"))
+	require.NoError(t, globErr)
+	assert.Empty(t, left, "both discarded boot databases must be removed after the rerun failure")
+}
+
+func TestStartRejectedSnapshotWithUnusableRedisReportsBothSources(t *testing.T) {
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "RULE_BASED_SEGMENTS_CHANGES_COLLECTION", 5)
+	client := &bootFakeClient{keys: bootTestKeys(t, cfg)}
+	calls := 0
+	originalOpen := newBootReadClient
+	newBootReadClient = bootOpener(client, &calls)
+	t.Cleanup(func() { newBootReadClient = originalOpen })
+
+	logger := &startTestLogger{}
+	err := start(logger, cfg)
+	assertStartExit(t, err, common.ExitInvalidConfiguration, logger)
+	assert.ErrorContains(t, err, "snapshot is not eligible")
+	assert.ErrorContains(t, err, "redis state not usable: absent redis state")
+	assert.False(t, logger.has("snapshot file is not usable, trying the redis state"), "Redis was already known unusable and no retry follows\nlogs:\n%s", logger.dump())
+	assert.Equal(t, 1, calls, "the unusable Redis source must not be read again")
 }
 
 // writeStartSnapshot writes a snapshot file that passes the boot checks, with an empty bolt database as payload. hash
@@ -1708,6 +1893,56 @@ func TestStartBootAdminPortInUseFailsWithAdminError(t *testing.T) {
 	assertStartExit(t, start(logger, cfg), common.ExitAdminError, logger)
 }
 
+// TestImpressionListenerStopsAfterServeAndStartupFailure: a startup failure after the listener started (the SDK port is
+// taken) still stops the listener without waiting, and the stop error is not expected.
+func TestImpressionListenerStopsAfterServeAndStartupFailure(t *testing.T) {
+	cfg := startTestConfig(t, startHealthyCloudURL(t), startTestPrefix(t))
+	cfg.Integrations.ImpressionListener.Endpoint = "http://127.0.0.1:1/impressions"
+	l, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.Server.Port))
+	if err != nil {
+		t.Fatalf("occupy sdk port: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	var stops atomic.Int32
+	listener := &ilMock.ImpressionBulkListenerMock{
+		StartCall: func() error { return nil },
+		StopCall: func(blocking bool) error {
+			assert.False(t, blocking, "the listener must not wait on its in-flight post")
+			stops.Add(1)
+			return nil
+		},
+	}
+	orig := newImpressionListener
+	newImpressionListener = func(string, int) (impressionlistener.ImpressionBulkListener, error) { return listener, nil }
+	t.Cleanup(func() { newImpressionListener = orig })
+
+	logger := &startTestLogger{}
+	assertStartExit(t, start(logger, cfg), common.ExitTaskInitialization, logger)
+	assert.Equal(t, int32(1), stops.Load())
+}
+
+func TestStopImpressionListenerLogsOnlyUnexpectedErrors(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		stopErr  error
+		wantLogs bool
+	}{
+		{name: "unexpected failure", stopErr: errors.New("stop failed"), wantLogs: true},
+		{name: "already stopped", stopErr: impressionlistener.ErrNotRunning},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener := &ilMock.ImpressionBulkListenerMock{StopCall: func(blocking bool) error {
+				assert.False(t, blocking, "listener cleanup must not wait for an in-flight post")
+				return test.stopErr
+			}}
+			logger := &startTestLogger{}
+			stopImpressionListener(logger, listener)
+			assert.Equal(t, test.wantLogs, logger.has("stopping the impression listener: "+test.stopErr.Error()), "logs:\n%s", logger.dump())
+		})
+	}
+}
+
 // assertLiveStoragesEmpty installs afterRestoreHook and returns a check that it ran once and saw empty storages:
 // a non-redis outcome must not leave partly restored boot data in the storages the proxy serves from.
 func assertLiveStoragesEmpty(t *testing.T) func() {
@@ -2467,4 +2702,24 @@ func TestWarmRetryAttemptReturnsWhenStoppedWhileAwaitingTheManager(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("the retry attempt stayed parked on the manager status after Stop")
 	}
+}
+
+type failingSDKServer struct{ closeErr error }
+
+func (s failingSDKServer) Close() error { return s.closeErr }
+
+func TestNormalShutdownLogsCloseAndServeErrors(t *testing.T) {
+	logger := &bootTestLogger{}
+	serve := make(chan error, 1)
+	serve <- errors.New("accept failed")
+	closeSDKOnShutdown(logger, failingSDKServer{closeErr: errors.New("close failed")}, serve)
+	assert.Equal(t, 2, logger.count("error"))
+	assert.True(t, logger.has("error", "close failed"))
+	assert.True(t, logger.has("error", "accept failed"))
+
+	logger = &bootTestLogger{}
+	serve = make(chan error, 1)
+	serve <- http.ErrServerClosed
+	closeSDKOnShutdown(logger, failingSDKServer{}, serve)
+	assert.Equal(t, 0, logger.count("error"), "a server closed by shutdown is not a failure")
 }

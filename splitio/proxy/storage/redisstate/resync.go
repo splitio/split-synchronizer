@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,7 +25,8 @@ type SegmentState struct {
 }
 
 // Source gives the Writer access to the proxy's complete current state, wherever it is held (an in-memory store filled
-// from the Split cloud, or any other store). The Writer assumes nothing about the backing store.
+// from the Split cloud, or any other store). The Writer assumes nothing about the backing store. After a Stop, a resync
+// ends at its next retried call (Source or Redis) once the drain deadline has passed.
 // Implementations must read the cursor no later than the data it returns. Cursor-behind-data is safe as resync input,
 // but for segments it denotes an uncommitted write: boot rejects scores above the cursor until the writer commits it.
 type Source interface {
@@ -78,7 +80,10 @@ func (w *Writer) resync(source Source) error {
 	var goneSkipped []string
 	if !sourceEmpty(len(flags), flagsCn) {
 		var newer int
-		gone, goneSkipped, newer = w.unlistedFlags(storedFlags, flags, flagsCn)
+		gone, goneSkipped, newer, err = w.unlistedFlags(storedFlags, flags, flagsCn)
+		if err != nil {
+			return fmt.Errorf("reading flag index scores: %w", err)
+		}
 		w.logNewerThanCursor("flags", newer, flagsCn)
 	} else {
 		w.logSkippedRemovals("flags", len(storedFlags))
@@ -116,7 +121,10 @@ func (w *Writer) resync(source Source) error {
 	var goneRBSSkipped []string
 	if !sourceEmpty(len(rbs), rbsCn) {
 		var newer int
-		goneRBS, goneRBSSkipped, newer = w.unlistedRuleBasedSegments(storedRBS, rbs, rbsCn)
+		goneRBS, goneRBSSkipped, newer, err = w.unlistedRuleBasedSegments(storedRBS, rbs, rbsCn)
+		if err != nil {
+			return fmt.Errorf("reading rule-based segment index scores: %w", err)
+		}
 		w.logNewerThanCursor("rule-based segments", newer, rbsCn)
 	} else {
 		w.logSkippedRemovals("rule-based segments", len(storedRBS))
@@ -201,9 +209,18 @@ func (w *Writer) clearOverflowIfUnchanged(epoch uint64) {
 }
 
 // clearPurgeRepairDegraded clears the refusal retained through a repair resync only after its purge recheck succeeds.
+// An overflow that survived the repair keeps the writer degraded and schedules the resync that ends the overflow.
+// A skip in the repair resync (an invalid segment name) keeps it degraded until a resync completes with no skip.
 func (w *Writer) clearPurgeRepairDegraded() {
 	w.mtx.Lock()
 	defer w.mtx.Unlock()
+	if w.overflow {
+		w.scheduleResyncLocked()
+		return
+	}
+	if w.skipsSeen {
+		return
+	}
 	w.degraded = false
 	w.degradedReason = ""
 	w.degradedClass = ""
@@ -277,46 +294,28 @@ func (w *Writer) logNewerThanCursor(group string, count int, cursor int64) {
 // the removal happened at or before it, and a tombstone scored at a lower stored change number would be
 // missed by a client that already holds a newer one. A stored flag above the cursor was written by a writer that is
 // ahead of this source, so it is not returned and only counted (newer): the script applies a removal at an equal change
-// number, so a tombstone would delete a live flag. An unreadable JSON is returned as a skip, so the cursor does not pass it.
-func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO, cursor int64) (out []dtos.SplitDTO, skipped []string, newer int) {
+// number, so a tombstone would delete a live flag. An unreadable JSON, or a change number that differs from the index
+// score, is returned as a skip, so the cursor does not pass it and nothing is repaired automatically.
+func (w *Writer) unlistedFlags(stored map[string]string, listed []dtos.SplitDTO, cursor int64) (out []dtos.SplitDTO, skipped []string, newer int, err error) {
 	in := make(map[string]bool, len(listed))
 	for _, d := range listed {
 		in[d.Name] = true
 	}
-	for name, raw := range stored {
-		if in[name] {
-			continue
-		}
+	names := unlistedNames(stored, in)
+	scores, err := w.indexScores(w.keys.FlagIndex(), names)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for _, name := range names {
+		raw := stored[name]
 		var d dtos.SplitDTO
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			w.logger.Error(fmt.Sprintf("redis state: stored flag %q has unreadable JSON, its removal is not written", name))
 			skipped = append(skipped, name)
 			continue
 		}
-		if d.ChangeNumber > cursor {
-			newer++
-			continue
-		}
-		d.Name = name
-		d.ChangeNumber = cursor
-		out = append(out, d)
-	}
-	return out, skipped, newer
-}
-
-// unlistedRuleBasedSegments is unlistedFlags for rule-based segments
-func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dtos.RuleBasedSegmentDTO, cursor int64) (out []dtos.RuleBasedSegmentDTO, skipped []string, newer int) {
-	in := make(map[string]bool, len(listed))
-	for _, d := range listed {
-		in[d.Name] = true
-	}
-	for name, raw := range stored {
-		if in[name] {
-			continue
-		}
-		var d dtos.RuleBasedSegmentDTO
-		if err := json.Unmarshal([]byte(raw), &d); err != nil {
-			w.logger.Error(fmt.Sprintf("redis state: stored rule-based segment %q has unreadable JSON, its removal is not written", name))
+		if score, found := scores[name]; found && score != float64(d.ChangeNumber) {
+			w.logger.Error(fmt.Sprintf("redis state: stored flag %q has a change number that differs from its index score, its removal is not written", name))
 			skipped = append(skipped, name)
 			continue
 		}
@@ -328,7 +327,78 @@ func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dt
 		d.ChangeNumber = cursor
 		out = append(out, d)
 	}
-	return out, skipped, newer
+	return out, skipped, newer, nil
+}
+
+// indexScores returns the scores the index sorted set key holds for names, ChunkSize names per round trip. Errors are
+// retried like a failed hash read.
+func (w *Writer) indexScores(key string, names []string) (map[string]float64, error) {
+	scores := make(map[string]float64, len(names))
+	for len(names) > 0 {
+		part := names[:min(len(names), w.opts.ChunkSize)]
+		names = names[len(part):]
+		if err := w.readOnlyGate("redis score read"); err != nil {
+			return nil, err
+		}
+		err := w.retry("redis score read", func() error {
+			found, e := w.scores.ZScores(key, part)
+			if e == nil {
+				maps.Copy(scores, found)
+				w.recordSuccess()
+			}
+			return e
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return scores, nil
+}
+
+// unlistedNames returns the names of stored that are not listed
+func unlistedNames(stored map[string]string, listed map[string]bool) []string {
+	names := make([]string, 0)
+	for name := range stored {
+		if !listed[name] {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// unlistedRuleBasedSegments is unlistedFlags for rule-based segments
+func (w *Writer) unlistedRuleBasedSegments(stored map[string]string, listed []dtos.RuleBasedSegmentDTO, cursor int64) (out []dtos.RuleBasedSegmentDTO, skipped []string, newer int, err error) {
+	in := make(map[string]bool, len(listed))
+	for _, d := range listed {
+		in[d.Name] = true
+	}
+	names := unlistedNames(stored, in)
+	scores, err := w.indexScores(w.keys.RuleBasedSegmentIndex(), names)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for _, name := range names {
+		raw := stored[name]
+		var d dtos.RuleBasedSegmentDTO
+		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			w.logger.Error(fmt.Sprintf("redis state: stored rule-based segment %q has unreadable JSON, its removal is not written", name))
+			skipped = append(skipped, name)
+			continue
+		}
+		if score, found := scores[name]; found && score != float64(d.ChangeNumber) {
+			w.logger.Error(fmt.Sprintf("redis state: stored rule-based segment %q has a change number that differs from its index score, its removal is not written", name))
+			skipped = append(skipped, name)
+			continue
+		}
+		if d.ChangeNumber > cursor {
+			newer++
+			continue
+		}
+		d.Name = name
+		d.ChangeNumber = cursor
+		out = append(out, d)
+	}
+	return out, skipped, newer, nil
 }
 
 // resyncSegments streams the segments from the source. A segment whose stored cursor is already at or above the
@@ -366,11 +436,22 @@ func (w *Writer) resyncSegments(source Source, fields map[string]string) error {
 	return err
 }
 
+// invalidSegmentNameReason is the degradation reason of a segment the source lists with a name Redis cannot key
+const invalidSegmentNameReason = "a segment name is invalid, the segment is not resynced"
+
 // resyncSegment writes one segment unless Redis already holds it up to its change number, with a matching key
 // count.
 func (w *Writer) resyncSegment(s SegmentState, fields map[string]string) error {
 	if !validSegmentName(s.Name) {
 		w.reject(fmt.Sprintf("redis state: segment name %q contains glob characters or is empty, not resynced", s.Name))
+		w.skipsSeen = true
+		w.mtx.Lock()
+		if w.purgeRepairPending {
+			// the purge refusal is what the recheck after this pass decides; the invalid name is the cause that remains
+			w.degradedReason, w.degradedClass = invalidSegmentNameReason, errorClassUnknown
+		}
+		w.markDegradedLocked(invalidSegmentNameReason, errorClassUnknown)
+		w.mtx.Unlock()
 		return nil
 	}
 	field := w.keys.SegmentCursorField(s.Name)

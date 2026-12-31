@@ -28,6 +28,13 @@ type ProxySegmentStorage interface {
 	CountRemovedKeys(segmentName string) int
 }
 
+type undecodableRecordsCache struct {
+	sync.Mutex
+	revision uint64
+	skipped  int
+	valid    bool
+}
+
 // ProxySegmentStorageImpl implements the ProxySegmentStorage interface
 type ProxySegmentStorageImpl struct {
 	logger         logging.LoggerInterface
@@ -38,6 +45,9 @@ type ProxySegmentStorageImpl struct {
 	tillCap        tillCaps
 	restoreCount   int
 	restoreSkips   int
+	// undecodableRevision changes after every persistent update, invalidating undecodableCache.
+	undecodableRevision atomic.Uint64
+	undecodableCache    undecodableRecordsCache
 	// unknownCN holds the preloaded segments without keys. Bolt keeps change numbers on keys only, so theirs is unknown
 	// until one is stored again. Only the SyncStorage view reports it.
 	unknownCN sync.Map
@@ -137,6 +147,23 @@ func (s *ProxySegmentStorageImpl) SegmentKeysCount() int64 {
 	return int64(s.mysegments.KeyCount())
 }
 
+// hasKeysAbove reports whether the segment stores a key, removed or not, with a change number above cn.
+func (s *ProxySegmentStorageImpl) hasKeysAbove(name string, cn int64) (bool, error) {
+	item, err := s.db.Fetch(name)
+	if err != nil {
+		if errors.Is(err, persistent.ErrorBucketNotFound) || errors.Is(err, persistent.ErrorKeyNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, skey := range item.Keys {
+		if skey.ChangeNumber > cn {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ChangeNumber storage
 func (s *ProxySegmentStorageImpl) ChangeNumber(segment string) (int64, error) {
 	return s.db.ChangeNumber(segment), nil
@@ -193,12 +220,22 @@ func (s *ProxySegmentStorageImpl) SegmentContainsKey(segmentName string, key str
 func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet, changeNumber int64) error {
 	// A change number below the stored one for this segment is ignored: an older fetch that finishes last must not
 	// replace newer state. An equal change number is applied.
-	if current := s.db.ChangeNumber(name); changeNumber < current {
+	current := s.db.ChangeNumber(name)
+	if changeNumber < current {
 		s.logger.Debug(fmt.Sprintf("ignoring segment %s update with change number %d, the stored change number is %d", name, changeNumber, current))
 		return nil
 	}
-	errCache := s.mysegments.Update(name, toAdd, toRemove)
+	// A stored change number of -1 means the segment was reset after an unreadable record, so this update is the full
+	// snapshot and replaces the cached memberships instead of applying a delta on top of stale ones.
+	replace := current == -1
+	var errCache error
+	if replace {
+		errCache = s.mysegments.Replace(name, toAdd)
+	} else {
+		errCache = s.mysegments.Update(name, toAdd, toRemove)
+	}
 	errDB := s.db.Update(name, toAdd, toRemove, changeNumber)
+	s.undecodableRevision.Add(1)
 	if errDB == nil {
 		s.unknownCN.Delete(name)
 	}
@@ -228,7 +265,11 @@ func (s *ProxySegmentStorageImpl) Update(name string, toAdd *set.ThreadUnsafeSet
 		}
 	}
 	if errCache == nil && errDB == nil {
-		s.nameCountCache.Update(name, toAdd.Size(), toRemove.Size())
+		if replace {
+			s.nameCountCache.Update(name, toAdd.Size(), s.nameCountCache.NamesAndCount()[name])
+		} else {
+			s.nameCountCache.Update(name, toAdd.Size(), toRemove.Size())
+		}
 		return nil
 	}
 
@@ -279,6 +320,34 @@ func (s *ProxySegmentStorageImpl) NamesAndCount() map[string]int {
 // when the segment collection could not be read at all.
 func (s *ProxySegmentStorageImpl) RestoreStats() (count, skipped int) {
 	return s.restoreCount, s.restoreSkips
+}
+
+// UndecodableRecords returns how many stored segments do not decode. Successful scans are reused until a segment
+// update; read errors are not cached. The cache lock is never held while Bolt reads or writes.
+func (s *ProxySegmentStorageImpl) UndecodableRecords() (int, error) {
+	revision := s.undecodableRevision.Load()
+	s.undecodableCache.Lock()
+	if s.undecodableCache.valid && s.undecodableCache.revision == revision {
+		skipped := s.undecodableCache.skipped
+		s.undecodableCache.Unlock()
+		return skipped, nil
+	}
+	s.undecodableCache.Unlock()
+
+	_, skipped, err := s.db.FetchAllWithStats()
+	if errors.Is(err, persistent.ErrorBucketNotFound) {
+		skipped, err = 0, nil
+	}
+	if err == nil {
+		s.undecodableCache.Lock()
+		if s.undecodableRevision.Load() == revision {
+			s.undecodableCache.revision = revision
+			s.undecodableCache.skipped = skipped
+			s.undecodableCache.valid = true
+		}
+		s.undecodableCache.Unlock()
+	}
+	return skipped, err
 }
 
 func populateCachesFromDisk(

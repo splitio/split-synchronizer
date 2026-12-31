@@ -1,6 +1,7 @@
 package persistent
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -109,5 +110,19 @@ func TestRBChangesCollection(t *testing.T) {
 
 	if rbChangesCollection.ChangeNumber() != 2 {
 		t.Error("CN should be 2.")
+	}
+}
+
+func TestRBFetchAllWithStatsPropagatesReadFailure(t *testing.T) {
+	readErr := errors.New("fetch failed")
+	c := &RBChangesCollection{collection: &fetchFailCollection{err: readErr}}
+
+	items, skipped, err := c.FetchAllWithStats()
+
+	if !errors.Is(err, readErr) {
+		t.Fatalf("FetchAllWithStats error = %v, want %v", err, readErr)
+	}
+	if items != nil || skipped != 0 {
+		t.Errorf("failed read returned items = %v, skipped = %d; want nil, 0", items, skipped)
 	}
 }

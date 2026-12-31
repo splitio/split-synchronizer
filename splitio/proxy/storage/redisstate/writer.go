@@ -221,6 +221,13 @@ type ConfigReader interface {
 	ConfigGet(parameter string) (string, error)
 }
 
+// ScoreReader reads sorted set scores of a full prefixed key in one round trip. The Client given to NewWriter must
+// implement it: a resync compares the index score of each unlisted stored entity with its change number. A member that
+// is absent from the set is absent from the result.
+type ScoreReader interface {
+	ZScores(key string, members []string) (map[string]float64, error)
+}
+
 // FlagWriter receives feature flag changes
 type FlagWriter interface {
 	PutFlags(toAdd, toRemove []dtos.SplitDTO, cn int64)
@@ -393,6 +400,7 @@ type Writer struct {
 	refusedInResync bool
 
 	client      Client
+	scores      ScoreReader
 	keys        Keys
 	fingerprint string
 	opts        Options
@@ -463,9 +471,12 @@ type Writer struct {
 // The writer assumes a single-master Redis (standalone or Sentinel-managed master, both accepted by common/redis.go):
 // the client does not prefix the Eval KEYS in cluster mode, so cluster deployments are unsupported for now.
 func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logger logging.LoggerInterface) (*Writer, error) {
+	scores, ok := client.(ScoreReader)
 	switch {
 	case client == nil:
 		return nil, fmt.Errorf("%w: client is required", ErrInvalidOptions)
+	case !ok:
+		return nil, fmt.Errorf("%w: client must read sorted set scores", ErrInvalidOptions)
 	case logger == nil:
 		return nil, fmt.Errorf("%w: logger is required", ErrInvalidOptions)
 	case fingerprint == "":
@@ -492,6 +503,7 @@ func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logge
 
 	w := &Writer{
 		client:      client,
+		scores:      scores,
 		keys:        keys,
 		fingerprint: fingerprint,
 		opts:        opts,
@@ -544,6 +556,7 @@ func (w *Writer) Start(source Source) error {
 	w.started = true
 	w.canResync = source != nil
 	if source != nil {
+		w.markDegradedLocked("initial sync", "")
 		w.scheduleResyncLocked()
 	}
 	w.mtx.Unlock()
@@ -670,8 +683,8 @@ func (w *Writer) BeginAbort() {
 
 // Abort stops the writer without a drain: pending and in-flight changes are dropped and the worker is stopped (a Stop
 // already waiting on the drain returns early). It returns after the worker has exited, so it waits for the in-flight
-// Eval or Source callback to return; that wait is bounded by the client timeouts. It is idempotent and safe to call
-// together with Stop. It logs at Error only when changes were dropped.
+// Eval to return, which the client timeouts bound, and for any in-flight Source callback, which no timeout bounds. It is
+// idempotent and safe to call together with Stop. It logs at Error only when changes were dropped.
 func (w *Writer) Abort() {
 	w.BeginAbort()
 	dropped := w.waitAndDrop()
@@ -855,7 +868,8 @@ func (w *Writer) resetEval(keys []string, args ...interface{}) error {
 // DeleteSegmentKeys deletes the active, tombstone and removal clock keys of one segment and resets its cursor to -1
 // in the same script, so a restart never reads a current cursor over a partial segment. No other key is touched.
 // The segment write that follows rewrites the segment. It uses the worker's retry state, so it runs before Start or after
-// Stop only; while the worker runs it returns ErrWorkerRunning and deletes nothing. The resync repairs through deleteSegmentKeys.
+// Stop only; while the worker runs it returns ErrWorkerRunning and deletes nothing. After Stop, once the drain deadline has
+// passed, it returns errStopped and deletes nothing. The resync repairs through deleteSegmentKeys.
 func (w *Writer) DeleteSegmentKeys(name string) error {
 	if w.workerRunning() {
 		return ErrWorkerRunning
@@ -1829,8 +1843,8 @@ func (w *Writer) recordLostWrite(what string, last error) {
 	w.stats.Healthy = false
 	w.stats.FailedRounds++
 	w.stats.LastError = last.Error()
-	w.stats.ErrorClass = errorClassUnknown
-	w.markDegradedLocked(what+" was refused after an acknowledged write was rolled back: "+last.Error(), errorClassUnknown)
+	w.stats.ErrorClass = errorClassLostWrite
+	w.markDegradedLocked(what+" was refused after an acknowledged write was rolled back: "+last.Error(), errorClassLostWrite)
 	w.mtx.Unlock()
 	w.logger.Warning(fmt.Sprintf("redis state: %s was refused because Redis lost an acknowledged cursor; the group is frozen until the next resync: %s", what, last))
 }
@@ -1968,12 +1982,16 @@ func (w *Writer) write(c *change) (bool, error) {
 	}
 }
 
-// flagEntities serializes feature flags. The removed flag comes from the DTO status, never from the list it arrived in.
+// flagEntities serializes feature flags. A flag is removed when its DTO status is not active or the removals list marks its index.
 func (w *Writer) flagEntities(list []dtos.SplitDTO, removals []bool) ([]entity, []string) {
 	ents := make([]entity, 0, len(list))
 	var skipped []string
 	for i := range list {
 		d := &list[i]
+		if w.dropUnnamed("feature flag", d.Name) {
+			skipped = append(skipped, d.Name)
+			continue
+		}
 		removed := d.Status != statusActive || removalAt(removals, i)
 		e, ok := w.newEntity(d.Name, d.ChangeNumber, removed, *d)
 		if !ok {
@@ -1991,6 +2009,10 @@ func (w *Writer) rbsEntities(list []dtos.RuleBasedSegmentDTO, removals []bool) (
 	var skipped []string
 	for i := range list {
 		d := &list[i]
+		if w.dropUnnamed("rule-based segment", d.Name) {
+			skipped = append(skipped, d.Name)
+			continue
+		}
 		removed := d.Status != statusActive || removalAt(removals, i)
 		e, ok := w.newEntity(d.Name, d.ChangeNumber, removed, *d)
 		if !ok {
@@ -2002,7 +2024,16 @@ func (w *Writer) rbsEntities(list []dtos.RuleBasedSegmentDTO, removals []bool) (
 	return ents, skipped
 }
 
-// newEntity serializes a DTO. The removed flag comes from the DTO status, never from the list it arrived in.
+// dropUnnamed rejects an entity with an empty name, which cannot be stored, and reports whether it did
+func (w *Writer) dropUnnamed(kind, name string) bool {
+	if name != "" {
+		return false
+	}
+	w.reject("redis state: a " + kind + " with an empty name is dropped, not written")
+	return true
+}
+
+// newEntity serializes a DTO. The caller sets removed from the DTO status and the removals list.
 func (w *Writer) newEntity(name string, cn int64, removed bool, dto interface{}) (entity, bool) {
 	raw, err := w.marshal(dto)
 	if err != nil {
@@ -2242,9 +2273,15 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 	for _, name := range buildSkipped {
 		g.addSkip(name, w.opts.MaxPendingChanges)
 	}
+	if skipped {
+		w.mtx.Lock()
+		w.markDegradedLocked(what+" skipped some data, the stored cursor is held", errorClassUnknown)
+		w.mtx.Unlock()
+	}
 	pending := g.pendingOutside(ents)
 	n := chunkCount(len(ents), w.opts.ChunkSize)
-	refused := false
+	// a skipped entity counts as refused, so a live write schedules the resync that repairs the held cursor
+	refused := skipped
 	send := func(part []entity, last bool) error {
 		cur := noCursor
 		if last {

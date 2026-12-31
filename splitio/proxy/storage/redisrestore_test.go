@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	storagemocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent/mocks"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -739,7 +740,7 @@ func benchReaderBootIntoBolt(b *testing.B, segments, keysPerSeg int) {
 	b.Cleanup(resetPrefix)
 	wkeys, err := redisstate.NewKeys(wclient.Prefix(), "bench-key", "")
 	require.NoError(b, err)
-	w, err := redisstate.NewWriter(wclient, wkeys, benchFingerprint, redisstate.DefaultOptions(), logger)
+	w, err := redisstate.NewWriter(noScoresClient{wclient}, wkeys, benchFingerprint, redisstate.DefaultOptions(), logger)
 	require.NoError(b, err)
 	require.NoError(b, w.Start(nil))
 	b.Cleanup(w.Stop)
@@ -1031,4 +1032,112 @@ func TestRestoredSegmentTombstoneMatchesBoltChangesSince(t *testing.T) {
 		assert.ElementsMatch(t, want.Added, got.Added, "since %d", since)
 		assert.Equal(t, want.Till, got.Till, "since %d: till matches", since)
 	}
+}
+
+// A cap is kept only for a group with an entry above its committed cursor. Here the flags sit at their cursor and only
+// one segment is above its cursor, so only that segment keeps a cap.
+func TestRestoreCapsOnlyGroupsAboveCursor(t *testing.T) {
+	st := newRestoreStores(t)
+
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		Flags:                  []dtos.SplitDTO{{Name: "f1", ChangeNumber: 2, Status: "ACTIVE", TrafficTypeName: "ttt"}},
+		RuleBasedSegments:      []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 8, Status: "ACTIVE"}},
+		FlagCursor:             5,
+		RuleBasedSegmentCursor: 2,
+		SegmentCursors:         map[string]int64{"below": 6, "above": 6},
+		Segments: []redisstate.SegmentState{
+			{Name: "below", Active: map[string]int64{"a": 4}, ChangeNumber: 4},
+			{Name: "above", Active: map[string]int64{"b": 9}, ChangeNumber: 9},
+		},
+	}
+
+	require.Nil(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+	require.Nil(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+	require.NoError(t, ReleaseSettledCaps(state, st.splits, st.rbs, st.segs))
+
+	assert.False(t, st.splits.RestoreCapActive(), "no flag above the cursor, so no flag cap")
+	assert.True(t, st.rbs.RestoreCapActive(), "rule-based segment above the cursor keeps its cap")
+	assert.True(t, st.segs.RestoreCapActive(), "segment above the cursor keeps its cap")
+
+	below, err := st.segs.ChangesSince("below", 6)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), below.Till, "segment below its cursor is served at the cursor")
+
+	above, err := st.segs.ChangesSince("above", 6)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), above.Till, "segment above its cursor is capped at the cursor")
+}
+
+// since=-1 respects a kept cap: a later write above the cursor does not move the till served for the full snapshot.
+func TestRestoreCapAppliesToSinceMinusOne(t *testing.T) {
+	st := newRestoreStores(t)
+
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		Flags:                  []dtos.SplitDTO{{Name: "f1", ChangeNumber: 9, Status: "ACTIVE", TrafficTypeName: "ttt"}},
+		RuleBasedSegments:      []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 9, Status: "ACTIVE"}},
+		FlagCursor:             5,
+		RuleBasedSegmentCursor: 5,
+	}
+
+	require.Nil(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+	require.Nil(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+
+	st.splits.Update([]dtos.SplitDTO{{Name: "f2", ChangeNumber: 12, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 12)
+	require.NoError(t, st.rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb2", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12))
+
+	flags, err := st.splits.ChangesSince(-1, nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), flags.Till, "full flag payload is capped at the flags cursor")
+
+	rbs, err := st.rbs.ChangesSince(-1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), rbs.Till, "full rule-based segment payload is capped at the cursor")
+}
+
+func TestReleaseSettledCapsIgnoresNonValidState(t *testing.T) {
+	require.NoError(t, ReleaseSettledCaps(redisstate.BootState{}, nil, nil, nil))
+}
+
+func TestReleaseSettledCapsLiftsSettledGroupsAndSkipsExcludedSegments(t *testing.T) {
+	st := newRestoreStores(t)
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		FlagCursor:             5,
+		RuleBasedSegmentCursor: 5,
+		SegmentCursors:         map[string]int64{"missing": 4, "negative": -1, "skipped": 3},
+		SkippedSegments:        []string{"skipped"},
+	}
+	require.NoError(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+	assert.True(t, st.splits.RestoreCapActive())
+	assert.True(t, st.rbs.RestoreCapActive())
+	assert.True(t, st.segs.RestoreCapActive())
+
+	require.NoError(t, ReleaseSettledCaps(state, st.splits, st.rbs, st.segs))
+
+	assert.False(t, st.splits.RestoreCapActive(), "no flag is above the committed cursor")
+	assert.False(t, st.rbs.RestoreCapActive(), "no rule-based segment is above the committed cursor")
+	assert.False(t, st.segs.RestoreCapActive(), "an absent segment has no keys above its cursor")
+}
+
+func TestReleaseSettledCapsReturnsSegmentReadErrorWithoutLiftingCap(t *testing.T) {
+	st := newRestoreStores(t)
+	state := redisstate.BootState{
+		Status:         redisstate.BootValid,
+		FlagCursor:     -1,
+		SegmentCursors: map[string]int64{"seg": 5},
+	}
+	require.NoError(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+	readErr := errors.New("segment read failed")
+	psm := &storagemocks.SegmentChangesCollectionMock{}
+	psm.On("Fetch", "seg").Return((*persistent.SegmentChangesItem)(nil), readErr).Once()
+	st.segs.db = psm
+
+	err := ReleaseSettledCaps(state, st.splits, st.rbs, st.segs)
+
+	require.ErrorIs(t, err, readErr)
+	assert.ErrorContains(t, err, "error reading segment seg above its cursor")
+	assert.True(t, st.segs.RestoreCapActive(), "a failed read must not certify the segment as settled")
+	psm.AssertExpectations(t)
 }

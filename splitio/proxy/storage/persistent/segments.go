@@ -31,14 +31,17 @@ type SegmentChangesCollection interface {
 	Fetch(name string) (*SegmentChangesItem, error)
 	ChangeNumber(segment string) int64
 	SetChangeNumber(segment string, cn int64)
+	FetchAllWithStats() ([]SegmentChangesItem, int, error)
 }
 
 // SegmentChangesCollectionImpl represents a collection of SplitChangesItem
 type SegmentChangesCollectionImpl struct {
 	collection   CollectionWrapper
 	segmentsTill map[string]int64
-	logger       logging.LoggerInterface
-	mutex        sync.RWMutex
+	// unreadable holds the names dropped by Update as unreadable until a later successful save of the name
+	unreadable map[string]struct{}
+	logger     logging.LoggerInterface
+	mutex      sync.RWMutex
 }
 
 func (c *SegmentChangesCollectionImpl) initialize() error {
@@ -90,6 +93,10 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 			return fmt.Errorf("error dropping unreadable segment %s: %w (read error: %v): %w", name, delErr, err, ErrSegmentUnreadable)
 		}
 		delete(c.segmentsTill, name)
+		if c.unreadable == nil {
+			c.unreadable = make(map[string]struct{})
+		}
+		c.unreadable[name] = struct{}{}
 		return fmt.Errorf("error reading segment %s before update, it will be rebuilt: %w: %w", name, err, ErrSegmentUnreadable)
 	}
 	if segmentItem == nil {
@@ -131,6 +138,7 @@ func (c *SegmentChangesCollectionImpl) Update(name string, toAdd *set.ThreadUnsa
 	if err != nil {
 		return fmt.Errorf("error saving segment changes to bolt: %w", err)
 	}
+	delete(c.unreadable, name)
 	c.segmentsTill[name] = cn
 	return nil
 }
@@ -152,6 +160,7 @@ func (c *SegmentChangesCollectionImpl) Restore(item SegmentChangesItem) error {
 	if err := c.collection.SaveAs([]byte(item.Name), &item); err != nil {
 		return fmt.Errorf("error restoring segment changes to bolt: %w", err)
 	}
+	delete(c.unreadable, item.Name)
 	c.segmentsTill[item.Name] = till
 	return nil
 }
@@ -196,7 +205,8 @@ func (c *SegmentChangesCollectionImpl) FetchAll() ([]SegmentChangesItem, error) 
 	return items, err
 }
 
-// FetchAllWithStats also returns the number of records that could not be decoded.
+// FetchAllWithStats also returns the number of records that could not be decoded, including segments dropped
+// by Update as unreadable that have not been rebuilt by a later successful save.
 func (c *SegmentChangesCollectionImpl) FetchAllWithStats() ([]SegmentChangesItem, int, error) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -224,6 +234,7 @@ func (c *SegmentChangesCollectionImpl) FetchAllWithStats() ([]SegmentChangesItem
 
 		toReturn = append(toReturn, q)
 	}
+	skipped += len(c.unreadable)
 
 	return toReturn, skipped, nil
 }

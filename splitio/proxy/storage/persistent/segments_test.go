@@ -424,6 +424,60 @@ func TestSegmentChangesCollectionUpdateDropsCorruptRecordAndRecovers(t *testing.
 	}
 }
 
+func TestSegmentChangesCollectionUnrebuiltCorruptRecordStaysSkipped(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if err := c.collection.SaveAs([]byte("seg"), "corrupt"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Update("seg", set.NewSet("a"), set.NewSet(), 3); !errors.Is(err, ErrSegmentUnreadable) {
+		t.Fatalf("expected ErrSegmentUnreadable, got %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		_, skipped, err := c.FetchAllWithStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if skipped != 1 {
+			t.Fatalf("iteration %d: expected 1 skipped while the segment is not rebuilt, got %d", i, skipped)
+		}
+	}
+}
+
+func TestSegmentChangesCollectionFetchAllWithStatsReportsDroppedSegmentUntilRebuilt(t *testing.T) {
+	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewSegmentChangesCollection(dbw, logging.NewLogger(nil))
+	if err := c.Update("seg", set.NewSet("a"), set.NewSet(), 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.collection.SaveAs([]byte("seg"), "corrupt"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Update("seg", set.NewSet("b"), set.NewSet(), 4); !errors.Is(err, ErrSegmentUnreadable) {
+		t.Fatalf("expected ErrSegmentUnreadable, got %v", err)
+	}
+	items, skipped, err := c.FetchAllWithStats()
+	if err != nil || skipped != 1 || len(items) != 0 {
+		t.Fatalf("expected 0 items and 1 skipped, got %d items, %d skipped, err %v", len(items), skipped, err)
+	}
+
+	if err := c.Update("seg", set.NewSet("a", "b"), set.NewSet(), 4); err != nil {
+		t.Fatalf("Update after recovery failed: %v", err)
+	}
+	items, skipped, err = c.FetchAllWithStats()
+	if err != nil || skipped != 0 || len(items) != 1 {
+		t.Fatalf("expected 1 item and 0 skipped after rebuild, got %d items, %d skipped, err %v", len(items), skipped, err)
+	}
+}
+
 func TestSegmentChangesCollectionUpdateCreatesSegmentWhenMissing(t *testing.T) {
 	dbw, err := NewBoltWrapper(BoltInMemoryMode, nil)
 	if err != nil {

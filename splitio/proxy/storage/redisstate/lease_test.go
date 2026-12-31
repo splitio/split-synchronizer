@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	goredis "github.com/redis/go-redis/v9"
 	config "github.com/splitio/go-split-commons/v10/conf"
 )
 
@@ -174,8 +175,8 @@ func TestLeaseCallBoundHungCall(t *testing.T) {
 	assert.Less(t, elapsed, LeaseCallBound+time.Second)
 }
 
-// TestLeaseExpiryAllowsTakeover covers T3: after the lease expires another owner takes it, and the expired holder gets a
-// higher token when it acquires again.
+// TestLeaseExpiryAllowsTakeover covers T3: after the lease expires another owner takes it with a higher token, and while
+// that owner holds the lease the expired holder is refused with ErrLeaseHeld.
 func TestLeaseExpiryAllowsTakeover(t *testing.T) {
 	lc, keys := newLeaseTestEnv(t)
 	ctx := context.Background()
@@ -411,4 +412,65 @@ func TestLeaseConfigGet(t *testing.T) {
 	require.NoError(t, lc.Close())
 	_, err = lc.ConfigGet("maxmemory-policy")
 	assert.Error(t, err, "a failed call is reported so the writer treats the policy as unknown")
+}
+
+// TestLeaseAcquireRejectsCorruptFenceBeforeWrites refuses a stored fence that is not an integer before the acquire
+// script writes the fingerprint, the schema or the lease, on both the reuse and the fence bump paths.
+func TestLeaseAcquireRejectsCorruptFenceBeforeWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fence   string
+		lease   bool
+		newTerm bool
+	}{
+		{name: "same owner reuse", fence: "not-a-number", lease: true, newTerm: false},
+		{name: "fence bump", fence: "not-a-number", lease: false, newTerm: true},
+		{name: "zero fence same owner reuse", fence: "0", lease: true, newTerm: false},
+		{name: "negative fence same owner reuse", fence: "-1", lease: true, newTerm: false},
+		{name: "negative fence bump", fence: "-1", lease: false, newTerm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lc, keys := newLeaseTestEnv(t)
+			ctx := context.Background()
+			require.NoError(t, lc.client.HSet(ctx, keys.Meta(), "fence", tc.fence).Err())
+			if tc.lease {
+				require.NoError(t, lc.client.Set(ctx, keys.Lease(), "owner-a", time.Hour).Err())
+			}
+			beforeKeys, err := lc.client.Keys(ctx, keys.prefix+".*").Result()
+			require.NoError(t, err)
+			beforeMeta := lc.client.HGetAll(ctx, keys.Meta()).Val()
+			beforeLease := lc.client.Get(ctx, keys.Lease()).Val()
+
+			_, err = lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, tc.newTerm, false)
+
+			assert.ErrorContains(t, err, FenceInvalidMarker)
+			afterKeys, err := lc.client.Keys(ctx, keys.prefix+".*").Result()
+			require.NoError(t, err)
+			assert.ElementsMatch(t, beforeKeys, afterKeys, "a corrupt fence must not create or delete keys")
+			assert.Equal(t, beforeMeta, lc.client.HGetAll(ctx, keys.Meta()).Val(), "a corrupt fence must not change meta")
+			assert.Equal(t, beforeLease, lc.client.Get(ctx, keys.Lease()).Val(), "a corrupt fence must not change the lease")
+			if tc.lease {
+				assert.Greater(t, lc.client.PTTL(ctx, keys.Lease()).Val(), 30*time.Minute, "a corrupt fence must not change the lease ttl")
+			}
+		})
+	}
+}
+
+func TestLeaseZScoresOmitsMissingMembersAndReportsWrongType(t *testing.T) {
+	lc, keys := newLeaseTestEnv(t)
+	ctx := context.Background()
+	key := keys.FlagIndex()
+	require.NoError(t, lc.client.ZAdd(ctx, key, goredis.Z{Member: "present", Score: 7}).Err())
+
+	scores, err := lc.ZScores(key, []string{"present", "missing"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"present": 7}, scores)
+
+	wrongType := keys.RuleBasedSegmentIndex()
+	require.NoError(t, lc.client.Set(ctx, wrongType, "not-a-sorted-set", 0).Err())
+	scores, err = lc.ZScores(wrongType, []string{"member"})
+	require.Error(t, err)
+	assert.Nil(t, scores)
+	assert.ErrorContains(t, err, "zscore "+wrongType)
+	assert.ErrorContains(t, err, "WRONGTYPE")
 }

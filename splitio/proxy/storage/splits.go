@@ -41,6 +41,7 @@ type ProxySplitStorageImpl struct {
 	redis         redisstate.FlagWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
 	restoreCount  int
+	restoreSkips  int
 }
 
 // CapServedTill caps the till served by incremental ChangesSince at cn, keeping the cap until LiftServedTillCap is called.
@@ -62,9 +63,9 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 	historic := optimized.NewHistoricSplitChanges(1000)
 
 	var initialCN int64 = -1
-	restoreCount := 0
+	restoreCount, restoreSkips := 0, 0
 	if restoreBackup {
-		initialCN, restoreCount = snapshotFromDisk(snapshot, historic, disk, logger)
+		initialCN, restoreCount, restoreSkips = snapshotFromDisk(snapshot, historic, disk, logger)
 	}
 	return &ProxySplitStorageImpl{
 		snapshot:      *snapshot,
@@ -74,6 +75,7 @@ func NewProxySplitStorage(db persistent.DBWrapper, logger logging.LoggerInterfac
 		logger:        logger,
 		oldestKnownCN: initialCN,
 		restoreCount:  restoreCount,
+		restoreSkips:  restoreSkips,
 	}
 }
 
@@ -83,6 +85,12 @@ const RestoreUnreadable = -1
 
 // RestoreCount returns active flags accepted during preload, or RestoreUnreadable when their collection was unreadable.
 func (p *ProxySplitStorageImpl) RestoreCount() int { return p.restoreCount }
+
+// RestoreStats returns the active flags accepted during preload and the undecodable records skipped by that pass.
+// Both are RestoreUnreadable when the collection could not be read at all.
+func (p *ProxySplitStorageImpl) RestoreStats() (count, skipped int) {
+	return p.restoreCount, p.restoreSkips
+}
 
 // WithRedisWriter sets the writer that mirrors flag changes to Redis (nil disables it) and returns the receiver. It is safe to call while updates are running, the writer may be attached after startup
 func (p *ProxySplitStorageImpl) WithRedisWriter(w redisstate.FlagWriter) *ProxySplitStorageImpl {
@@ -102,7 +110,7 @@ func (p *ProxySplitStorageImpl) ChangesSince(since int64, flagSets []string) (*d
 			return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 		}
 		all := p.snapshot.All()
-		return &dtos.SplitChangesDTO{Since: since, Till: cn, Splits: all}, nil
+		return &dtos.SplitChangesDTO{Since: since, Till: p.tillCap.apply("", cn, since), Splits: all}, nil
 	}
 
 	if p.sinceIsTooOld(since) {
@@ -302,15 +310,15 @@ func snapshotFromDisk(
 	historic optimized.HistoricChanges,
 	src *persistent.SplitChangesCollection,
 	logger logging.LoggerInterface,
-) (int64, int) {
-	all, err := src.FetchAll()
+) (int64, int, int) {
+	all, skipped, err := src.FetchAllWithStats()
 	if err != nil {
 		if err.Error() == persistent.ErrorBucketNotFound.Error() {
 			logger.Warning("Feature flags snapshot could not be loaded; proceeding without preloaded feature flags: ", err)
-			return -1, 0
+			return -1, 0, 0
 		}
 		logger.Error("error parsing feature flags from snapshot. No data will be available!: ", err)
-		return -1, RestoreUnreadable
+		return -1, RestoreUnreadable, RestoreUnreadable
 	}
 
 	var filtered []dtos.SplitDTO
@@ -331,7 +339,7 @@ func snapshotFromDisk(
 	// the snapshot served to SDKs holds only the active ones.
 	historic.Update(all, nil, cn)
 	src.SetChangeNumber(cn)
-	return cn, len(filtered)
+	return cn, len(filtered), skipped
 }
 
 func archivedDTOForView(view *optimized.FeatureView) dtos.SplitDTO {

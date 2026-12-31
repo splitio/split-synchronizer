@@ -49,6 +49,68 @@ docker run --rm --name split-synchronizer \
 
 Please refer to [our official docs](https://help.split.io/hc/en-us/articles/360019686092-Split-Synchronizer) to learn about all the functionality provided by Split Synchronizer and [this doc](https://help.split.io/hc/en-us/articles/4415960499213-Split-Proxy) for Split Proxy.
 
+## Split Proxy Redis state (operators)
+Redis state lets the proxy write its flags and segments to Redis and read them back at boot. It is off by default and
+set with `redis-state-enabled`. Flags, segments and their keys have no TTL.
+
+### Redis settings
+- Use `maxmemory-policy noeviction`, or no memory limit. A `volatile-*` policy is accepted, but evicted lease keys can
+  force a full resync. An `allkeys-*` policy is refused at boot: the proxy does not boot from Redis state.
+- If the proxy cannot read `maxmemory-policy`, it boots from Redis with a warning and cannot check eviction.
+- Use a single Redis primary or Sentinel. Cluster mode is refused at boot.
+- Proxies with the same namespace and API key share one writer chosen by a lease.
+- With TLS and Sentinel, the certificate name is `redis-tls-server-name` when set. Otherwise it is the host of the
+  first Sentinel address. The same name is used for Sentinel and the master.
+- Use AOF with `appendfsync always`, or restart the proxy after any Redis restart or failover. A flush or failover can
+  leave the writer cursors ahead of the data.
+
+### Namespace and fingerprint
+- Use one namespace per environment. The default namespace is a hash of the API key.
+- The fingerprint is a 32-bit hash of the API key, flag spec version and flag sets. Two environments can still
+  collide, so keep one namespace per environment.
+- List flag sets (`flag-sets-filter`) in the same order on every proxy that shares a namespace. A different order
+  changes the fingerprint, and the proxy then refuses the state.
+- Offline mode needs the fingerprint of the online writer in `redis-state-offline-fingerprint`. Treat it as sensitive.
+
+### Boot and restore
+- Until the restore finishes, every admin route except the health checks returns `503` with `proxy is starting`.
+- Snapshot export (`GET /snapshot`) returns `503` while any restore cap is active or a skipped segment has not been
+  recovered. The caps lift after the first successful sync. An undecodable segment keeps export at `503` even when no
+  flag or rule-based segment references it; sync does not repair an unreferenced record, so replace the snapshot. No
+  record is deleted to clear the refusal. If a record is repaired, export reopens without a restart.
+- Offline, an owed skipped segment keeps export at `503` for the rest of the run because there is no cloud sync to
+  repair it.
+- Flags and rule-based segments above the committed cursor are restored, and their till is capped at the committed
+  cursor. Online, the cap lifts at the first sync. Offline there is no sync, so the cap stays.
+- Segments above the committed cursor are skipped by the boot read. Online, the first sync fetches them again.
+  Offline, a skipped segment stays unavailable because there is no cloud to fetch it.
+- An offline snapshot file with an undecodable flag, rule-based segment or segment record is refused. So is one whose
+  flag, rule-based segment or segment collection cannot be read at all. Online refuses the same, except undecodable
+  segment records, which the first sync can recover.
+- After a warm restore from Redis, flags that use large segments return the default treatment until the large-segment
+  sync fetches those segments. Large segments are empty until the first cloud sync.
+- The boot read is bounded to 5 minutes. The bound covers Redis reads only, not local writes.
+- Do not point two proxies at the same persistent storage file (`persistent-storage-fn`).
+
+### Sizing
+- The response cache holds up to 1,000,000 entries. Size memory as entries times the real response size, and include
+  the bodies of requests still in flight.
+- Set `GOMEMLIMIT` to about 0.85 of the container memory limit. The boot read holds flags, rule-based segments and up to
+  parallelism plus one segment payloads in memory.
+
+### Reset Redis state
+Use this only when the namespace must be emptied, for example when `segrm` or `segat` keys keep growing. The reset
+deletes every state key of the namespace except the meta hash, so all flags and segments in it are removed. A proxy
+that boots before the next sync finishes gets no data from Redis state. Do not delete keys by hand.
+
+1. Stop every proxy that uses the namespace.
+2. Start one proxy with the same API key, flag spec version, flag sets and namespace, with `redis-state-enabled` and
+   `force-fresh-startup` set. It resets the namespace when it becomes the writer.
+3. Wait until the proxy is ready and the first sync has finished.
+4. Stop that proxy and start it again without `force-fresh-startup`. Then start the other proxies.
+
+`force-fresh-startup` is not valid in offline mode with Redis state.
+
 ## Submitting issues
 The Split team monitors all issues submitted to this [issue tracker](https://github.com/splitio/split-synchronizer/issues). We encourage you to use this issue tracker to submit any bug reports, feedback, and feature enhancements. We'll do our best to respond in a timely manner.
 

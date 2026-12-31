@@ -784,3 +784,24 @@ func TestReadinessRouteWithATypedNilHealthAnswers503(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 	assert.JSONEq(t, `{"ready":false}`, response.Body.String())
 }
+
+type failingHealthWriter struct{ *httptest.ResponseRecorder }
+
+func (failingHealthWriter) Write([]byte) (int, error) { return 0, errors.New("client went away") }
+
+func TestBootHealthEncodeErrorsLogged(t *testing.T) {
+	cfg := bootTestConfig("")
+	cfg.Admin.Host = "127.0.0.1"
+	cfg.Admin.Port = freeTCPPort(t)
+	logger := &bootTestLogger{}
+	admin, err := startBootAdmin(cfg, logger)
+	require.NoError(t, err)
+	t.Cleanup(admin.stop)
+	handler := admin.handler.Load().(bootHandler).Handler
+
+	paths := []string{"/health/application", "/health/liveness", "/health/readiness", "/health/dependencies"}
+	for _, path := range paths {
+		handler.ServeHTTP(failingHealthWriter{httptest.NewRecorder()}, httptest.NewRequest(http.MethodGet, path, nil))
+	}
+	assert.Equal(t, len(paths), logger.countContaining("warning", "health response was not written"))
+}

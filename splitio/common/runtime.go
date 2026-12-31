@@ -86,7 +86,7 @@ func (r *RuntimeImpl) SetShutdownHook(hook func()) {
 	started := r.shutdownStarted
 	r.shutdownHookMtx.Unlock()
 	if started && hook != nil {
-		// Run outside the lock so a blocking hook cannot stall Shutdown or SetShutdownHook.
+		// Run outside the lock. The once still makes a later Shutdown or SetShutdownHook wait while a blocking hook runs.
 		r.shutdownTransition.Do(hook)
 	}
 }

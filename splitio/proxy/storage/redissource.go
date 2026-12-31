@@ -57,6 +57,7 @@ func noRuleBasedSegmentsCursor(cn int64) int64 {
 // Segments visits one segment at a time. The change number is read before the keys, so a concurrent update can leave
 // the cursor behind the data. The writer commits its cursor after the last chunk; boot treats entries above that cursor
 // as torn and retries, then skips the segment instead of accepting cursor-behind-data as universally safe.
+// Segments takes no context, so a Fetch or decode in progress is not interrupted by Stop or Abort.
 func (s *RedisStateSource) Segments(visit func(redisstate.SegmentState) error) error {
 	impl, ok := s.segments.db.(*persistent.SegmentChangesCollectionImpl)
 	if !ok {

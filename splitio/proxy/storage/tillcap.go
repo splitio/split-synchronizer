@@ -28,6 +28,13 @@ func (t *tillCaps) lift() {
 	t.mtx.Unlock()
 }
 
+// liftKey removes the ceiling for key and keeps the others.
+func (t *tillCaps) liftKey(key string) {
+	t.mtx.Lock()
+	delete(t.caps, key)
+	t.mtx.Unlock()
+}
+
 // active reports whether any ceiling is installed.
 func (t *tillCaps) active() bool {
 	t.mtx.RLock()

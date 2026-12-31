@@ -26,3 +26,8 @@ func (s *SegmentChangesCollectionMock) ChangeNumber(segment string) int64 {
 func (s *SegmentChangesCollectionMock) SetChangeNumber(segment string, cn int64) {
 	s.Called(segment, cn)
 }
+
+func (s *SegmentChangesCollectionMock) FetchAllWithStats() ([]persistent.SegmentChangesItem, int, error) {
+	args := s.Called()
+	return args.Get(0).([]persistent.SegmentChangesItem), args.Int(1), args.Error(2)
+}

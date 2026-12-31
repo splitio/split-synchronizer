@@ -189,7 +189,7 @@ func wtResetFixture(t *testing.T, c *wtClient) (*wtEnv, []string) {
 	t.Helper()
 	opts := wtOptions()
 	e := &wtEnv{t: t, opts: opts, client: c, clock: newWtClock(), log: &wtLogger{}}
-	w, err := NewWriter(c, wtKeys(t), wtFingerprint, opts, e.log)
+	w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	e.w = w
 	c.meta = map[string]string{"flags.till": "1", "rbs.till": "1", "seg.s1.till": "1", "seg.s2.till": "-1"}
@@ -521,7 +521,7 @@ func wtKeys(t *testing.T) Keys {
 func newWtEnv(t *testing.T, opts Options) *wtEnv {
 	t.Helper()
 	e := &wtEnv{t: t, opts: opts, client: &wtClient{}, clock: newWtClock(), log: &wtLogger{}}
-	w, err := NewWriter(e.client, wtKeys(t), wtFingerprint, opts, e.log)
+	w, err := NewWriter(withScores(e.client), wtKeys(t), wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	w.now = e.clock.Now
 	w.wait = func(d time.Duration) bool {
@@ -732,30 +732,30 @@ func TestWriterRejectsInvalidOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o := wtOptions()
 			mutate(&o)
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			assert.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
-	_, err := NewWriter(&wtClient{}, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	assert.NoError(t, err)
 }
 
 func TestWriterOptionsCarryOwnerAndToken(t *testing.T) {
 	keys := wtKeys(t)
 	o := DefaultOptions()
-	_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "empty owner")
 
 	o.Owner = testOwner
-	_, err = NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err = NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "zero token")
 
 	o.Token = MaxToken + 1
-	_, err = NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err = NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "token above max")
 
 	o.Token = testToken
-	_, err = NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+	_, err = NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 	assert.NoError(t, err)
 }
 
@@ -769,7 +769,7 @@ func TestWriterDefaultOptions(t *testing.T) {
 	assert.Equal(t, 500, o.PurgeBatch)
 	assert.Equal(t, int64(10000), o.StopTimeoutMs)
 
-	_, err := NewWriter(&wtClient{}, keys, wtFingerprint, Options{}, &wtLogger{})
+	_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, Options{}, &wtLogger{})
 	assert.ErrorIs(t, err, ErrInvalidOptions, "zero Options must be rejected")
 
 	bounds := map[string]func(o *Options){
@@ -781,7 +781,7 @@ func TestWriterDefaultOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o := wtOptions()
 			set(&o)
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			assert.NoError(t, err)
 		})
 	}
@@ -801,7 +801,7 @@ func TestWriterDefaultOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o := wtOptions()
 			mutate(&o)
-			_, err := NewWriter(&wtClient{}, keys, wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), keys, wtFingerprint, o, &wtLogger{})
 			assert.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
@@ -1024,7 +1024,7 @@ func TestWriterCrashBetweenDataAndCursor(t *testing.T) {
 		assert.Equal(t, int64(-1), wtFlagCursor(c.args), "no call before the stop carries the real cursor")
 	}
 
-	w2, err := NewWriter(e.client, e.w.keys, wtFingerprint, opts, e.log)
+	w2, err := NewWriter(withScores(e.client), e.w.keys, wtFingerprint, opts, e.log)
 	require.NoError(t, err)
 	w2.now = e.clock.Now
 	w2.wait = func(time.Duration) bool { return !w2.stopped() }
@@ -3185,7 +3185,7 @@ func TestMirrorOnlyRestartAcceptedGap(t *testing.T) {
 	wtWaitUntil(t, "the refused flag write", func() bool { return e.client.count() == 2 && e.w.Status().PendingChanges == 0 })
 	e.stop()
 
-	restarted, err := NewWriter(e.client, wtKeys(t), wtFingerprint, wtOptions(), e.log)
+	restarted, err := NewWriter(withScores(e.client), wtKeys(t), wtFingerprint, wtOptions(), e.log)
 	require.NoError(t, err)
 	t.Cleanup(restarted.Stop)
 	if err := restarted.Start(nil); err != nil {
@@ -3203,7 +3203,7 @@ func TestPurgeLoopHonorsStop(t *testing.T) {
 	c := &wtClient{meta: map[string]string{}}
 	opts := wtOptions()
 	opts.PurgeBatch = 2
-	w, err := NewWriter(c, wtKeys(t), wtFingerprint, opts, &wtLogger{})
+	w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, opts, &wtLogger{})
 	require.NoError(t, err)
 	c.purgeFail = func(n int, call wtCall) error {
 		if call.script != PurgeScript {
@@ -4028,7 +4028,7 @@ func TestStartProbeFailsOnScriptErrorWithMinimumVersion(t *testing.T) {
 		}}
 		opts := wtOptions()
 		log := &wtLogger{}
-		w, err := NewWriter(c, wtKeys(t), wtFingerprint, opts, log)
+		w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, opts, log)
 		require.NoError(t, err)
 
 		startErr := w.Start(nil)
@@ -4057,7 +4057,7 @@ func TestStartProbeFailsOnScriptErrorWithMinimumVersion(t *testing.T) {
 			return &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 		}}
 		e := &wtEnv{t: t, opts: wtOptions(), client: c, clock: newWtClock(), log: &wtLogger{}}
-		w, err := NewWriter(c, wtKeys(t), wtFingerprint, e.opts, e.log)
+		w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, e.opts, e.log)
 		require.NoError(t, err)
 		e.w = w
 
@@ -4076,7 +4076,7 @@ func TestStartProbeAuthErrorKeepsOwnMessage(t *testing.T) {
 	} {
 		t.Run(msg, func(t *testing.T) {
 			c := &wtClient{probeFail: func() error { return redisReply(msg) }}
-			w, err := NewWriter(c, wtKeys(t), wtFingerprint, wtOptions(), &wtLogger{})
+			w, err := NewWriter(withScores(c), wtKeys(t), wtFingerprint, wtOptions(), &wtLogger{})
 			require.NoError(t, err)
 
 			startErr := w.Start(nil)
@@ -4095,12 +4095,12 @@ func TestNewWriterRejectsPrefixMismatch(t *testing.T) {
 	c := &wtClient{}
 	keys, err := NewKeys("other", "test-api-key", "")
 	require.NoError(t, err)
-	_, err = NewWriter(c, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	_, err = NewWriter(withScores(c), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	require.ErrorIs(t, err, ErrInvalidOptions)
 
 	keys, err = NewKeys("", "test-api-key", "")
 	require.NoError(t, err)
-	w, err := NewWriter(c, keys, wtFingerprint, wtOptions(), &wtLogger{})
+	w, err := NewWriter(withScores(c), keys, wtFingerprint, wtOptions(), &wtLogger{})
 	require.NoError(t, err)
 	w.Stop()
 }
@@ -4120,7 +4120,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 			opts.StopTimeoutMs = 200
 			cut := &cutClient{PrefixedRedisClient: e.client}
 			log := &wtLogger{}
-			w, err := NewWriter(cut, e.keys, wtFingerprint, opts, log)
+			w, err := NewWriter(withScores(cut), e.keys, wtFingerprint, opts, log)
 			require.NoError(t, err)
 			t.Cleanup(w.Stop)
 			src := newSegDoneSource(&wtSource{flags: wtFlags("f1"), flagsCn: 1})
@@ -4150,7 +4150,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 			assert.NotContains(t, d[e.keys.Meta()].Fields, e.keys.SegmentCursorField("s"), "the dropped segment change has no cursor")
 
 			if tc.src {
-				restart, err := NewWriter(&cutClient{PrefixedRedisClient: e.client}, e.keys, wtFingerprint, opts, &wtLogger{})
+				restart, err := NewWriter(withScores(&cutClient{PrefixedRedisClient: e.client}), e.keys, wtFingerprint, opts, &wtLogger{})
 				require.NoError(t, err)
 				t.Cleanup(restart.Stop)
 				src2 := newSegDoneSource(&wtSource{flags: wtFlags("f1", "f2"), flagsCn: 2, segs: []SegmentState{
@@ -4169,7 +4169,7 @@ func TestQueueLossOnStopLogsAndReportsPending(t *testing.T) {
 				return
 			}
 
-			restart, err := NewWriter(&cutClient{PrefixedRedisClient: e.client}, e.keys, wtFingerprint, opts, &wtLogger{})
+			restart, err := NewWriter(withScores(&cutClient{PrefixedRedisClient: e.client}), e.keys, wtFingerprint, opts, &wtLogger{})
 			require.NoError(t, err)
 			t.Cleanup(restart.Stop)
 			if err := restart.Start(nil); err != nil {
@@ -4608,6 +4608,41 @@ func TestPurgeInvalidRepairRechecksOrphanBeforeClearingHealth(t *testing.T) {
 	}
 	assert.Equal(t, 2, purges(), "the repair must recheck the orphan instead of waiting an hour")
 	assert.False(t, w.Status().Healthy, "the still-invalid orphan must keep the writer unhealthy")
+}
+
+func TestPurgeInvalidRepairKeepsInvalidSegmentNameDegraded(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var passes atomic.Int64
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() { passes.Add(1) }}
+	e.client.purgeFail = func(int, wtCall) error {
+		return fmt.Errorf("ERR user_script:12: %s member=%q", PurgeInvalidMarker, "broken")
+	}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the initial purge-invalid refusal", func() bool {
+		return passes.Load() == 1 && len(e.client.purgeEvals()) == 1 && !e.w.Status().Healthy
+	})
+
+	src.segs = []SegmentState{{Name: "bad*name", Active: wtKeyMap(wtKeysOf(2, "k"), 1), ChangeNumber: 1}}
+	e.client.purgeFail = nil
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the repair resync and successful purge recheck", func() bool {
+		return passes.Load() == 2 && len(e.client.purgeEvals()) >= 3
+	})
+	e.settleTicks(tick)
+	assert.False(t, e.w.Status().Healthy, "an invalid segment name seen by the repair keeps health degraded")
+	e.w.mtx.Lock()
+	assert.Equal(t, invalidSegmentNameReason, e.w.degradedReason)
+	e.w.mtx.Unlock()
+
+	src.segs = []SegmentState{{Name: "valid", Active: wtKeyMap(wtKeysOf(2, "v"), 2), ChangeNumber: 2}}
+	e.w.RequestResync()
+	wtWaitUntil(t, "the clean resync after the source is fixed", func() bool {
+		return passes.Load() == 3 && e.w.Status().Healthy
+	})
 }
 
 func TestPurgeInvalidStatusIgnoresHostileMemberText(t *testing.T) {
@@ -5317,7 +5352,7 @@ func ftWriter(t *testing.T, srv *ftServer, prefix string, opts Options, log *wtL
 	keys, err := NewKeys(client.Prefix(), "ft-key", "")
 	require.NoError(t, err)
 	ftSeedLease(t, srv, keys)
-	w, err := NewWriter(client, keys, wtFingerprint, opts, log)
+	w, err := NewWriter(withScores(client), keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	return w, keys, cfg
@@ -5462,7 +5497,7 @@ func TestWriterAclRefusalIsPermanentAndBounded(t *testing.T) {
 		require.NoError(t, err)
 		keys, err := NewKeys(client.Prefix(), "ft-key", "")
 		require.NoError(t, err)
-		w, err := NewWriter(client, keys, wtFingerprint, ftOpts(), log)
+		w, err := NewWriter(withScores(client), keys, wtFingerprint, ftOpts(), log)
 		require.NoError(t, err)
 		t.Cleanup(w.Stop)
 		before := srv.evalCalls(t)
@@ -5489,7 +5524,7 @@ func TestWriterAclRefusalIsPermanentAndBounded(t *testing.T) {
 		keys, err := NewKeys(client.Prefix(), "ft-key", "")
 		require.NoError(t, err)
 		ftSeedLease(t, srv, keys)
-		w, err := NewWriter(client, keys, wtFingerprint, ftOpts(), log)
+		w, err := NewWriter(withScores(client), keys, wtFingerprint, ftOpts(), log)
 		require.NoError(t, err)
 		t.Cleanup(w.Stop)
 		err = w.Start(nil)
@@ -5611,7 +5646,7 @@ func TestNewWriterRequiresOwnerAndToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			o := wtOptions()
 			tc.mut(&o)
-			_, err := NewWriter(&wtClient{}, wtKeys(t), wtFingerprint, o, &wtLogger{})
+			_, err := NewWriter(withScores(&wtClient{}), wtKeys(t), wtFingerprint, o, &wtLogger{})
 			require.ErrorIs(t, err, ErrInvalidOptions)
 		})
 	}
@@ -5708,7 +5743,7 @@ func TestResetStopsWithErrFencedWhenLeaseMoves(t *testing.T) {
 	require.NoError(t, err)
 
 	mover := &ftFenceMover{Client: client, admin: srv.admin, lease: keys.Lease()}
-	w, err := NewWriter(mover, keys, wtFingerprint, ftOpts(), log)
+	w, err := NewWriter(withScores(mover), keys, wtFingerprint, ftOpts(), log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
@@ -5791,7 +5826,7 @@ func TestFencedWriteIsNotRetried(t *testing.T) {
 	counter := &ftEvalCounter{Client: client}
 	opts := ftOpts()
 	opts.Token = testToken + 1
-	w, err := NewWriter(counter, keys, wtFingerprint, opts, log)
+	w, err := NewWriter(withScores(counter), keys, wtFingerprint, opts, log)
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	require.NoError(t, w.Start(nil))
@@ -6057,7 +6092,7 @@ func TestMaxmemoryPolicyProbe(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			log := &wtLogger{}
-			w, err := NewWriter(tc.client(), wtKeys(t), wtFingerprint, wtOptions(), log)
+			w, err := NewWriter(withScores(tc.client()), wtKeys(t), wtFingerprint, wtOptions(), log)
 			require.NoError(t, err)
 			assert.Equal(t, "not-probed", w.Status().MaxmemoryPolicyState)
 			require.NoError(t, w.Start(nil))
@@ -6179,7 +6214,7 @@ func TestWriterPurgeInvalidIsPermanent(t *testing.T) {
 				opts := wtOptions()
 				opts.Retention = time.Millisecond
 				rec := &recordingClient{PrefixedRedisClient: e.client}
-				w, err := NewWriter(rec, e.keys, testFp, opts, &wtLogger{})
+				w, err := NewWriter(withScores(rec), e.keys, testFp, opts, &wtLogger{})
 				require.NoError(t, err)
 				newest := e.dump()[k[3]].Scores[member]
 				wtWaitUntil(t, "the Redis clock to pass the retention of the tombstones", func() bool {
@@ -6222,4 +6257,99 @@ func TestWriterPurgeInvalidIsPermanent(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestWriterStartsUnhealthyUntilInitialCleanResync(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	assert.True(t, e.w.Status().Healthy, "a writer without a Source has no initial sync")
+	e.stop()
+
+	e = newWtEnv(t, wtOptions())
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 1, onFlags: func() {
+		once.Do(func() {
+			close(reading)
+			<-release
+		})
+	}}
+	require.NoError(t, e.w.Start(src))
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the initial resync did not start")
+	}
+	st := e.w.Status()
+	assert.False(t, st.Healthy, "a Source-backed writer is unhealthy before its first clean resync")
+	assert.Equal(t, "initial sync", st.LastError)
+	close(release)
+	wtWaitUntil(t, "the first clean resync clears the initial sync", func() bool {
+		st := e.w.Status()
+		return st.Healthy && st.PendingChanges == 0
+	})
+	assert.Empty(t, e.w.Status().LastError)
+}
+
+// TestWriterDropsEmptyFlagAndRBSNames keeps entities with an empty name out of Redis, both from a live change and from
+// a resync, and still writes the entities that have a name.
+func TestWriterDropsEmptyFlagAndRBSNames(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.w.PutFlags([]dtos.SplitDTO{wtFlag("", 5, statusActive), wtFlag("live", 5, statusActive)}, nil, 5)
+	e.w.PutRuleBasedSegments([]dtos.RuleBasedSegmentDTO{{Name: "", ChangeNumber: 5, Status: statusActive}}, nil, 5)
+	require.NoError(t, e.w.Start(nil))
+	wtWaitUntil(t, "live writes", func() bool { return e.client.count() == 2 && e.w.Status().PendingChanges == 0 })
+	assert.False(t, e.w.Status().Healthy, "a held cursor is not healthy")
+	e.stop()
+
+	names := map[string]bool{}
+	for _, c := range e.client.evals() {
+		assert.Equal(t, noCursor, wtFlagCursor(c.args), "a dropped live name must hold the cursor")
+		for _, en := range wtEntities(c.args) {
+			names[en.name] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"live": true}, names, "live changes with an empty name are dropped")
+	assert.Contains(t, e.log.errorText(), "empty name", "the dropped live names are logged")
+
+	r := newWtEnv(t, wtOptions())
+	src := &wtSource{
+		flags:   []dtos.SplitDTO{wtFlag("", 3, statusActive), wtFlag("resynced", 3, statusActive)},
+		flagsCn: 3,
+		rbs:     []dtos.RuleBasedSegmentDTO{{Name: "", ChangeNumber: 3, Status: statusActive}},
+		rbsCn:   3,
+	}
+	require.NoError(t, r.w.resync(src))
+	r.stop()
+
+	resynced := map[string]bool{}
+	assert.True(t, r.w.skipsSeen, "a dropped resync name makes the pass not clean")
+	for _, c := range r.client.evals() {
+		assert.Equal(t, noCursor, wtFlagCursor(c.args), "a dropped resync name must hold the cursor")
+		for _, en := range wtEntities(c.args) {
+			resynced[en.name] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"resynced": true}, resynced, "resync drops entities with an empty name")
+	assert.Contains(t, r.log.errorText(), "empty name", "the dropped resync names are logged")
+}
+
+// a dropped live entity holds the group cursor, so it degrades the writer and schedules the resync that repairs it.
+func TestWriterDroppedLiveEntityResyncsAndRecovers(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	src := &wtSource{flags: wtFlags("live"), flagsCn: 3}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the startup resync", func() bool { return e.w.Status().Healthy })
+
+	e.w.PutFlags([]dtos.SplitDTO{wtFlag("", 5, statusActive), wtFlag("live", 5, statusActive)}, nil, 5)
+	wtWaitUntil(t, "the recovery resync", func() bool {
+		s := e.w.Status()
+		return s.Resyncs == 1 && s.Healthy && s.PendingChanges == 0
+	})
+
+	e.w.PutFlags([]dtos.SplitDTO{wtFlag("live", 9, statusActive)}, nil, 9)
+	wtWaitUntil(t, "the later batch to advance the cursor", func() bool {
+		calls := e.client.evals()
+		return len(calls) > 0 && wtFlagCursor(calls[len(calls)-1].args) == 9
+	})
 }

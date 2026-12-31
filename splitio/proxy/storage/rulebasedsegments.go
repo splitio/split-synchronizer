@@ -31,10 +31,10 @@ type ProxyRuleBasedSegmentsStorageImpl struct {
 	oldestKnownCN int64
 	mtx           sync.Mutex
 	historic      optimized.HistoricChangesRB
-	pushedActive  map[string]dtos.RuleBasedSegmentDTO // ACTIVE segments the updater delivered in toRemove, see Update
-	redis         redisstate.RuleBasedSegmentWriter   // nil when the Redis state is disabled
+	redis         redisstate.RuleBasedSegmentWriter // nil when the Redis state is disabled
 	tillCap       tillCaps
 	restoreCount  int
+	restoreSkips  int
 }
 
 // CapServedTill caps the till served by incremental ChangesSince at cn, keeping the cap until LiftServedTillCap is called.
@@ -63,9 +63,9 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 	historic := optimized.NewHistoricRBChanges(1000)
 
 	var initialCN int64 = -1
-	restoreCount := 0
+	restoreCount, restoreSkips := 0, 0
 	if restoreBackup {
-		initialCN, restoreCount = snapshotFromDiskRB(snapshot, historic, disk, logger)
+		initialCN, restoreCount, restoreSkips = snapshotFromDiskRB(snapshot, historic, disk, logger)
 	}
 	return &ProxyRuleBasedSegmentsStorageImpl{
 		snapshot:      *snapshot,
@@ -74,11 +74,18 @@ func NewProxyRuleBasedSegmentsStorage(db persistent.DBWrapper, logger logging.Lo
 		logger:        logger,
 		oldestKnownCN: initialCN,
 		restoreCount:  restoreCount,
+		restoreSkips:  restoreSkips,
 	}
 }
 
 // RestoreCount returns active rule-based segments accepted during preload, or RestoreUnreadable when unreadable.
 func (p *ProxyRuleBasedSegmentsStorageImpl) RestoreCount() int { return p.restoreCount }
+
+// RestoreStats returns the active rule-based segments accepted during preload and the undecodable records skipped by
+// that pass. Both are RestoreUnreadable when the collection could not be read at all.
+func (p *ProxyRuleBasedSegmentsStorageImpl) RestoreStats() (count, skipped int) {
+	return p.restoreCount, p.restoreSkips
+}
 
 func (p *ProxyRuleBasedSegmentsStorageImpl) sinceIsTooOld(since int64) bool {
 	if since == -1 {
@@ -95,15 +102,15 @@ func snapshotFromDiskRB(
 	historic optimized.HistoricChangesRB,
 	src *persistent.RBChangesCollection,
 	logger logging.LoggerInterface,
-) (int64, int) {
-	all, err := src.FetchAll()
+) (int64, int, int) {
+	all, skipped, err := src.FetchAllWithStats()
 	if err != nil {
 		if err.Error() == "Bucket not found" {
 			logger.Warning("Rule-based segments snapshot could not be loaded; proceeding with an empty cache: ", err)
-			return -1, 0
+			return -1, 0, 0
 		}
 		logger.Error("error parsing rule-based segments from snapshot. No data will be available!: ", err)
-		return -1, RestoreUnreadable
+		return -1, RestoreUnreadable, RestoreUnreadable
 	}
 
 	var filtered []dtos.RuleBasedSegmentDTO
@@ -124,7 +131,7 @@ func snapshotFromDiskRB(
 	// the snapshot served to SDKs holds only the active ones.
 	historic.Update(all, nil, cn)
 	src.SetChangeNumber(cn)
-	return cn, len(filtered)
+	return cn, len(filtered), skipped
 }
 
 func archivedRBDTOForView(view *optimized.RBView) dtos.RuleBasedSegmentDTO {
@@ -144,7 +151,7 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) ChangesSince(since int64) (*dtos.Rul
 			return nil, fmt.Errorf("error fetching changeNumber from snapshot: %w", err)
 		}
 		all := p.snapshot.All()
-		return &dtos.RuleBasedSegmentsDTO{Since: since, Till: cn, RuleBasedSegments: all}, nil
+		return &dtos.RuleBasedSegmentsDTO{Since: since, Till: p.tillCap.apply("", cn, since), RuleBasedSegments: all}, nil
 	}
 
 	if p.sinceIsTooOld(since) {
@@ -227,7 +234,6 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) SetChangeNumber(cn int64) error {
 
 // Update
 func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegmentDTO, toRemove []dtos.RuleBasedSegmentDTO, changeNumber int64) error {
-	// TODO Add the other logic
 	// A change number below the stored one is ignored, see ProxySplitStorageImpl.Update
 	if current, err := p.snapshot.ChangeNumber(); err == nil && changeNumber < current {
 		p.logger.Debug(fmt.Sprintf("ignoring rule-based segment update with change number %d, the stored change number is %d", changeNumber, current))
@@ -235,6 +241,8 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	}
 	p.setStartingPoint(changeNumber) // will be executed only the first time this method is called
 
+	// The streaming path may hand ACTIVE segments in toRemove, so the lists are rebuilt by status
+	toAdd, toRemove = splitByStatus(toAdd, toRemove)
 	if len(toAdd) == 0 && len(toRemove) == 0 {
 		return nil
 	}
@@ -242,7 +250,6 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	p.mtx.Lock()
 	p.snapshot.Update(toAdd, toRemove, changeNumber)
 	p.historic.Update(toAdd, toRemove, changeNumber)
-	p.trackPushedActive(toAdd, toRemove)
 	errDB := p.db.UpdateWithError(toAdd, toRemove, changeNumber)
 	redis := p.redis
 	p.mtx.Unlock()
@@ -265,28 +272,23 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) Update(toAdd []dtos.RuleBasedSegment
 	return nil
 }
 
-// trackPushedActive keeps the ACTIVE segments that arrive in toRemove. go-split-commons assigns the streaming result as
-// (toRemove, toAdd), so a pushed ACTIVE segment is deleted from the snapshot while historic and Bolt keep it active.
-// A name is forgotten on its next update. The caller holds p.mtx.
-func (p *ProxyRuleBasedSegmentsStorageImpl) trackPushedActive(toAdd, toRemove []dtos.RuleBasedSegmentDTO) {
-	for idx := range toAdd {
-		delete(p.pushedActive, toAdd[idx].Name)
-	}
-	for idx := range toRemove {
-		delete(p.pushedActive, toRemove[idx].Name)
-	}
-	for idx := range toRemove {
-		if toRemove[idx].Status == constants.SplitStatusActive {
-			if p.pushedActive == nil {
-				p.pushedActive = make(map[string]dtos.RuleBasedSegmentDTO)
+// splitByStatus returns the ACTIVE segments of both lists as toAdd and every other status as toRemove
+func splitByStatus(toAdd, toRemove []dtos.RuleBasedSegmentDTO) ([]dtos.RuleBasedSegmentDTO, []dtos.RuleBasedSegmentDTO) {
+	var active, others []dtos.RuleBasedSegmentDTO
+	for _, list := range [][]dtos.RuleBasedSegmentDTO{toAdd, toRemove} {
+		for idx := range list {
+			if list[idx].Status == constants.SplitStatusActive {
+				active = append(active, list[idx])
+			} else {
+				others = append(others, list[idx])
 			}
-			p.pushedActive[toRemove[idx].Name] = toRemove[idx]
 		}
 	}
+	return active, others
 }
 
 // completeSnapshot returns every rule-based segment the proxy knows, archived included, with a cursor that is never ahead
-// of the data, see ProxySplitStorageImpl.completeSnapshot. Segments pushed ACTIVE in the remove list are listed active.
+// of the data, see ProxySplitStorageImpl.completeSnapshot.
 // An empty store reports the -1 none cursor. No Bolt I/O happens here.
 func (p *ProxyRuleBasedSegmentsStorageImpl) completeSnapshot() ([]dtos.RuleBasedSegmentDTO, int64) {
 	p.mtx.Lock()
@@ -297,19 +299,12 @@ func (p *ProxyRuleBasedSegmentsStorageImpl) completeSnapshot() ([]dtos.RuleBased
 		cn = -1
 	}
 	active := p.snapshot.All()
-	known := make(map[string]struct{}, len(active)+len(p.pushedActive))
+	known := make(map[string]struct{}, len(active))
 	for idx := range active {
 		known[active[idx].Name] = struct{}{}
 	}
-	all := make([]dtos.RuleBasedSegmentDTO, 0, len(active)+len(p.pushedActive))
+	all := make([]dtos.RuleBasedSegmentDTO, 0, len(active))
 	all = append(all, active...)
-	for name, dto := range p.pushedActive {
-		if _, ok := known[name]; ok {
-			continue
-		}
-		known[name] = struct{}{}
-		all = append(all, dto)
-	}
 	views := p.historic.GetUpdatedSince(math.MinInt64)
 	for idx := range views {
 		if _, ok := known[views[idx].Name]; ok {

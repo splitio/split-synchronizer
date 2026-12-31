@@ -211,7 +211,7 @@ func TestWriterLostWriteSchedulesResync(t *testing.T) {
 
 	st := e.w.Status()
 	assert.False(t, st.Healthy)
-	assert.Equal(t, "unknown", st.ErrorClass)
+	assert.Equal(t, "lost-write", st.ErrorClass)
 	assert.Contains(t, st.LastError, lostWriteTestMarker)
 	assert.Equal(t, int64(1), st.DroppedChanges)
 	assert.Equal(t, 3, e.client.count(), "a lost write is not retried")
@@ -504,7 +504,7 @@ func TestLowerLiveWritePreservesEntityRollbackDetection(t *testing.T) {
 		for _, sourceCn := range []int64{50, 0} {
 			t.Run(kind+"/"+strconv.FormatInt(sourceCn, 10), func(t *testing.T) {
 				e := newScriptEnv(t)
-				w, err := NewWriter(e.client, e.keys, testFp, wtOptions(), &wtLogger{})
+				w, err := NewWriter(withScores(e.client), e.keys, testFp, wtOptions(), &wtLogger{})
 				require.NoError(t, err)
 				write := func(name string, cn int64) error {
 					return lostWriteEntityWrite(w, e.keys, kind, []entity{{name: name, cn: cn, json: `{}`}}, cn)
@@ -553,7 +553,7 @@ func TestLowerLiveWritePreservesEntityRollbackDetection(t *testing.T) {
 
 func TestLowerLiveWritePreservesSegmentRollbackDetection(t *testing.T) {
 	e := newScriptEnv(t)
-	w, err := NewWriter(e.client, e.keys, testFp, wtOptions(), &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, wtOptions(), &wtLogger{})
 	require.NoError(t, err)
 	_, err = w.writeSegment("s", []segmentKey{{key: "a", cn: 100}}, nil, 100, false)
 	require.NoError(t, err)
@@ -629,7 +629,7 @@ func lostWriteRestore(t *testing.T, e *scriptEnv, snapshot map[string]dumped) {
 func TestRollbackWithLeaseIsRepaired(t *testing.T) {
 	e := newScriptEnv(t)
 	opts := wtOptions()
-	w, err := NewWriter(e.client, e.keys, testFp, opts, &wtLogger{})
+	w, err := NewWriter(withScores(e.client), e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 	src := &wtSource{}
@@ -703,7 +703,7 @@ func TestMalformedCursorWithLeaseIsRefusedAndRepaired(t *testing.T) {
 		t.Run(tc.kind+"/"+tc.stored, func(t *testing.T) {
 			e := newScriptEnv(t)
 			log := &wtLogger{}
-			w, err := NewWriter(e.client, e.keys, testFp, wtOptions(), log)
+			w, err := NewWriter(withScores(e.client), e.keys, testFp, wtOptions(), log)
 			require.NoError(t, err)
 			t.Cleanup(w.Stop)
 			src := &wtSource{}
@@ -803,4 +803,13 @@ func TestMalformedCursorWithLeaseIsRefusedAndRepaired(t *testing.T) {
 			assert.Equal(t, 2, src.flagsCalls, "exactly one additional repair pass runs")
 		})
 	}
+}
+
+func TestLostWriteStatusClassAndAdminText(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.w.recordLostWrite("flag write", lostWriteTestError())
+	st := e.w.Status()
+	assert.Equal(t, "lost-write", st.ErrorClass, "a lost acknowledged write has its own stable class")
+	assert.Contains(t, st.LastError, lostWriteTestMarker)
+	assert.Contains(t, e.log.warnText(), "lost an acknowledged cursor")
 }

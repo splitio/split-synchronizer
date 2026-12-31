@@ -68,30 +68,42 @@ func (c *RBChangesCollection) UpdateWithError(
 		process(&rb)
 	}
 
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	keyed := make([]KeyedItem, 0, items.Len())
+	for idx := range items.items {
+		keyed = append(keyed, KeyedItem{Key: []byte(items.items[idx].Name), Item: items.items[idx]})
+	}
+
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	for idx := range items.items {
-		if err := c.collection.SaveAs([]byte(items.items[idx].Name), items.items[idx]); err != nil {
-			errs = append(errs, fmt.Errorf("saving rule-based segment %q: %w", items.items[idx].Name, err))
-		}
+	// One transaction for the whole batch. The cursor only advances after it commits, so it never gets ahead of the stored data
+	if err := c.collection.SaveAllAs(keyed); err != nil {
+		return fmt.Errorf("saving rule-based segments: %w", err)
 	}
-	// The cursor only advances when every item was stored, so it never gets ahead of the stored data
-	if len(errs) == 0 {
-		c.changeNumber = cn
-	}
-	return errors.Join(errs...)
+	c.changeNumber = cn
+	return nil
 }
 
 // FetchAll return a ChangesItem
 func (c *RBChangesCollection) FetchAll() ([]dtos.RuleBasedSegmentDTO, error) {
+	items, _, err := c.FetchAllWithStats()
+	return items, err
+}
+
+// FetchAllWithStats also returns the number of records that could not be decoded.
+func (c *RBChangesCollection) FetchAllWithStats() ([]dtos.RuleBasedSegmentDTO, int, error) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	items, err := c.collection.FetchAll()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	toReturn := make([]dtos.RuleBasedSegmentDTO, 0)
+	skipped := 0
 
 	var decodeBuffer bytes.Buffer
 	for _, v := range items {
@@ -103,20 +115,22 @@ func (c *RBChangesCollection) FetchAll() ([]dtos.RuleBasedSegmentDTO, error) {
 
 		errq := dec.Decode(&q)
 		if errq != nil {
-			c.collection.Logger().Error("decode error:", errq, "|", string(v))
+			c.collection.Logger().Error("decode error: ", errq)
+			skipped++
 			continue
 		}
 
 		var parsed dtos.RuleBasedSegmentDTO
 		err := json.Unmarshal([]byte(q.JSON), &parsed)
 		if err != nil {
-			c.collection.Logger().Error("error decoding feature flag fetched from db: ", err, "|", q.JSON)
+			c.collection.Logger().Error(fmt.Sprintf("error decoding rule-based segment %q fetched from db: %v", q.Name, err))
+			skipped++
 			continue
 		}
 		toReturn = append(toReturn, parsed)
 	}
 
-	return toReturn, nil
+	return toReturn, skipped, nil
 }
 
 // ChangeNumber returns changeNumber

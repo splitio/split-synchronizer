@@ -224,8 +224,9 @@ func TestStartSnapshotMoveFailureRemovesTemporaryPayload(t *testing.T) {
 	t.Cleanup(func() { removeSnapshotFile = originalRemoveSnapshotFile })
 
 	assertStartExit(t, start(logger, cfg), common.ExitErrorDB, logger)
-	if removalChecks != 1 {
-		t.Fatalf("temporary payload removal checks = %d, want 1", removalChecks)
+	// the eligibility copy is removed first, then the boot payload, whose result the open check below keeps
+	if removalChecks != 2 {
+		t.Fatalf("temporary file removal checks = %d, want 2", removalChecks)
 	}
 	if removalOpenErr != nil {
 		t.Errorf("boot DB was not closed before temporary payload removal: %v", removalOpenErr)
