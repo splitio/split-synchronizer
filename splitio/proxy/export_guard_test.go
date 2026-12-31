@@ -47,7 +47,7 @@ func TestSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
 			SplitStorage:   splits,
 			SegmentStorage: segments,
 		},
-		SnapshotExportGuard: snapshotExportGuard(splits, rbs, segments, &exportDebtState{}),
+		SnapshotExportGuard: snapshotExportGuard(logging.NewLogger(nil), splits, rbs, segments, &exportDebtState{}),
 	})
 	require.NoError(t, err)
 
@@ -105,7 +105,7 @@ func TestSnapshotExportGuardChecksEveryStorage(t *testing.T) {
 			splits := &storage.ProxySplitStorageImpl{}
 			rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
 			segments := &storage.ProxySegmentStorageImpl{}
-			guard := snapshotExportGuard(splits, rbs, segments, &exportDebtState{})
+			guard := snapshotExportGuard(logging.NewLogger(nil), splits, rbs, segments, &exportDebtState{})
 			test.activate(splits, rbs, segments)
 			require.True(t, guard(), "an independently active cap must refuse export")
 			test.lift(splits, rbs, segments)
@@ -133,7 +133,7 @@ func TestSnapshotExportGuardRejectsSkippedRecordsUntilRecovery(t *testing.T) {
 
 	debt := &exportDebtState{}
 	debt.owed.Store(true)
-	guard := snapshotExportGuard(splits, rbs, segments, debt)
+	guard := snapshotExportGuard(logging.NewLogger(nil), splits, rbs, segments, debt)
 	report := newBootReport(BootDecision{Source: BootSourceSnapshotFile}, true, time.Now(), splits, rbs, segments)
 	require.Equal(t, 1, report.SkippedSegments)
 
@@ -165,7 +165,7 @@ func TestSnapshotExportGuardRefusesDebtBeforeFirstSyncEvenWhenClean(t *testing.T
 
 	debt := &exportDebtState{}
 	debt.owed.Store(true)
-	guard := snapshotExportGuard(splits, rbs, segments, debt)
+	guard := snapshotExportGuard(logging.NewLogger(nil), splits, rbs, segments, debt)
 	assert.True(t, guard(), "owed debt must refuse export before the first sync even when Bolt holds no undecodable record")
 	assert.True(t, guard(), "owed debt must keep refusing export before the first sync")
 	liftRestoreState(logger, splits, rbs, segments, debt)
@@ -263,4 +263,20 @@ func TestWarmBootRefusesExportUntilFirstSync(t *testing.T) {
 		status, body, err := getSnapshot()
 		return err == nil && status == http.StatusOK && body != ""
 	}, 20*time.Second, 50*time.Millisecond, "the real admin route did not return a non-empty snapshot after the first sync")
+}
+
+func TestSnapshotExportGuardLogsSegmentReadFailure(t *testing.T) {
+	logger := &bootTestLogger{}
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	segments := storage.NewProxySegmentStorage(dbw, logger, true)
+	require.NoError(t, dbw.Discard())
+
+	debt := &exportDebtState{}
+	debt.owed.Store(true)
+	debt.synced.Store(true)
+	guard := snapshotExportGuard(logger, &storage.ProxySplitStorageImpl{}, &storage.ProxyRuleBasedSegmentsStorageImpl{}, segments, debt)
+
+	assert.True(t, guard(), "a read failure must keep export refused")
+	assert.True(t, logger.has("warning", "the stored segments could not be read"), "the read failure must be logged")
 }

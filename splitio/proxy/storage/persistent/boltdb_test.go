@@ -1,7 +1,9 @@
 package persistent
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -836,10 +838,57 @@ func TestDiscardNeverDeletesUserSuppliedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open user snapshot: %v", err)
 	}
+	requireMoveTestValue(t, db, "user")
 	if err := db.Discard(); err != nil {
 		t.Fatalf("Discard user snapshot: %v", err)
 	}
 	if _, err := os.Stat(userPath); err != nil {
 		t.Fatalf("user snapshot removed by Discard: %v", err)
+	}
+}
+
+type recordingErrorLogger struct {
+	logging.LoggerInterface
+	errors []string
+}
+
+func (l *recordingErrorLogger) Error(msg ...interface{}) {
+	l.errors = append(l.errors, fmt.Sprint(msg...))
+}
+
+func TestDecodeErrorsNameTheRecord(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	logger := &recordingErrorLogger{LoggerInterface: logging.NewLogger(nil)}
+	var record bytes.Buffer
+	if err := gob.NewEncoder(&record).Encode(ChangesItem{Name: "damaged", JSON: "{secret"}); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	flags := NewSplitChangesCollection(db, logger)
+	rbs := NewRBChangesCollection(db, logger)
+	for _, bucket := range []string{splitChangesCollectionName, ruleBasedSegmentsChangesCollectionName} {
+		if err := db.Update(func(tx *bolt.Tx) error {
+			b, err := tx.CreateBucketIfNotExists([]byte(bucket))
+			if err != nil {
+				return err
+			}
+			return b.Put([]byte("damaged"), record.Bytes())
+		}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	if _, skipped, err := flags.FetchAllWithStats(); err != nil || skipped != 1 {
+		t.Fatalf("flags: skipped=%d err=%v", skipped, err)
+	}
+	if _, skipped, err := rbs.FetchAllWithStats(); err != nil || skipped != 1 {
+		t.Fatalf("rule-based segments: skipped=%d err=%v", skipped, err)
+	}
+	if len(logger.errors) != 2 {
+		t.Fatalf("errors = %q", logger.errors)
+	}
+	for _, msg := range logger.errors {
+		if !strings.Contains(msg, `"damaged"`) || strings.Contains(msg, "secret") {
+			t.Errorf("log %q must name the record and omit its payload", msg)
+		}
 	}
 }

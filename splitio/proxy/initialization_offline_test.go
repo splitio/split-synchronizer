@@ -525,7 +525,7 @@ func TestOfflineRedisBootCapsTillAtCommittedCursor(t *testing.T) {
 		require.NotNil(t, boot.state)
 		assert.Equal(t, []string{"segAbove"}, boot.state.SkippedSegments)
 		assert.False(t, boot.segmentStorage.RestoreCapActive())
-		assert.True(t, snapshotExportGuard(boot.splitStorage, boot.ruleBasedStorage, boot.segmentStorage, boot.exportDebt)())
+		assert.True(t, snapshotExportGuard(logging.NewLogger(nil), boot.splitStorage, boot.ruleBasedStorage, boot.segmentStorage, boot.exportDebt)())
 	})
 }
 
@@ -539,7 +539,7 @@ func TestOfflineRedisBootAllowsExportWhenNothingAboveCursor(t *testing.T) {
 	assert.False(t, boot.splitStorage.RestoreCapActive())
 	assert.False(t, boot.ruleBasedStorage.RestoreCapActive())
 	assert.False(t, boot.segmentStorage.RestoreCapActive())
-	assert.False(t, snapshotExportGuard(boot.splitStorage, boot.ruleBasedStorage, boot.segmentStorage, boot.exportDebt)())
+	assert.False(t, snapshotExportGuard(logging.NewLogger(nil), boot.splitStorage, boot.ruleBasedStorage, boot.segmentStorage, boot.exportDebt)())
 }
 
 // TestOfflineSkippedSegmentsWarnWithoutCloudRefetch: an offline boot that skips a segment names it in the warning and
@@ -1064,6 +1064,9 @@ func TestOfflineDoubleFailurePreservesDBExitAndBothErrors(t *testing.T) {
 }
 
 func TestStartOfflineReadOnlyDirectoryUsesDBExit(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
 	startRequireRedis(t)
 	readOnly := t.TempDir()
 	require.NoError(t, os.Chmod(readOnly, 0o500))

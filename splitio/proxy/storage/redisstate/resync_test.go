@@ -257,13 +257,13 @@ func (s *segDoneSource) Segments(visit func(SegmentState) error) error {
 	return err
 }
 
-// newRealWriter builds a Writer that talks to the Redis of the script env
 // scoredClient is the writer client plus ZSCORE from the go-redis lease client, as the production wiring builds it.
 type scoredClient struct {
 	Client
 	ScoreReader
 }
 
+// newRealWriter builds a Writer that talks to the Redis of the script env
 func newRealWriter(t *testing.T, e *scriptEnv, opts Options) (*Writer, *wtLogger) {
 	t.Helper()
 	log := &wtLogger{}
@@ -1980,6 +1980,7 @@ func TestResyncJSONIndexMismatchRecordsSkip(t *testing.T) {
 		d := e.dump()
 		assert.Contains(t, d[fk[2]].Scores, "b", "b is not tombstoned by a mismatched index score")
 		assert.True(t, w.skipsSeen, "the mismatch makes the pass not clean")
+		assert.False(t, w.Status().Healthy, "an unresolved mismatch must show in health")
 	})
 	t.Run("rule-based segments", func(t *testing.T) {
 		e := newScriptEnv(t)
@@ -1995,6 +1996,7 @@ func TestResyncJSONIndexMismatchRecordsSkip(t *testing.T) {
 		d := e.dump()
 		assert.Contains(t, d[rk[2]].Scores, "b", "b is not tombstoned by a mismatched index score")
 		assert.True(t, w.skipsSeen, "the mismatch makes the pass not clean")
+		assert.False(t, w.Status().Healthy, "an unresolved mismatch must show in health")
 	})
 	t.Run("flags newer than the source", func(t *testing.T) {
 		e := newScriptEnv(t)

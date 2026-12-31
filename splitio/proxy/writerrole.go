@@ -537,7 +537,7 @@ func (s *redisStateSupervisor) hold(t *term) (permanentStartFailure bool) {
 	go func() {
 		// watch closes t.fenced only as its last statement, so a panic here means fenced is still open.
 		if s.guard(t, "self-fence watcher", func() error { s.watch(t); return nil }) != nil {
-			t.w.BeginAbort()
+			_ = s.guard(t, "self-fence admission close", func() error { t.w.BeginAbort(); return nil })
 			_ = s.guard(t, "self-fence abort", func() error { t.w.Abort(); return nil })
 			close(t.fenced)
 		}

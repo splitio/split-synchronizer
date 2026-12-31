@@ -505,7 +505,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
 
-		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage, exportDebt),
+		SnapshotExportGuard: onlineSnapshotExportGuard(logger, splitStorage, ruleBasedStorage, segmentStorage, exportDebt),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -987,6 +987,7 @@ func (d *exportDebtState) settle(segs *storage.ProxySegmentStorageImpl) (int, er
 // cap is installed before the admin server starts, so only lifting can change the answer afterwards. After the first
 // sync each export request re-reads the stored segments while the debt is owed.
 func onlineSnapshotExportGuard(
+	logger logging.LoggerInterface,
 	splitStorage *storage.ProxySplitStorageImpl,
 	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
 	segmentStorage *storage.ProxySegmentStorageImpl,
@@ -1003,6 +1004,9 @@ func onlineSnapshotExportGuard(
 			return true
 		}
 		skipped, err := exportDebt.settle(segmentStorage)
+		if err != nil {
+			logger.Warning(fmt.Sprintf("snapshot export stays unavailable, the stored segments could not be read: %v", err))
+		}
 		return err != nil || skipped > 0
 	}
 }

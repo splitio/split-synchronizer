@@ -2261,9 +2261,15 @@ func (w *Writer) writeEntities(what, script string, keys []string, cursorField s
 	for _, name := range buildSkipped {
 		g.addSkip(name, w.opts.MaxPendingChanges)
 	}
+	if skipped {
+		w.mtx.Lock()
+		w.markDegradedLocked(what+" skipped some data, the stored cursor is held", errorClassUnknown)
+		w.mtx.Unlock()
+	}
 	pending := g.pendingOutside(ents)
 	n := chunkCount(len(ents), w.opts.ChunkSize)
-	refused := false
+	// a skipped entity counts as refused, so a live write schedules the resync that repairs the held cursor
+	refused := skipped
 	send := func(part []entity, last bool) error {
 		cur := noCursor
 		if last {

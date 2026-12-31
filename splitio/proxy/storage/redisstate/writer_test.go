@@ -6299,6 +6299,7 @@ func TestWriterDropsEmptyFlagAndRBSNames(t *testing.T) {
 	e.w.PutRuleBasedSegments([]dtos.RuleBasedSegmentDTO{{Name: "", ChangeNumber: 5, Status: statusActive}}, nil, 5)
 	require.NoError(t, e.w.Start(nil))
 	wtWaitUntil(t, "live writes", func() bool { return e.client.count() == 2 && e.w.Status().PendingChanges == 0 })
+	assert.False(t, e.w.Status().Healthy, "a held cursor is not healthy")
 	e.stop()
 
 	names := map[string]bool{}
@@ -6331,4 +6332,24 @@ func TestWriterDropsEmptyFlagAndRBSNames(t *testing.T) {
 	}
 	assert.Equal(t, map[string]bool{"resynced": true}, resynced, "resync drops entities with an empty name")
 	assert.Contains(t, r.log.errorText(), "empty name", "the dropped resync names are logged")
+}
+
+// a dropped live entity holds the group cursor, so it degrades the writer and schedules the resync that repairs it.
+func TestWriterDroppedLiveEntityResyncsAndRecovers(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	src := &wtSource{flags: wtFlags("live"), flagsCn: 3}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the startup resync", func() bool { return e.w.Status().Healthy })
+
+	e.w.PutFlags([]dtos.SplitDTO{wtFlag("", 5, statusActive), wtFlag("live", 5, statusActive)}, nil, 5)
+	wtWaitUntil(t, "the recovery resync", func() bool {
+		s := e.w.Status()
+		return s.Resyncs == 1 && s.Healthy && s.PendingChanges == 0
+	})
+
+	e.w.PutFlags([]dtos.SplitDTO{wtFlag("live", 9, statusActive)}, nil, 9)
+	wtWaitUntil(t, "the later batch to advance the cursor", func() bool {
+		calls := e.client.evals()
+		return len(calls) > 0 && wtFlagCursor(calls[len(calls)-1].args) == 9
+	})
 }

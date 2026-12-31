@@ -2405,10 +2405,24 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 	opts := wtOptions()
 	opts.Retention = time.Millisecond
 	opts.PurgeBatch = 100
-	var purgeBegunOnce sync.Once
+	var reads atomic.Int64
+	var batches atomic.Int32
+	var overlapped atomic.Bool
 	purgeBegun := make(chan struct{})
 	w, err := NewWriter(&purgeSignalClient{PrefixedRedisClient: e.client, begun: func() {
-		purgeBegunOnce.Do(func() { close(purgeBegun) })
+		switch batches.Add(1) {
+		case 1:
+			close(purgeBegun)
+		case 2:
+			// Holds the purge between batches until a whole read has run: two more, as one may already be in flight.
+			want := reads.Load() + 2
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+				if reads.Load() >= want {
+					overlapped.Store(true)
+					return
+				}
+			}
+		}
 	}}, e.keys, testFp, opts, &wtLogger{})
 	require.NoError(t, err)
 
@@ -2429,7 +2443,6 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 	stop := make(chan struct{})
 	readDone := make(chan struct{})
 	var readErr error
-	var reads atomic.Int64
 	go func() {
 		defer close(readDone)
 		for {
@@ -2483,7 +2496,7 @@ func TestLargePurgeCompletesWithConcurrentReads(t *testing.T) {
 	close(stop)
 	<-readDone
 	require.NoError(t, readErr, "reads during the purge must succeed")
-	require.Positive(t, reads.Load())
+	require.True(t, overlapped.Load(), "a read must complete while the purge is between batches")
 	t.Logf("purged %d removals in %s while %d reads succeeded", removals, elapsed, reads.Load())
 
 	fk := e.keys.FlagScriptKeys()

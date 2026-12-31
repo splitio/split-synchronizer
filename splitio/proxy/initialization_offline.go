@@ -264,12 +264,13 @@ func warnLargeSegments(logger logging.LoggerInterface, subject string, names *se
 
 // snapshotExportGuard gives offline startup a mode-neutral handle to the shared restore-cap guard.
 func snapshotExportGuard(
+	logger logging.LoggerInterface,
 	splitStorage *storage.ProxySplitStorageImpl,
 	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
 	segmentStorage *storage.ProxySegmentStorageImpl,
 	exportDebt *exportDebtState,
 ) func() bool {
-	return onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage, exportDebt)
+	return onlineSnapshotExportGuard(logger, splitStorage, ruleBasedStorage, segmentStorage, exportDebt)
 }
 
 func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
@@ -386,7 +387,7 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
 
-		SnapshotExportGuard: snapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage, boot.exportDebt),
+		SnapshotExportGuard: snapshotExportGuard(logger, splitStorage, ruleBasedStorage, segmentStorage, boot.exportDebt),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)

@@ -527,6 +527,8 @@ type fakeWriter struct {
 	panicStop   atomic.Bool
 	panicAbort  atomic.Bool
 
+	panicBeginAbort atomic.Bool
+
 	mu          sync.Mutex
 	startSource redisstate.Source
 	stopGate    *gate
@@ -559,7 +561,12 @@ func (w *fakeWriter) Stop() {
 	}
 }
 
-func (w *fakeWriter) BeginAbort() { w.beginAborts.Add(1) }
+func (w *fakeWriter) BeginAbort() {
+	w.beginAborts.Add(1)
+	if w.panicBeginAbort.Load() {
+		panic("injected begin abort panic")
+	}
+}
 
 func (w *fakeWriter) Abort() {
 	w.aborts.Add(1)
@@ -1854,6 +1861,21 @@ func TestWriterRoleContainsAuxiliaryPanics(t *testing.T) {
 		awaitSignal(t, stopped, "supervisor stopped after the panic")
 		awaitSignal(t, h.sup.done, "role loop exited after the panic")
 	}
+
+	t.Run("begin abort after watch", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		w.panicStatus.Store(true)
+		w.panicBeginAbort.Store(true)
+		renew := h.lease.blockNextRenew()
+		h.clock.Advance(5 * time.Second)
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "writer aborted although BeginAbort panicked")
+		checkStopped(t, h, "self-fence watcher stopped: injected status panic")
+		assert.Contains(t, h.logs.String(), "admission close stopped by a panic: injected begin abort panic")
+		renew.open()
+		awaitStop(t, h)
+	})
 
 	t.Run("watch", func(t *testing.T) {
 		h := newRoleHarness(t, false, true)

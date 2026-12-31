@@ -119,7 +119,7 @@ func (c *SplitChangesCollection) FetchAllWithStats() ([]dtos.SplitDTO, int, erro
 		var parsed dtos.SplitDTO
 		err := json.Unmarshal([]byte(q.JSON), &parsed)
 		if err != nil {
-			c.collection.Logger().Error("error decoding feature flag fetched from db: ", err)
+			c.collection.Logger().Error(fmt.Sprintf("error decoding feature flag %q fetched from db: %v", q.Name, err))
 			skipped++
 			continue
 		}

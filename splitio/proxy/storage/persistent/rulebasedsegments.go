@@ -123,7 +123,7 @@ func (c *RBChangesCollection) FetchAllWithStats() ([]dtos.RuleBasedSegmentDTO, i
 		var parsed dtos.RuleBasedSegmentDTO
 		err := json.Unmarshal([]byte(q.JSON), &parsed)
 		if err != nil {
-			c.collection.Logger().Error("error decoding rule-based segment fetched from db: ", err)
+			c.collection.Logger().Error(fmt.Sprintf("error decoding rule-based segment %q fetched from db: %v", q.Name, err))
 			skipped++
 			continue
 		}

@@ -442,7 +442,7 @@ func TestLeaseAcquireRejectsCorruptFenceBeforeWrites(t *testing.T) {
 
 			_, err = lc.Acquire(ctx, keys, "owner-a", "fp", time.Minute, tc.newTerm, false)
 
-			assert.Error(t, err)
+			assert.ErrorContains(t, err, "PROXY_FENCE_INVALID")
 			afterKeys, err := lc.client.Keys(ctx, keys.prefix+".*").Result()
 			require.NoError(t, err)
 			assert.ElementsMatch(t, beforeKeys, afterKeys, "a corrupt fence must not create or delete keys")
