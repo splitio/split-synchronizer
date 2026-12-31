@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,9 @@ type testCellRuntime struct {
 	controller                 *SdkServerController
 	admission                  *middleware.CellAdmission
 	responses                  map[uint64]*caching.ResponseMap
+	exitProbe                  chan controllerExitProbe
+	onPermit                   func(*middleware.CellPermit)
+	responseContentType        string
 }
 
 type testGenerationPin struct {
@@ -268,6 +272,23 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 	api.Use(admission.Middleware())
 	api.Use(func(ctx *gin.Context) {
 		observer.record("admission")
+		cell := middleware.ResolvedCellReference(ctx)
+		configured := runtimes[cell]
+		if configured != nil && configured.onPermit != nil {
+			if permit, ok := middleware.CellPermitFromContext(ctx); ok {
+				configured.onPermit(permit)
+			}
+		}
+		if configured != nil && configured.exitProbe != nil {
+			defer func() {
+				_, charged := admission.Usage(cell)
+				probe := controllerExitProbe{charged: charged}
+				for _, err := range ctx.Errors {
+					probe.errors = append(probe.errors, err.Err)
+				}
+				configured.exitProbe <- probe
+			}()
+		}
 		ctx.Next()
 	})
 	api.Use(PinResolvedGeneration(logger))
@@ -284,6 +305,10 @@ func newCellRouterFixtureWithOptions(t *testing.T, runtimes map[string]*testCell
 			observer.recordKey(value.(caching.GenerationKey))
 		}
 		observer.record("handler")
+		cell := middleware.ResolvedCellReference(ctx)
+		if configured := runtimes[cell]; configured != nil && configured.responseContentType != "" {
+			ctx.Writer.Header().Set("Content-Type", configured.responseContentType)
+		}
 		ctx.Next()
 	})
 	controller.Register(api)
@@ -1095,7 +1120,8 @@ type generationRouteResult struct {
 }
 
 func TestChargedCacheAndFlightResponses(t *testing.T) {
-	responseSize := measuredIdentityGenerationResponseSize(t)
+	accounting := warmControllerResponseAccounting(t)
+	responseSize := accounting.cloneCharge
 
 	t.Run("coalesced waiter charges one returned clone", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
@@ -1161,7 +1187,7 @@ func TestChargedCacheAndFlightResponses(t *testing.T) {
 		}
 	})
 
-	t.Run("uncacheable response is charged its retained size exactly once", func(t *testing.T) {
+	t.Run("uncacheable response charges capture return copy and overhead", func(t *testing.T) {
 		runtime := newSplitCellRuntime("cell-a", 1)
 		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, 4*responseSize, logging.NewLogger(nil))
 		writeStarted := make(chan struct{}, 1)
@@ -1188,8 +1214,9 @@ func TestChargedCacheAndFlightResponses(t *testing.T) {
 		if result.status != http.StatusOK || result.body == "" {
 			t.Fatalf("uncacheable response = %d, body %q", result.status, result.body)
 		}
-		if charged != responseSize {
-			t.Fatalf("uncacheable response held %d bytes at final write, want its retained size %d once", charged, responseSize)
+		wantCharge := accounting.captureCharge + accounting.cloneCharge + accounting.overheadCharge
+		if charged != wantCharge {
+			t.Fatalf("uncacheable response held %d bytes at final write, want C+S+O %d", charged, wantCharge)
 		}
 		if fixture.cachedResponseCount(runtime) != 0 {
 			t.Fatalf("uncacheable response was retained: %d entries", fixture.cachedResponseCount(runtime))
@@ -1270,6 +1297,829 @@ func TestChargedCacheAndFlightResponses(t *testing.T) {
 			t.Fatalf("warm-cache pin cleanup = %d/%d, want %d", pins, releases, requestCount+1)
 		}
 	})
+}
+
+type controllerExitProbe struct {
+	charged int64
+	errors  []error
+}
+
+type fixedPrefixErrorWriter struct {
+	*httptest.ResponseRecorder
+	err         error
+	beforeError func()
+}
+
+// gatedHeaderWriter holds a request at its first header access.
+type gatedHeaderWriter struct {
+	*httptest.ResponseRecorder
+	gate <-chan struct{}
+}
+
+func (w *gatedHeaderWriter) Header() http.Header {
+	<-w.gate
+	return w.ResponseRecorder.Header()
+}
+
+type panicAfterWriteWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *panicAfterWriteWriter) Write(body []byte) (int, error) {
+	written, err := w.ResponseRecorder.Write(body)
+	if err != nil {
+		return written, err
+	}
+	panic("panic after response write")
+}
+
+func newFixedPrefixErrorWriter(err error) *fixedPrefixErrorWriter {
+	recorder := httptest.NewRecorder()
+	recorder.Body = bytes.NewBufferString("router-prefix:")
+	return &fixedPrefixErrorWriter{ResponseRecorder: recorder, err: err}
+}
+
+func (w *fixedPrefixErrorWriter) Write([]byte) (int, error) {
+	if w.beforeError != nil {
+		w.beforeError()
+	}
+	return 0, w.err
+}
+
+type blockingCellWriter struct {
+	*httptest.ResponseRecorder
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func newBlockingCellWriter() *blockingCellWriter {
+	return &blockingCellWriter{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *blockingCellWriter) Write(body []byte) (int, error) {
+	w.startOnce.Do(func() { close(w.started) })
+	<-w.release
+	return w.ResponseRecorder.Write(body)
+}
+
+func (w *blockingCellWriter) releaseWrite() {
+	w.releaseOnce.Do(func() { close(w.release) })
+}
+
+type recheckCancelContext struct {
+	context.Context
+	mu               sync.Mutex
+	armed            bool
+	cancelled        bool
+	cancelAfterFirst bool
+	chargeReached    func() bool
+	done             chan struct{}
+}
+
+func newRecheckCancelContext(cancelAfterFirst bool) *recheckCancelContext {
+	return &recheckCancelContext{Context: context.Background(), cancelAfterFirst: cancelAfterFirst, done: make(chan struct{})}
+}
+
+func (c *recheckCancelContext) arm() {
+	c.mu.Lock()
+	c.armed = true
+	c.mu.Unlock()
+}
+
+func (c *recheckCancelContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *recheckCancelContext) Err() error {
+	c.mu.Lock()
+	if !c.armed {
+		err := c.Context.Err()
+		c.mu.Unlock()
+		return err
+	}
+	callback := c.chargeReached
+	cancelAfterFirst := c.cancelAfterFirst
+	cancelled := c.cancelled
+	c.mu.Unlock()
+	if cancelled {
+		return context.Canceled
+	}
+	chargeReached := callback != nil && callback()
+	if cancelAfterFirst && chargeReached {
+		c.mu.Lock()
+		if !c.cancelled {
+			c.cancelled = true
+			close(c.done)
+		}
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	return nil
+}
+
+func awaitCellSignal(t *testing.T, signal <-chan struct{}, description string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", description)
+	}
+}
+
+func awaitCellRequest(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	awaitCellSignal(t, done, "HTTP request completion")
+}
+
+func awaitCellError(t *testing.T, result <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for flight result")
+		return nil
+	}
+}
+
+func awaitControllerExitProbe(t *testing.T, probes <-chan controllerExitProbe) controllerExitProbe {
+	t.Helper()
+	select {
+	case probe := <-probes:
+		return probe
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for controller exit probe")
+		return controllerExitProbe{}
+	}
+}
+
+func cellReleaseOnCleanup(t *testing.T, signal chan struct{}) func() {
+	t.Helper()
+	var once sync.Once
+	release := func() { once.Do(func() { close(signal) }) }
+	t.Cleanup(release)
+	return release
+}
+
+func serveCellRequestAsync(router *gin.Engine, writer http.ResponseWriter, request *http.Request) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(writer, request)
+	}()
+	return done
+}
+
+func startCanceledCellFlight(t *testing.T, coalescer *caching.Coalescer, key caching.GenerationKey) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		_, err := coalescer.Do(ctx, key, func(ctx context.Context) (caching.GenerationResponse, error) {
+			close(started)
+			<-ctx.Done()
+			return caching.GenerationResponse{}, ctx.Err()
+		})
+		result <- err
+	}()
+	awaitCellSignal(t, started, "test-managed flight start")
+	return cancel, result
+}
+
+func controllerGenerationKey(runtime *testCellRuntime) caching.GenerationKey {
+	return caching.GenerationKey{
+		GenerationIdentity: runtime.identitySnapshot(),
+		Route:              "/api/splitChanges",
+		Path:               "/api/splitChanges",
+		Query:              "since=-1",
+		Representation:     "/api/splitChanges:legacy",
+		Encoding:           "identity",
+	}
+}
+
+func seedControllerResponse(t *testing.T, runtime *testCellRuntime, key caching.GenerationKey, response caching.GenerationResponse) {
+	t.Helper()
+	response = response.Clone()
+	response.Key = key
+	require.True(t, runtime.responsesForGeneration(key.Generation).Put(response))
+}
+
+func assertControllerAdmissionIdle(t *testing.T, fixture cellRouterFixture, runtime *testCellRuntime) {
+	t.Helper()
+	if requests, charged := fixture.admission.Usage("cell-a"); requests != 0 || charged != 0 {
+		t.Fatalf("admission retained after release: requests %d, charged %d", requests, charged)
+	}
+	if stats := fixture.coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+		t.Fatalf("request retained flight state: %#v", stats)
+	}
+	pins, releases, _ := runtime.counts()
+	if pins == 0 || pins != releases {
+		t.Fatalf("request pin cleanup = pins %d, releases %d", pins, releases)
+	}
+}
+
+type controllerResponseAccounting struct {
+	retained        caching.GenerationResponse
+	body            string
+	captureCharge   int64
+	cloneCharge     int64
+	insertionCharge int64
+	overheadCharge  int64
+	leaderCharge    int64
+}
+
+const controllerIdentityBodySize = 100 << 10
+
+func newControllerIdentityRuntime(t *testing.T) *testCellRuntime {
+	t.Helper()
+	runtime := newSplitCellRuntime("cell-a", 1)
+	changes := &dtos.SplitChangesDTO{
+		Since:  -1,
+		Till:   1,
+		Splits: []dtos.SplitDTO{{Name: strings.Repeat("x", controllerIdentityBodySize)}},
+	}
+	encoded, err := json.Marshal(changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := controllerIdentityBodySize - (len(encoded) - controllerIdentityBodySize)
+	if padding < 0 {
+		t.Fatalf("identity fixture overhead exceeds body size: %d", len(encoded))
+	}
+	changes.Splits[0].Name = strings.Repeat("x", padding)
+	encoded, err = json.Marshal(changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) != controllerIdentityBodySize {
+		t.Fatalf("identity fixture size = %d, want %d", len(encoded), controllerIdentityBodySize)
+	}
+	splits := &psmocks.ProxySplitStorageMock{}
+	splits.On("ChangesSince", int64(-1), []string(nil)).
+		Return(changes, nil).
+		Run(func(mock.Arguments) {
+			runtime.reads.Add(1)
+			if runtime.onRead != nil {
+				runtime.onRead()
+			}
+		})
+	runtime.deps.SplitStorage = splits
+	runtime.responseContentType = "application/json"
+	runtime.cursors = caching.CursorBounds{}
+	return runtime
+}
+
+func warmControllerResponseAccounting(t *testing.T) controllerResponseAccounting {
+	t.Helper()
+	return warmControllerResponseAccountingForRuntime(t, newSplitCellRuntime("cell-a", 1))
+}
+
+func warmControllerIdentityResponseAccounting(t *testing.T) controllerResponseAccounting {
+	t.Helper()
+	accounting := warmControllerResponseAccountingForRuntime(t, newControllerIdentityRuntime(t))
+	// PR5 removed GenerationIdentity.Incarnation; the PR40 fixture's cell-a-inc value accounted for 10 bytes.
+	// Pin the equivalent PR5 fixture explicitly instead of deriving expectations in each subtest.
+	if accounting.captureCharge != 102400 || accounting.cloneCharge != 102511 || accounting.insertionCharge != 102511 || accounting.overheadCharge != 111 {
+		t.Fatalf("identity fixture accounting = C %d, S %d, I %d, O %d, want C 102400, S 102511, I 102511, O 111", accounting.captureCharge, accounting.cloneCharge, accounting.insertionCharge, accounting.overheadCharge)
+	}
+	return accounting
+}
+
+func warmControllerResponseAccountingForRuntime(t *testing.T, runtime *testCellRuntime) controllerResponseAccounting {
+	t.Helper()
+	runtime.exitProbe = make(chan controllerExitProbe, 1)
+	fixture := newCellRouterFixture(t, map[string]*testCellRuntime{"cell-a": runtime}, 1)
+	response := httptest.NewRecorder()
+	fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+	require.Equal(t, http.StatusOK, response.Code)
+	require.NotEmpty(t, response.Body)
+	_, keys := fixture.observer.snapshot()
+	require.Len(t, keys, 1)
+	retained, hit := runtime.responsesForGeneration(keys[0].Generation).Get(keys[0])
+	require.True(t, hit)
+	accounting := controllerResponseAccounting{
+		retained:       retained,
+		body:           response.Body.String(),
+		captureCharge:  int64(response.Body.Len()),
+		cloneCharge:    caching.RetainedGenerationResponseSize(retained),
+		overheadCharge: caching.RetainedGenerationResponseSize(retained) - int64(response.Body.Len()),
+	}
+	accounting.insertionCharge = accounting.cloneCharge
+	accounting.leaderCharge = accounting.captureCharge + accounting.insertionCharge + accounting.cloneCharge + accounting.overheadCharge
+	probe := awaitControllerExitProbe(t, runtime.exitProbe)
+	if probe.charged != accounting.leaderCharge || len(probe.errors) != 0 {
+		t.Fatalf("warm success exit = charge %d, errors %v, want %d and no errors", probe.charged, probe.errors, accounting.leaderCharge)
+	}
+	assertControllerAdmissionIdle(t, fixture, runtime)
+	return accounting
+}
+
+func TestConcurrentResponseCloneAdmission(t *testing.T) {
+	accounting := warmControllerIdentityResponseAccounting(t)
+	captureCharge := accounting.captureCharge
+	cloneCharge := accounting.cloneCharge
+	insertionCharge := accounting.insertionCharge
+	overheadCharge := accounting.overheadCharge
+	leaderCharge := accounting.leaderCharge
+	retained := accounting.retained
+
+	t.Run("captured_leader_write_error", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, leaderCharge, logging.NewLogger(nil))
+		writeErr := errors.New("captured leader write failed")
+		writer := newFixedPrefixErrorWriter(writeErr)
+		fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if writer.Code != http.StatusOK || writer.Body.String() != "router-prefix:" {
+			t.Errorf("write failure changed the response: status %d, body %q", writer.Code, writer.Body.String())
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if len(probe.errors) != 1 || probe.errors[0] != writeErr {
+			t.Errorf("write failure errors = %v, want direct error %v", probe.errors, writeErr)
+		}
+		wantCharge := captureCharge + insertionCharge + overheadCharge
+		if probe.charged != wantCharge {
+			t.Errorf("write failure charge = %d, want %d after return-copy rollback", probe.charged, wantCharge)
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("cache_hit_write_error", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, cloneCharge, logging.NewLogger(nil))
+		seedControllerResponse(t, runtime, retained.Key, retained)
+		writeErr := errors.New("cache hit write failed")
+		writer := newFixedPrefixErrorWriter(writeErr)
+		fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if writer.Code != http.StatusOK || writer.Body.String() != "router-prefix:" {
+			t.Errorf("cache-hit write failure changed the response: status %d, body %q", writer.Code, writer.Body.String())
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if len(probe.errors) != 1 || probe.errors[0] != writeErr {
+			t.Errorf("cache-hit write failure errors = %v, want direct error %v", probe.errors, writeErr)
+		}
+		if probe.charged != 0 {
+			t.Errorf("cache-hit write failure charge = %d, want zero after rollback", probe.charged)
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("panic_after_write_rolls_back_reservation", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, cloneCharge, logging.NewLogger(nil))
+		seedControllerResponse(t, runtime, retained.Key, retained)
+		writer := &panicAfterWriteWriter{ResponseRecorder: httptest.NewRecorder()}
+		fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if writer.Body.Len() != int(captureCharge) {
+			t.Errorf("panic fixture wrote %d bytes, want %d before the panic", writer.Body.Len(), captureCharge)
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if probe.charged != 0 {
+			t.Errorf("panic after write charge = %d, want zero after rollback", probe.charged)
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("cache_hit_refusal", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, cloneCharge-1, logging.NewLogger(nil))
+		seedControllerResponse(t, runtime, retained.Key, retained)
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
+			t.Errorf("cache-hit refusal = status %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if probe.charged != 0 {
+			t.Errorf("cache-hit refusal charge = %d, want zero", probe.charged)
+		}
+		if _, hit := runtime.responsesForGeneration(retained.Key.Generation).Get(retained.Key); !hit {
+			t.Error("cache-hit refusal evicted the retained entry")
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("final_overhead_refusal", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		limit := captureCharge + insertionCharge + cloneCharge
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, limit, logging.NewLogger(nil))
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
+			t.Errorf("final-overhead refusal = status %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		wantCharge := captureCharge + insertionCharge
+		if probe.charged != wantCharge {
+			t.Errorf("final-overhead refusal charge = %d, want %d after return-copy rollback", probe.charged, wantCharge)
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("insertion_failure", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		limit := captureCharge + insertionCharge - 1
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, limit, logging.NewLogger(nil))
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
+			t.Errorf("insertion failure = status %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if probe.charged != captureCharge {
+			t.Errorf("insertion failure charge = %d, want capture only %d with zero return-copy charge", probe.charged, captureCharge)
+		}
+		if fixture.cachedResponseCount(runtime) != 0 || fixture.coalescer.Stats().Flights != 0 {
+			t.Errorf("insertion failure retained state: entries %d, flights %#v", fixture.cachedResponseCount(runtime), fixture.coalescer.Stats())
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	for _, test := range []struct {
+		name      string
+		mapLimits func(previousSize, candidateSize int64) (int, int64)
+	}{
+		{name: "entry_full_insertion_refusal", mapLimits: func(_, _ int64) (int, int64) { return 1, 1 << 20 }},
+		{name: "byte_full_insertion_refusal", mapLimits: func(previousSize, candidateSize int64) (int, int64) {
+			return 8, previousSize + candidateSize - 1
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := newControllerIdentityRuntime(t)
+			runtime.exitProbe = make(chan controllerExitProbe, 1)
+			previous := retained.Clone()
+			previous.Key.Query = "since=0"
+			maxEntries, maxBytes := test.mapLimits(caching.RetainedGenerationResponseSize(previous), cloneCharge)
+			responses := caching.NewResponseMap(maxEntries, maxBytes)
+			require.True(t, responses.Put(previous))
+			runtime.mu.Lock()
+			runtime.responses[runtime.identity.Generation] = responses
+			runtime.mu.Unlock()
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, leaderCharge, logging.NewLogger(nil))
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+			if response.Code != http.StatusOK || response.Body.String() != accounting.body {
+				t.Errorf("insertion refusal changed the servable response: status %d, body %q", response.Code, response.Body.String())
+			}
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			wantCharge := captureCharge + cloneCharge + overheadCharge
+			if probe.charged != wantCharge || len(probe.errors) != 0 {
+				t.Errorf("insertion refusal exit = charge %d, errors %v, want %d and no errors", probe.charged, probe.errors, wantCharge)
+			}
+			if _, hit := responses.Get(retained.Key); hit {
+				t.Error("insertion refusal retained the refused candidate")
+			}
+			if _, hit := responses.Get(previous.Key); !hit {
+				t.Error("insertion refusal evicted the prior response")
+			}
+			assertControllerAdmissionIdle(t, fixture, runtime)
+		})
+	}
+
+	t.Run("uncacheable_success", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		limit := captureCharge + cloneCharge + overheadCharge
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, limit, logging.NewLogger(nil))
+		request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+		request.Header.Set("Accept-Encoding", "gzip;q=0")
+		response := httptest.NewRecorder()
+		fixture.router.ServeHTTP(response, request)
+		if response.Code != http.StatusOK || response.Body.Len() != int(captureCharge) {
+			t.Errorf("uncacheable response = status %d, body %d", response.Code, response.Body.Len())
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if probe.charged != limit {
+			t.Errorf("uncacheable success charge = %d, want C+S+O %d", probe.charged, limit)
+		}
+		if fixture.cachedResponseCount(runtime) != 0 {
+			t.Errorf("uncacheable response retained cache entries: %d", fixture.cachedResponseCount(runtime))
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	for _, test := range []struct {
+		name       string
+		writer     func() http.ResponseWriter
+		wantLogged bool
+	}{
+		{name: "uncacheable_write_error", writer: func() http.ResponseWriter {
+			return newFixedPrefixErrorWriter(errors.New("uncacheable write failed"))
+		}, wantLogged: true},
+		{name: "uncacheable_panic_after_write", writer: func() http.ResponseWriter {
+			return &panicAfterWriteWriter{ResponseRecorder: httptest.NewRecorder()}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := newControllerIdentityRuntime(t)
+			runtime.exitProbe = make(chan controllerExitProbe, 1)
+			logger := &recordingLogger{}
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, leaderCharge, logger)
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+			request.Header.Set("Accept-Encoding", "gzip;q=0")
+			fixture.router.ServeHTTP(test.writer(), request)
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			if want := captureCharge + overheadCharge; probe.charged != want {
+				t.Errorf("uncacheable failed write charge = %d, want C+O %d after return-copy rollback", probe.charged, want)
+			}
+			if logged := logger.contains("generation response write failed"); logged != test.wantLogged {
+				t.Errorf("write failure logged = %v, want %v", logged, test.wantLogged)
+			}
+			assertControllerAdmissionIdle(t, fixture, runtime)
+		})
+	}
+
+	for _, test := range []struct {
+		name  string
+		limit int64
+	}{
+		{name: "uncacheable_copy_refusal", limit: captureCharge + cloneCharge - 1},
+		{name: "uncacheable_overhead_refusal", limit: captureCharge + cloneCharge + overheadCharge - 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := newControllerIdentityRuntime(t)
+			runtime.exitProbe = make(chan controllerExitProbe, 1)
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, test.limit, logging.NewLogger(nil))
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+			request.Header.Set("Accept-Encoding", "gzip;q=0")
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, request)
+			if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
+				t.Errorf("uncacheable refusal = status %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
+			}
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			if probe.charged != captureCharge {
+				t.Errorf("uncacheable refusal charge = %d, want capture only %d", probe.charged, captureCharge)
+			}
+			assertControllerAdmissionIdle(t, fixture, runtime)
+		})
+	}
+
+	t.Run("rollback_error_recorded", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		var permit *middleware.CellPermit
+		runtime.onPermit = func(acquired *middleware.CellPermit) { permit = acquired }
+		logger := &recordingLogger{}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, cloneCharge, logger)
+		seedControllerResponse(t, runtime, retained.Key, retained)
+		writeErr := errors.New("rollback probe write failed")
+		writer := newFixedPrefixErrorWriter(writeErr)
+		var externalRollback error
+		writer.beforeError = func() {
+			externalRollback = permit.Rollback(cloneCharge)
+		}
+		fixture.router.ServeHTTP(writer, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		if externalRollback != nil {
+			t.Fatalf("external rollback failed: %v", externalRollback)
+		}
+		if writer.Code != http.StatusOK || writer.Body.String() != "router-prefix:" {
+			t.Errorf("rollback failure changed the response: status %d, body %q", writer.Code, writer.Body.String())
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if len(probe.errors) != 2 || probe.errors[0] != writeErr || probe.errors[1] != middleware.ErrInvalidAdmissionCharge {
+			t.Errorf("rollback failure errors = %v, want direct write error followed by ErrInvalidAdmissionCharge", probe.errors)
+		}
+		if probe.charged != 0 {
+			t.Errorf("rollback failure charge = %d, want externally refunded zero", probe.charged)
+		}
+		if !logger.contains("generation response charge rollback failed") {
+			t.Error("rollback failure was not logged")
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("waiter_write_error", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 2)
+		readStarted := make(chan struct{})
+		readGate := make(chan struct{})
+		releaseRead := cellReleaseOnCleanup(t, readGate)
+		runtime.onRead = func() {
+			if runtime.reads.Load() == 1 {
+				close(readStarted)
+				<-readGate
+			}
+		}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, leaderCharge+cloneCharge, logging.NewLogger(nil))
+		leaderWriter := newBlockingCellWriter()
+		t.Cleanup(leaderWriter.releaseWrite)
+		leaderDone := serveCellRequestAsync(fixture.router, leaderWriter, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		awaitCellSignal(t, readStarted, "captured leader storage read")
+
+		writeErr := errors.New("waiter write failed")
+		waiterWriter := newFixedPrefixErrorWriter(writeErr)
+		waiterWriteStarted := make(chan struct{})
+		waiterGate := make(chan struct{})
+		releaseWaiterWrite := cellReleaseOnCleanup(t, waiterGate)
+		waiterWriter.beforeError = func() {
+			close(waiterWriteStarted)
+			<-waiterGate
+		}
+		waiterDone := serveCellRequestAsync(fixture.router, waiterWriter, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		releaseRead()
+		awaitCellSignal(t, leaderWriter.started, "held leader response write")
+		awaitCellSignal(t, waiterWriteStarted, "waiter response write")
+		releaseWaiterWrite()
+		awaitCellRequest(t, waiterDone)
+
+		waiterProbe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if len(waiterProbe.errors) != 1 || waiterProbe.errors[0] != writeErr {
+			t.Errorf("waiter write failure errors = %v, want direct error %v", waiterProbe.errors, writeErr)
+		}
+		if waiterProbe.charged != leaderCharge {
+			t.Errorf("waiter write failure charge = %d, want held leader %d after waiter rollback", waiterProbe.charged, leaderCharge)
+		}
+		if waiterWriter.Code != http.StatusOK || waiterWriter.Body.String() != "router-prefix:" {
+			t.Errorf("waiter write failure changed the response: status %d, body %q", waiterWriter.Code, waiterWriter.Body.String())
+		}
+
+		leaderWriter.releaseWrite()
+		awaitCellRequest(t, leaderDone)
+		leaderProbe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if leaderWriter.Code != http.StatusOK || leaderWriter.Body.Len() != int(captureCharge) || leaderProbe.charged != leaderCharge {
+			t.Errorf("held leader exit = status %d, body %d, charge %d", leaderWriter.Code, leaderWriter.Body.Len(), leaderProbe.charged)
+		}
+		pins, releases, _ := runtime.counts()
+		if pins != 2 || releases != 2 || runtime.reads.Load() != 1 || fixture.cachedResponseCount(runtime) != 1 {
+			t.Errorf("waiter write failure owners = pins %d, releases %d, reads %d, entries %d", pins, releases, runtime.reads.Load(), fixture.cachedResponseCount(runtime))
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("waiter_refusal", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 2)
+		readStarted := make(chan struct{})
+		readGate := make(chan struct{})
+		releaseRead := cellReleaseOnCleanup(t, readGate)
+		runtime.onRead = func() {
+			if runtime.reads.Load() == 1 {
+				close(readStarted)
+				<-readGate
+			}
+		}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, leaderCharge, logging.NewLogger(nil))
+		leaderWriter := newBlockingCellWriter()
+		t.Cleanup(leaderWriter.releaseWrite)
+		leaderDone := serveCellRequestAsync(fixture.router, leaderWriter, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		awaitCellSignal(t, readStarted, "captured leader storage read")
+		waiterResponse := httptest.NewRecorder()
+		waiterGate := make(chan struct{})
+		releaseWaiter := cellReleaseOnCleanup(t, waiterGate)
+		waiterDone := serveCellRequestAsync(fixture.router, &gatedHeaderWriter{ResponseRecorder: waiterResponse, gate: waiterGate}, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		releaseRead()
+		awaitCellSignal(t, leaderWriter.started, "held leader response write")
+		// The flight finishes before the leader charges O, so hold the waiter until the leader is writing.
+		releaseWaiter()
+		awaitCellRequest(t, waiterDone)
+		if waiterResponse.Code != http.StatusServiceUnavailable || waiterResponse.Body.Len() != 0 || waiterResponse.Header().Get("Retry-After") != "1" {
+			t.Errorf("waiter refusal = status %d, body %d, Retry-After %q", waiterResponse.Code, waiterResponse.Body.Len(), waiterResponse.Header().Get("Retry-After"))
+		}
+		waiterProbe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if waiterProbe.charged != leaderCharge {
+			t.Errorf("waiter refusal charge = %d, want held leader baseline %d", waiterProbe.charged, leaderCharge)
+		}
+		if requests, charged := fixture.admission.Usage("cell-a"); requests != 1 || charged != leaderCharge {
+			t.Errorf("waiter refusal left requests %d and charge %d, want one leader at %d", requests, charged, leaderCharge)
+		}
+		leaderWriter.releaseWrite()
+		awaitCellRequest(t, leaderDone)
+		leaderProbe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if leaderWriter.Code != http.StatusOK || leaderProbe.charged != leaderCharge {
+			t.Errorf("refusal leader exit = status %d, charge %d, want 200 and %d", leaderWriter.Code, leaderProbe.charged, leaderCharge)
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	t.Run("inner_recheck_refusal_shared", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 2)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 2, cloneCharge-1, logging.NewLogger(nil))
+		key := controllerGenerationKey(runtime)
+		cancel, flightResult := startCanceledCellFlight(t, fixture.coalescer, key)
+		responses := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+		done := make([]<-chan struct{}, len(responses))
+		for i := range responses {
+			done[i] = serveCellRequestAsync(fixture.router, responses[i], cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		}
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
+		seedControllerResponse(t, runtime, key, retained)
+		cancel()
+		if err := awaitCellError(t, flightResult); !errors.Is(err, context.Canceled) {
+			t.Fatalf("managed flight error = %v, want context.Canceled", err)
+		}
+		for i := range responses {
+			awaitCellRequest(t, done[i])
+			if responses[i].Code != http.StatusServiceUnavailable || responses[i].Body.Len() != 0 || responses[i].Header().Get("Retry-After") != "1" {
+				t.Errorf("shared recheck waiter %d = status %d, body %d, Retry-After %q", i, responses[i].Code, responses[i].Body.Len(), responses[i].Header().Get("Retry-After"))
+			}
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			if probe.charged != 0 {
+				t.Errorf("shared recheck waiter %d charge = %d, want zero", i, probe.charged)
+			}
+		}
+		if runtime.reads.Load() != 0 {
+			t.Errorf("shared recheck unexpectedly captured: reads %d", runtime.reads.Load())
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+}
+
+func TestCacheRecheckCloneReservation(t *testing.T) {
+	accounting := warmControllerIdentityResponseAccounting(t)
+	cloneCharge := accounting.cloneCharge
+	retained := accounting.retained
+
+	t.Run("success", func(t *testing.T) {
+		runtime := newControllerIdentityRuntime(t)
+		runtime.exitProbe = make(chan controllerExitProbe, 1)
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, 2*cloneCharge, logging.NewLogger(nil))
+		key := controllerGenerationKey(runtime)
+		cancel, flightResult := startCanceledCellFlight(t, fixture.coalescer, key)
+		response := httptest.NewRecorder()
+		done := serveCellRequestAsync(fixture.router, response, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		seedControllerResponse(t, runtime, key, retained)
+		cancel()
+		if err := awaitCellError(t, flightResult); !errors.Is(err, context.Canceled) {
+			t.Fatalf("managed flight error = %v, want context.Canceled", err)
+		}
+		awaitCellRequest(t, done)
+		if response.Code != http.StatusOK || response.Body.String() != accounting.body {
+			t.Errorf("recheck success response = status %d, body %q", response.Code, response.Body.String())
+		}
+		probe := awaitControllerExitProbe(t, runtime.exitProbe)
+		if probe.charged != 2*cloneCharge || len(probe.errors) != 0 {
+			t.Errorf("recheck success exit = charge %d, errors %v, want %d and no errors", probe.charged, probe.errors, 2*cloneCharge)
+		}
+		if runtime.reads.Load() != 0 {
+			t.Errorf("recheck success unexpectedly captured: reads %d", runtime.reads.Load())
+		}
+		assertControllerAdmissionIdle(t, fixture, runtime)
+	})
+
+	for _, test := range []struct {
+		name             string
+		cancelAfterFirst bool
+		limit            int64
+	}{
+		{name: "second_charge_refusal", limit: cloneCharge},
+		{name: "cancellation_after_first_charge", cancelAfterFirst: true, limit: 2 * cloneCharge},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := newControllerIdentityRuntime(t)
+			runtime.exitProbe = make(chan controllerExitProbe, 1)
+			recheckCtx := newRecheckCancelContext(test.cancelAfterFirst)
+			runtime.onPin = recheckCtx.arm
+			var fixture cellRouterFixture
+			var afterFirstCharge atomic.Int64
+			recheckCtx.chargeReached = func() bool {
+				_, charged := fixture.admission.Usage("cell-a")
+				afterFirstCharge.Store(charged)
+				return charged == cloneCharge
+			}
+			fixture = newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, test.limit, logging.NewLogger(nil))
+			key := controllerGenerationKey(runtime)
+			cancel, flightResult := startCanceledCellFlight(t, fixture.coalescer, key)
+			response := httptest.NewRecorder()
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a").WithContext(recheckCtx)
+			done := serveCellRequestAsync(fixture.router, response, request)
+			require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+			seedControllerResponse(t, runtime, key, retained)
+			cancel()
+			if err := awaitCellError(t, flightResult); !errors.Is(err, context.Canceled) {
+				t.Fatalf("managed flight error = %v, want context.Canceled", err)
+			}
+			awaitCellRequest(t, done)
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			if charged := afterFirstCharge.Load(); charged != cloneCharge {
+				t.Errorf("charge after inner recheck = %d, want first return copy %d", charged, cloneCharge)
+			}
+			if test.cancelAfterFirst {
+				if response.Body.Len() != 0 {
+					t.Errorf("cancellation returned %d payload bytes, want none", response.Body.Len())
+				}
+			} else if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
+				t.Errorf("second-charge refusal = status %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
+			}
+			if probe.charged != 0 {
+				t.Errorf("recheck failure charge = %d, want zero after rollback", probe.charged)
+			}
+			assertControllerAdmissionIdle(t, fixture, runtime)
+		})
+	}
 }
 
 func TestOverloadRecoveryAfterStressRemoved(t *testing.T) {

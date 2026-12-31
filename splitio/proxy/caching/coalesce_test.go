@@ -780,6 +780,455 @@ func TestCacheMissCoalescingPerCellGenerationKey(t *testing.T) {
 	})
 }
 
+func TestCoalescerChargedCloneOrdering(t *testing.T) {
+	type result struct {
+		response  GenerationResponse
+		err       error
+		recovered any
+	}
+	awaitResult := func(t *testing.T, results <-chan result) result {
+		t.Helper()
+		select {
+		case got := <-results:
+			return got
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for coalescer result")
+			return result{}
+		}
+	}
+	awaitSignal := func(t *testing.T, signal <-chan struct{}, description string) {
+		t.Helper()
+		select {
+		case <-signal:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s", description)
+		}
+	}
+	releaseOnCleanup := func(t *testing.T, signal chan struct{}) func() {
+		t.Helper()
+		var once sync.Once
+		release := func() { once.Do(func() { close(signal) }) }
+		t.Cleanup(release)
+		return release
+	}
+	assertEmpty := func(t *testing.T, coalescer *Coalescer) {
+		t.Helper()
+		if stats := coalescer.Stats(); stats.Flights != 0 || stats.Waiters != 0 {
+			t.Fatalf("coalescer capacity leaked: %#v", stats)
+		}
+	}
+
+	t.Run("leader and waiter charge before cloning", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		response := cacheableGenerationResponse(key, "aa")
+		wantCharge := RetainedGenerationResponseSize(response)
+		started := make(chan struct{})
+		releaseSignal := make(chan struct{})
+		release := releaseOnCleanup(t, releaseSignal)
+		leaderResult := make(chan result, 1)
+		leaderChargeCalls := 0
+		var leaderChargeBytes int64
+		go func() {
+			got, err := coalescer.DoCharged(context.Background(), key, func(ctx context.Context) (GenerationResponse, error) {
+				close(started)
+				select {
+				case <-releaseSignal:
+				case <-ctx.Done():
+					return GenerationResponse{}, ctx.Err()
+				}
+				return response, nil
+			}, func(size int64) error {
+				leaderChargeCalls++
+				leaderChargeBytes = size
+				_ = coalescer.Stats()
+				response.Body[0] = 'L'
+				response.UpperCursors["flags"] = 2
+				return nil
+			})
+			leaderResult <- result{response: got, err: err}
+		}()
+		awaitSignal(t, started, "leader start")
+
+		waiterResult := make(chan result, 1)
+		waiterChargeCalls := 0
+		var waiterChargeBytes int64
+		var waiterStats CoalescerStats
+		go func() {
+			got, err := coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				t.Error("waiter ran without promotion")
+				return GenerationResponse{}, nil
+			}, func(size int64) error {
+				waiterChargeCalls++
+				waiterChargeBytes = size
+				waiterStats = coalescer.Stats()
+				if response.Body[0] == 'L' {
+					response.Body[1] = 'W'
+				}
+				response.UpperCursors["rules"] = 2
+				return nil
+			})
+			waiterResult <- result{response: got, err: err}
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		release()
+
+		leader := awaitResult(t, leaderResult)
+		waiter := awaitResult(t, waiterResult)
+		if leader.err != nil || string(leader.response.Body) != "La" || leader.response.UpperCursors["flags"] != 2 {
+			t.Fatalf("leader result = %#v, %v; want clone after leader charge", leader.response, leader.err)
+		}
+		if waiter.err != nil || string(waiter.response.Body) != "LW" || waiter.response.UpperCursors["rules"] != 2 {
+			t.Fatalf("waiter result = %#v, %v; want clone after waiter charge", waiter.response, waiter.err)
+		}
+		if leaderChargeCalls != 1 || waiterChargeCalls != 1 || leaderChargeBytes != wantCharge || waiterChargeBytes != wantCharge {
+			t.Fatalf("leader/waiter charges = %d/%d bytes %d/%d, want one charge of %d each", leaderChargeCalls, waiterChargeCalls, leaderChargeBytes, waiterChargeBytes, wantCharge)
+		}
+		if waiterStats.Waiters != 0 {
+			t.Fatalf("waiter charge ran before waiter release: %#v", waiterStats)
+		}
+		leader.response.Body[0] = 'X'
+		leader.response.UpperCursors["flags"] = 99
+		if response.Body[0] != 'L' || response.UpperCursors["flags"] != 2 || waiter.response.Body[0] != 'L' {
+			t.Fatal("leader result aliases the flight or waiter response")
+		}
+		waiter.response.Body[1] = 'X'
+		waiter.response.UpperCursors["rules"] = 99
+		if response.Body[1] != 'W' || response.UpperCursors["rules"] != 2 {
+			t.Fatal("waiter result aliases the flight response")
+		}
+		assertEmpty(t, coalescer)
+	})
+
+	t.Run("leader refusal finishes flight for succeeding waiter", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		refused := errors.New("leader charge refused")
+		started := make(chan struct{})
+		releaseSignal := make(chan struct{})
+		release := releaseOnCleanup(t, releaseSignal)
+		leaderResult := make(chan result, 1)
+		go func() {
+			got, err := coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				close(started)
+				<-releaseSignal
+				return cacheableGenerationResponse(key, "shared"), nil
+			}, func(int64) error { return refused })
+			leaderResult <- result{response: got, err: err}
+		}()
+		awaitSignal(t, started, "leader start")
+
+		waiterResult := make(chan result, 1)
+		waiterCharges := 0
+		go func() {
+			got, err := coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				t.Error("waiter ran without promotion")
+				return GenerationResponse{}, nil
+			}, func(int64) error {
+				waiterCharges++
+				return nil
+			})
+			waiterResult <- result{response: got, err: err}
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		release()
+
+		leader := awaitResult(t, leaderResult)
+		require.Equal(t, GenerationResponse{}, leader.response)
+		if leader.err != refused {
+			t.Fatalf("leader refusal error = %v, want original refusal", leader.err)
+		}
+		waiter := awaitResult(t, waiterResult)
+		if waiter.err != nil || string(waiter.response.Body) != "shared" || waiterCharges != 1 {
+			t.Fatalf("waiter after leader refusal = %q, %v, charges %d", waiter.response.Body, waiter.err, waiterCharges)
+		}
+		assertEmpty(t, coalescer)
+	})
+
+	t.Run("failed flight waiters preserve charged and ordinary contracts", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 2})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		flightErr := errors.New("flight failed with response")
+		response := cacheableGenerationResponse(key, "fa")
+		started := make(chan struct{})
+		releaseSignal := make(chan struct{})
+		release := releaseOnCleanup(t, releaseSignal)
+		leaderResult := make(chan result, 1)
+		go func() {
+			got, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				close(started)
+				<-releaseSignal
+				return response, flightErr
+			})
+			leaderResult <- result{response: got, err: err}
+		}()
+		awaitSignal(t, started, "leader start")
+
+		chargedResult := make(chan result, 1)
+		chargedCalls := 0
+		go func() {
+			got, err := coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				t.Error("charged waiter ran without promotion")
+				return GenerationResponse{}, nil
+			}, func(int64) error {
+				chargedCalls++
+				return nil
+			})
+			chargedResult <- result{response: got, err: err}
+		}()
+		ordinaryResult := make(chan result, 1)
+		go func() {
+			got, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				t.Error("ordinary waiter ran without promotion")
+				return GenerationResponse{}, nil
+			})
+			ordinaryResult <- result{response: got, err: err}
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 2 }, 2*time.Second, time.Millisecond)
+		release()
+
+		leader := awaitResult(t, leaderResult)
+		charged := awaitResult(t, chargedResult)
+		ordinary := awaitResult(t, ordinaryResult)
+		if leader.err != flightErr || string(leader.response.Body) != "fa" {
+			t.Fatalf("ordinary leader = %q, %v", leader.response.Body, leader.err)
+		}
+		require.Equal(t, GenerationResponse{}, charged.response)
+		if charged.err != flightErr || chargedCalls != 0 {
+			t.Fatalf("charged failed-flight waiter = %#v, %v, charges %d", charged.response, charged.err, chargedCalls)
+		}
+		if ordinary.err != flightErr || string(ordinary.response.Body) != "fa" {
+			t.Fatalf("ordinary failed-flight waiter = %q, %v", ordinary.response.Body, ordinary.err)
+		}
+		ordinary.response.Body[0] = 'X'
+		ordinary.response.Header.Set("Content-Type", "text/plain")
+		ordinary.response.UpperCursors["flags"] = 99
+		if leader.response.Body[0] != 'f' || response.Body[0] != 'f' ||
+			response.Header.Get("Content-Type") != "application/json" || response.UpperCursors["flags"] != 1 {
+			t.Fatal("ordinary waiter clone aliases another response")
+		}
+		assertEmpty(t, coalescer)
+	})
+
+	t.Run("charged leader preserves flight error", func(t *testing.T) {
+		refused := errors.New("charge refused")
+		for _, tc := range []struct {
+			name      string
+			chargeErr error
+			wantBody  string
+		}{
+			{name: "successful charge returns independent response", wantBody: "La"},
+			{name: "flight error wins over refused charge", chargeErr: refused},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+				require.NoError(t, err)
+				key := testGenerationKey(t)
+				response := cacheableGenerationResponse(key, "aa")
+				wantCharge := RetainedGenerationResponseSize(response)
+				flightErr := errors.New("flight error")
+				chargeCalls := 0
+				var chargedBytes int64
+				got, err := coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+					return response, flightErr
+				}, func(size int64) error {
+					chargeCalls++
+					chargedBytes = size
+					response.Body[0] = 'L'
+					response.UpperCursors["flags"] = 2
+					return tc.chargeErr
+				})
+				if err != flightErr {
+					t.Fatalf("DoCharged() error = %v, want original flight error %v", err, flightErr)
+				}
+				if chargeCalls != 1 || chargedBytes != wantCharge {
+					t.Fatalf("charge calls/bytes = %d/%d, want 1/%d", chargeCalls, chargedBytes, wantCharge)
+				}
+				if tc.chargeErr != nil {
+					require.Equal(t, GenerationResponse{}, got)
+				} else {
+					if string(got.Body) != tc.wantBody || got.UpperCursors["flags"] != 2 {
+						t.Fatalf("charged leader response = %#v, want post-charge clone", got)
+					}
+					got.Body[1] = 'X'
+					got.UpperCursors["flags"] = 99
+					if response.Body[1] != 'a' || response.UpperCursors["flags"] != 2 {
+						t.Fatal("charged leader result aliases the flight response")
+					}
+				}
+				assertEmpty(t, coalescer)
+			})
+		}
+	})
+
+	t.Run("charged cancellation returns context error", func(t *testing.T) {
+		t.Run("leader", func(t *testing.T) {
+			coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+			require.NoError(t, err)
+			key := testGenerationKey(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan struct{})
+			leaderResult := make(chan result, 1)
+			chargeCalls := 0
+			go func() {
+				got, err := coalescer.DoCharged(ctx, key, func(ctx context.Context) (GenerationResponse, error) {
+					close(started)
+					<-ctx.Done()
+					return cacheableGenerationResponse(key, "cancelled"), ctx.Err()
+				}, func(int64) error {
+					chargeCalls++
+					return nil
+				})
+				leaderResult <- result{response: got, err: err}
+			}()
+			awaitSignal(t, started, "leader start")
+			cancel()
+			got := awaitResult(t, leaderResult)
+			if got.err != context.Canceled || got.response.Body != nil || chargeCalls != 0 {
+				t.Fatalf("cancelled charged leader = %#v, %v, charges %d", got.response, got.err, chargeCalls)
+			}
+			assertEmpty(t, coalescer)
+		})
+		t.Run("waiter", func(t *testing.T) {
+			coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+			require.NoError(t, err)
+			key := testGenerationKey(t)
+			started := make(chan struct{})
+			releaseSignal := make(chan struct{})
+			release := releaseOnCleanup(t, releaseSignal)
+			leaderResult := make(chan result, 1)
+			go func() {
+				got, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+					close(started)
+					<-releaseSignal
+					return cacheableGenerationResponse(key, "leader"), nil
+				})
+				leaderResult <- result{response: got, err: err}
+			}()
+			awaitSignal(t, started, "leader start")
+
+			waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+			defer cancelWaiter()
+			waiterResult := make(chan result, 1)
+			chargeCalls := 0
+			go func() {
+				got, err := coalescer.DoCharged(waiterCtx, key, func(context.Context) (GenerationResponse, error) {
+					t.Error("cancelled waiter ran without promotion")
+					return GenerationResponse{}, nil
+				}, func(int64) error {
+					chargeCalls++
+					return nil
+				})
+				waiterResult <- result{response: got, err: err}
+			}()
+			require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+			cancelWaiter()
+			waiter := awaitResult(t, waiterResult)
+			if waiter.err != context.Canceled || waiter.response.Body != nil || chargeCalls != 0 {
+				t.Fatalf("cancelled charged waiter = %#v, %v, charges %d", waiter.response, waiter.err, chargeCalls)
+			}
+			release()
+			if leader := awaitResult(t, leaderResult); leader.err != nil {
+				t.Fatal(leader.err)
+			}
+			assertEmpty(t, coalescer)
+		})
+	})
+
+	t.Run("leader charge panic finishes once and promotes", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		started := make(chan struct{})
+		releaseSignal := make(chan struct{})
+		release := releaseOnCleanup(t, releaseSignal)
+		leaderResult := make(chan result, 1)
+		go func() {
+			defer func() { leaderResult <- result{recovered: recover()} }()
+			_, _ = coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				close(started)
+				<-releaseSignal
+				return cacheableGenerationResponse(key, "panic"), nil
+			}, func(int64) error {
+				panic("leader charge panic")
+			})
+		}()
+		awaitSignal(t, started, "leader start")
+
+		waiterResult := make(chan result, 1)
+		waiterCharges := 0
+		go func() {
+			got, err := coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				return cacheableGenerationResponse(key, "healthy"), nil
+			}, func(int64) error {
+				waiterCharges++
+				return nil
+			})
+			waiterResult <- result{response: got, err: err}
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		release()
+		if leader := awaitResult(t, leaderResult); leader.recovered != "leader charge panic" {
+			t.Fatalf("leader recovered panic = %#v", leader.recovered)
+		}
+		waiter := awaitResult(t, waiterResult)
+		if waiter.err != nil || string(waiter.response.Body) != "healthy" || waiterCharges != 1 {
+			t.Fatalf("promoted waiter = %q, %v, charges %d", waiter.response.Body, waiter.err, waiterCharges)
+		}
+		assertEmpty(t, coalescer)
+	})
+
+	t.Run("waiter charge panic preserves progress", func(t *testing.T) {
+		coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 1})
+		require.NoError(t, err)
+		key := testGenerationKey(t)
+		started := make(chan struct{})
+		releaseSignal := make(chan struct{})
+		release := releaseOnCleanup(t, releaseSignal)
+		leaderResult := make(chan result, 1)
+		go func() {
+			got, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				close(started)
+				<-releaseSignal
+				return cacheableGenerationResponse(key, "leader"), nil
+			})
+			leaderResult <- result{response: got, err: err}
+		}()
+		awaitSignal(t, started, "leader start")
+
+		waiterResult := make(chan result, 1)
+		go func() {
+			defer func() { waiterResult <- result{recovered: recover()} }()
+			_, _ = coalescer.DoCharged(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+				t.Error("waiter ran without promotion")
+				return GenerationResponse{}, nil
+			}, func(int64) error {
+				_ = coalescer.Stats()
+				panic("waiter charge panic")
+			})
+		}()
+		require.Eventually(t, func() bool { return coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
+		release()
+		if waiter := awaitResult(t, waiterResult); waiter.recovered != "waiter charge panic" {
+			t.Fatalf("waiter recovered panic = %#v", waiter.recovered)
+		}
+		if leader := awaitResult(t, leaderResult); leader.err != nil {
+			t.Fatal(leader.err)
+		}
+		assertEmpty(t, coalescer)
+
+		later, err := coalescer.Do(context.Background(), key, func(context.Context) (GenerationResponse, error) {
+			return cacheableGenerationResponse(key, "later"), nil
+		})
+		if err != nil || string(later.Body) != "later" {
+			t.Fatalf("later Do() = %q, %v", later.Body, err)
+		}
+		assertEmpty(t, coalescer)
+	})
+}
 func TestCoalescerSharesLeaderDeadlineErrorWithHealthyContext(t *testing.T) {
 	coalescer, err := NewCoalescer(CoalescerLimits{MaxFlights: 1, MaxWaiters: 2})
 	require.NoError(t, err)

@@ -131,6 +131,9 @@ func (c *Coalescer) waitOnFlight(ctx context.Context, key GenerationKey, flight 
 			response := flight.response
 			err := flight.err
 			c.mu.Unlock()
+			if charge != nil && err != nil {
+				return GenerationResponse{}, err
+			}
 			cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
 			if chargeErr != nil {
 				return GenerationResponse{}, chargeErr
@@ -173,13 +176,16 @@ func (c *Coalescer) executeLeader(ctx context.Context, key GenerationKey, flight
 		finished = true
 		return GenerationResponse{}, err
 	}
+	cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
 	c.finish(key, flight, response, err, false)
 	finished = true
-	cloned, chargeErr := cloneGenerationResponseCharged(response, charge)
+	if err != nil {
+		return cloned, err
+	}
 	if chargeErr != nil {
 		return GenerationResponse{}, chargeErr
 	}
-	return cloned, err
+	return cloned, nil
 }
 
 func (c *Coalescer) finish(key GenerationKey, flight *generationFlight, response GenerationResponse, err error, promote bool) {
