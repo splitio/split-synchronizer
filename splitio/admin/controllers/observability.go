@@ -96,17 +96,17 @@ type redisStateBody struct {
 }
 
 var redisErrorTexts = map[string]string{
-	"redis-unavailable":    "Redis is unavailable",
-	"lease-acquire-failed": "Cannot acquire the Redis writer lease",
-	"redis-read-only":      "Redis endpoint is read-only",
-	"environment-mismatch": "Redis state belongs to another environment",
-	"writer-start-failed":  "Redis writer could not start",
-	"writer-unhealthy":     "Redis writes are degraded",
-	"lease-self-fenced":    "Redis writer self-fenced",
-	"lease-lost":           "Redis writer lease was lost",
-	"lease-renew-failed":   "Redis writer lease renewal failed",
-	"writer-stopped":       "Redis writer stopped unexpectedly",
-	"role-loop-stopped":    "Redis writer role loop stopped unexpectedly",
+	redisstate.ErrorCodeRedisUnavailable:    "Redis is unavailable",
+	redisstate.ErrorCodeLeaseAcquireFailed:  "Cannot acquire the Redis writer lease",
+	redisstate.ErrorCodeRedisReadOnly:       "Redis endpoint is read-only",
+	redisstate.ErrorCodeEnvironmentMismatch: "Redis state belongs to another environment",
+	redisstate.ErrorCodeWriterStartFailed:   "Redis writer could not start",
+	redisstate.ErrorCodeWriterUnhealthy:     "Redis writes are degraded",
+	redisstate.ErrorCodeLeaseSelfFenced:     "Redis writer self-fenced",
+	redisstate.ErrorCodeLeaseLost:           "Redis writer lease was lost",
+	redisstate.ErrorCodeLeaseRenewFailed:    "Redis writer lease renewal failed",
+	redisstate.ErrorCodeWriterStopped:       "Redis writer stopped unexpectedly",
+	redisstate.ErrorCodeRoleLoopStopped:     "Redis writer role loop stopped unexpectedly",
 }
 
 // redisErrorUnknownText covers a code that has no entry above, so a newly added errorCode never shows a blank lastError.

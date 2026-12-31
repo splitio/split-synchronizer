@@ -4610,6 +4610,41 @@ func TestPurgeInvalidRepairRechecksOrphanBeforeClearingHealth(t *testing.T) {
 	assert.False(t, w.Status().Healthy, "the still-invalid orphan must keep the writer unhealthy")
 }
 
+func TestPurgeInvalidRepairKeepsInvalidSegmentNameDegraded(t *testing.T) {
+	opts := wtOptions()
+	opts.MaxAttempts = 1
+	e := newWtEnv(t, opts)
+	tick := e.manualTick()
+	var passes atomic.Int64
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 7, onFlags: func() { passes.Add(1) }}
+	e.client.purgeFail = func(int, wtCall) error {
+		return fmt.Errorf("ERR user_script:12: %s member=%q", PurgeInvalidMarker, "broken")
+	}
+	require.NoError(t, e.w.Start(src))
+	wtWaitUntil(t, "the initial purge-invalid refusal", func() bool {
+		return passes.Load() == 1 && len(e.client.purgeEvals()) == 1 && !e.w.Status().Healthy
+	})
+
+	src.segs = []SegmentState{{Name: "bad*name", Active: wtKeyMap(wtKeysOf(2, "k"), 1), ChangeNumber: 1}}
+	e.client.purgeFail = nil
+	e.clock.Add(slowResyncInterval)
+	e.sendTick(tick)
+	wtWaitUntil(t, "the repair resync and successful purge recheck", func() bool {
+		return passes.Load() == 2 && len(e.client.purgeEvals()) >= 3
+	})
+	e.settleTicks(tick)
+	assert.False(t, e.w.Status().Healthy, "an invalid segment name seen by the repair keeps health degraded")
+	e.w.mtx.Lock()
+	assert.Equal(t, invalidSegmentNameReason, e.w.degradedReason)
+	e.w.mtx.Unlock()
+
+	src.segs = []SegmentState{{Name: "valid", Active: wtKeyMap(wtKeysOf(2, "v"), 2), ChangeNumber: 2}}
+	e.w.RequestResync()
+	wtWaitUntil(t, "the clean resync after the source is fixed", func() bool {
+		return passes.Load() == 3 && e.w.Status().Healthy
+	})
+}
+
 func TestPurgeInvalidStatusIgnoresHostileMemberText(t *testing.T) {
 	for _, text := range []string{"ACL failure", "has no permissions", "OOM command not allowed"} {
 		t.Run(text, func(t *testing.T) {
@@ -6222,4 +6257,78 @@ func TestWriterPurgeInvalidIsPermanent(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestWriterStartsUnhealthyUntilInitialCleanResync(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	assert.True(t, e.w.Status().Healthy, "a writer without a Source has no initial sync")
+	e.stop()
+
+	e = newWtEnv(t, wtOptions())
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	src := &wtSource{flags: wtFlags("a"), flagsCn: 1, onFlags: func() {
+		once.Do(func() {
+			close(reading)
+			<-release
+		})
+	}}
+	require.NoError(t, e.w.Start(src))
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the initial resync did not start")
+	}
+	st := e.w.Status()
+	assert.False(t, st.Healthy, "a Source-backed writer is unhealthy before its first clean resync")
+	assert.Equal(t, "initial sync", st.LastError)
+	close(release)
+	wtWaitUntil(t, "the first clean resync clears the initial sync", func() bool {
+		st := e.w.Status()
+		return st.Healthy && st.PendingChanges == 0
+	})
+	assert.Empty(t, e.w.Status().LastError)
+}
+
+// TestWriterDropsEmptyFlagAndRBSNames keeps entities with an empty name out of Redis, both from a live change and from
+// a resync, and still writes the entities that have a name.
+func TestWriterDropsEmptyFlagAndRBSNames(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.w.PutFlags([]dtos.SplitDTO{wtFlag("", 5, statusActive), wtFlag("live", 5, statusActive)}, nil, 5)
+	e.w.PutRuleBasedSegments([]dtos.RuleBasedSegmentDTO{{Name: "", ChangeNumber: 5, Status: statusActive}}, nil, 5)
+	require.NoError(t, e.w.Start(nil))
+	wtWaitUntil(t, "live writes", func() bool { return e.client.count() == 2 && e.w.Status().PendingChanges == 0 })
+	e.stop()
+
+	names := map[string]bool{}
+	for _, c := range e.client.evals() {
+		assert.Equal(t, noCursor, wtFlagCursor(c.args), "a dropped live name must hold the cursor")
+		for _, en := range wtEntities(c.args) {
+			names[en.name] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"live": true}, names, "live changes with an empty name are dropped")
+	assert.Contains(t, e.log.errorText(), "empty name", "the dropped live names are logged")
+
+	r := newWtEnv(t, wtOptions())
+	src := &wtSource{
+		flags:   []dtos.SplitDTO{wtFlag("", 3, statusActive), wtFlag("resynced", 3, statusActive)},
+		flagsCn: 3,
+		rbs:     []dtos.RuleBasedSegmentDTO{{Name: "", ChangeNumber: 3, Status: statusActive}},
+		rbsCn:   3,
+	}
+	require.NoError(t, r.w.resync(src))
+	r.stop()
+
+	resynced := map[string]bool{}
+	assert.True(t, r.w.skipsSeen, "a dropped resync name makes the pass not clean")
+	for _, c := range r.client.evals() {
+		assert.Equal(t, noCursor, wtFlagCursor(c.args), "a dropped resync name must hold the cursor")
+		for _, en := range wtEntities(c.args) {
+			resynced[en.name] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"resynced": true}, resynced, "resync drops entities with an empty name")
+	assert.Contains(t, r.log.errorText(), "empty name", "the dropped resync names are logged")
 }

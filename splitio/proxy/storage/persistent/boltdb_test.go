@@ -790,3 +790,56 @@ func TestMoveToErrorDoesNotBackslashQuoteDirectoryPath(t *testing.T) {
 		t.Errorf("MoveTo error backslash-quotes the directory path: %s", err)
 	}
 }
+
+func TestMoveToLockTimeoutSaysInUse(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	putMoveTestValue(t, db, "candidate")
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	locked, err := bolt.Open(destination, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open locked destination: %v", err)
+	}
+	t.Cleanup(func() {
+		// Cleanup is best-effort after the explicit lock release.
+		_ = locked.Close()
+	})
+
+	err = db.MoveTo(destination)
+	if err == nil {
+		t.Fatal("MoveTo accepted a locked database")
+	}
+	if !strings.Contains(err.Error(), "in use") {
+		t.Errorf("MoveTo error = %q, want in-use remedy", err)
+	}
+	if strings.Contains(err.Error(), "delete") {
+		t.Errorf("MoveTo error = %q, must not suggest deleting a locked file", err)
+	}
+	if err := locked.Close(); err != nil {
+		t.Fatalf("unlock destination: %v", err)
+	}
+	requireMoveTestValue(t, db, "candidate")
+	requireNoMoveTempFiles(t, destination)
+}
+
+func TestDiscardNeverDeletesUserSuppliedSnapshot(t *testing.T) {
+	seed := newMoveTestWrapper(t)
+	putMoveTestValue(t, seed, "user")
+	userPath := filepath.Join(t.TempDir(), "user.snapshot")
+	if err := seed.MoveTo(userPath); err != nil {
+		t.Fatalf("MoveTo user file: %v", err)
+	}
+	if err := seed.Discard(); err != nil {
+		t.Fatalf("Discard seed: %v", err)
+	}
+
+	db, err := NewBoltWrapper(userPath, nil)
+	if err != nil {
+		t.Fatalf("open user snapshot: %v", err)
+	}
+	if err := db.Discard(); err != nil {
+		t.Fatalf("Discard user snapshot: %v", err)
+	}
+	if _, err := os.Stat(userPath); err != nil {
+		t.Fatalf("user snapshot removed by Discard: %v", err)
+	}
+}

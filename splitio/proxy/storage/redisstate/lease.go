@@ -46,6 +46,10 @@ local cur = redis.call('GET', KEYS[1])
 if cur ~= false and cur ~= ARGV[1] then
   return {0, 0, cur}
 end
+local fence = redis.call('HGET', KEYS[2], 'fence')
+if fence ~= false and (not isint(fence) or tonumber(fence) <= 0) then
+  error('PROXY_FENCE_INVALID')
+end
 if stored == false then
   redis.call('HSET', KEYS[2], 'fingerprint', ARGV[2])
 end
@@ -199,6 +203,21 @@ func (c *LeaseClient) ConfigGet(parameter string) (string, error) {
 		return "", fmt.Errorf("config get %s: %w", parameter, err)
 	}
 	return values[parameter], nil
+}
+
+// ZScore returns the score of member in the sorted set key, given with its full prefixed name. found is false when the
+// member is absent. It is bound by LeaseCallBound.
+func (c *LeaseClient) ZScore(key, member string) (score float64, found bool, err error) {
+	ctx, cancel := withBound(context.Background())
+	defer cancel()
+	score, err = c.client.ZScore(ctx, key, member).Result()
+	if errors.Is(err, goredis.Nil) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("zscore %s: %w", key, err)
+	}
+	return score, true, nil
 }
 
 // Renew extends the lease for owner and returns the current fence. ErrLeaseLost means the lease is no longer owned by

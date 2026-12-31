@@ -45,7 +45,7 @@ var (
 	ErrMissingIdentity = errors.New("an api key or a namespace is required to name the redis state")
 )
 
-// Keys builds every Redis key name used by the proxy state of one environment
+// Keys builds every Redis key name used by the proxy state of one environment. The zero value is not usable: build it with NewKeys.
 type Keys struct {
 	env    string
 	prefix string

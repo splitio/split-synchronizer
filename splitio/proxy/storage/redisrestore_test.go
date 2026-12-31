@@ -1032,3 +1032,65 @@ func TestRestoredSegmentTombstoneMatchesBoltChangesSince(t *testing.T) {
 		assert.Equal(t, want.Till, got.Till, "since %d: till matches", since)
 	}
 }
+
+// A cap is kept only for a group with an entry above its committed cursor. Here the flags sit at their cursor and only
+// one segment is above its cursor, so only that segment keeps a cap.
+func TestRestoreCapsOnlyGroupsAboveCursor(t *testing.T) {
+	st := newRestoreStores(t)
+
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		Flags:                  []dtos.SplitDTO{{Name: "f1", ChangeNumber: 2, Status: "ACTIVE", TrafficTypeName: "ttt"}},
+		RuleBasedSegments:      []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 8, Status: "ACTIVE"}},
+		FlagCursor:             5,
+		RuleBasedSegmentCursor: 2,
+		SegmentCursors:         map[string]int64{"below": 6, "above": 6},
+		Segments: []redisstate.SegmentState{
+			{Name: "below", Active: map[string]int64{"a": 4}, ChangeNumber: 4},
+			{Name: "above", Active: map[string]int64{"b": 9}, ChangeNumber: 9},
+		},
+	}
+
+	require.Nil(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+	require.Nil(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+	require.NoError(t, ReleaseSettledCaps(state, st.splits, st.rbs, st.segs))
+
+	assert.False(t, st.splits.RestoreCapActive(), "no flag above the cursor, so no flag cap")
+	assert.True(t, st.rbs.RestoreCapActive(), "rule-based segment above the cursor keeps its cap")
+	assert.True(t, st.segs.RestoreCapActive(), "segment above the cursor keeps its cap")
+
+	below, err := st.segs.ChangesSince("below", 6)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), below.Till, "segment below its cursor is served at the cursor")
+
+	above, err := st.segs.ChangesSince("above", 6)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), above.Till, "segment above its cursor is capped at the cursor")
+}
+
+// since=-1 respects a kept cap: a later write above the cursor does not move the till served for the full snapshot.
+func TestRestoreCapAppliesToSinceMinusOne(t *testing.T) {
+	st := newRestoreStores(t)
+
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		Flags:                  []dtos.SplitDTO{{Name: "f1", ChangeNumber: 9, Status: "ACTIVE", TrafficTypeName: "ttt"}},
+		RuleBasedSegments:      []dtos.RuleBasedSegmentDTO{{Name: "rb1", ChangeNumber: 9, Status: "ACTIVE"}},
+		FlagCursor:             5,
+		RuleBasedSegmentCursor: 5,
+	}
+
+	require.Nil(t, restoreFromRedisState(state, st.splits, st.rbs, st.segs))
+	require.Nil(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+
+	st.splits.Update([]dtos.SplitDTO{{Name: "f2", ChangeNumber: 12, Status: "ACTIVE", TrafficTypeName: "ttt"}}, nil, 12)
+	require.NoError(t, st.rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb2", ChangeNumber: 12, Status: "ACTIVE"}}, nil, 12))
+
+	flags, err := st.splits.ChangesSince(-1, nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), flags.Till, "full flag payload is capped at the flags cursor")
+
+	rbs, err := st.rbs.ChangesSince(-1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), rbs.Till, "full rule-based segment payload is capped at the cursor")
+}

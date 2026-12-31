@@ -211,7 +211,7 @@ func TestWriterLostWriteSchedulesResync(t *testing.T) {
 
 	st := e.w.Status()
 	assert.False(t, st.Healthy)
-	assert.Equal(t, "unknown", st.ErrorClass)
+	assert.Equal(t, "lost-write", st.ErrorClass)
 	assert.Contains(t, st.LastError, lostWriteTestMarker)
 	assert.Equal(t, int64(1), st.DroppedChanges)
 	assert.Equal(t, 3, e.client.count(), "a lost write is not retried")
@@ -803,4 +803,13 @@ func TestMalformedCursorWithLeaseIsRefusedAndRepaired(t *testing.T) {
 			assert.Equal(t, 2, src.flagsCalls, "exactly one additional repair pass runs")
 		})
 	}
+}
+
+func TestLostWriteStatusClassAndAdminText(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	e.w.recordLostWrite("flag write", lostWriteTestError())
+	st := e.w.Status()
+	assert.Equal(t, "lost-write", st.ErrorClass, "a lost acknowledged write has its own stable class")
+	assert.Contains(t, st.LastError, lostWriteTestMarker)
+	assert.Contains(t, e.log.warnText(), "lost an acknowledged cursor")
 }

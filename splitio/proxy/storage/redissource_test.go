@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/internal/testenv"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 
@@ -454,7 +456,7 @@ func TestRedisStateSourceServesPushedActiveRBSFromRemoveList(t *testing.T) {
 
 	// the streaming path of go-split-commons hands an ACTIVE segment over in the remove list
 	assert.Nil(t, rbs.Update(nil, []dtos.RuleBasedSegmentDTO{{Name: "rb", ChangeNumber: 6, Status: "ACTIVE"}}, 6))
-	assert.Empty(t, rbs.All())
+	assert.Len(t, rbs.All(), 1)
 
 	all, cn, err := source.RuleBasedSegments()
 	require.Nil(t, err)
@@ -465,10 +467,7 @@ func TestRedisStateSourceServesPushedActiveRBSFromRemoveList(t *testing.T) {
 	all, _, err = source.RuleBasedSegments()
 	require.Nil(t, err)
 	assert.Equal(t, map[string]string{"rb": "ARCHIVED"}, rbStatuses(all))
-	rbs.mtx.Lock()
-	_, tracked := rbs.pushedActive["rb"]
-	rbs.mtx.Unlock()
-	assert.False(t, tracked, "the pushed ACTIVE entry is forgotten on the next update of its name, not only masked by the snapshot")
+	assert.Empty(t, rbs.All())
 }
 
 func TestRedisStateSourceServesOutOfSetFlagFromRemoveListAsArchived(t *testing.T) {
@@ -574,6 +573,9 @@ func TestResyncDoesNotTombstoneFailedBoltRowsAfterCursorAdvance(t *testing.T) {
 	pingErr := raw.Ping(pctx).Err()
 	cancel()
 	if pingErr != nil {
+		if testenv.CIEnabled(os.Getenv("CI")) {
+			t.Fatalf("redis is required on localhost:6379 in CI: %v", pingErr)
+		}
 		t.Skipf("redis is not reachable on localhost:6379: %v", pingErr)
 	}
 

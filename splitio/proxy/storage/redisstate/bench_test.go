@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,13 +124,17 @@ func (l benchLogger) Info(msg ...interface{})    {}
 func (l benchLogger) Debug(msg ...interface{})   {}
 func (l benchLogger) Verbose(msg ...interface{}) {}
 
+// benchNamespaceSeq makes every benchEnv namespace unique within the process
+var benchNamespaceSeq atomic.Int64
+
 type benchEnv struct {
 	w    *Writer
 	meta func() (map[string]string, error)
 	keys Keys
 }
 
-// newBenchEnv connects to the local Redis, clears the bench namespace and builds a Writer (not started)
+// newBenchEnv connects to the local Redis, uses a namespace of its own and builds a Writer (not started). The
+// namespace keys are removed at cleanup.
 func newBenchEnv(b testing.TB) benchEnv {
 	raw, err := redis.NewClient(&redis.UniversalOptions{Addrs: []string{benchRedisAddr()}})
 	if err != nil {
@@ -141,10 +147,16 @@ func newBenchEnv(b testing.TB) benchEnv {
 	if err != nil {
 		b.Fatalf("prefixed client: %v", err)
 	}
-	keys, err := NewKeys(client.Prefix(), "", benchNamespace)
+	namespace := fmt.Sprintf("%s-%d-%d", benchNamespace, os.Getpid(), benchNamespaceSeq.Add(1))
+	keys, err := NewKeys(client.Prefix(), "", namespace)
 	if err != nil {
 		b.Fatalf("keys: %v", err)
 	}
+	b.Cleanup(func() {
+		if err := client.Eval(realRedisWipeScript, nil, keys.base+"*"); err != nil {
+			b.Errorf("wipe bench namespace: %v", err)
+		}
+	})
 	if err := client.Eval(seedLeaseScript, []string{keys.Lease(), keys.Meta()}, testOwner, testToken); err != nil {
 		b.Fatalf("seed lease: %v", err)
 	}
@@ -206,10 +218,10 @@ func benchKeys(n int) []string {
 
 func BenchmarkWritePutFlag(b *testing.B) {
 	env := newBenchEnv(b)
+	b.Cleanup(env.w.Stop)
 	if err := env.w.Start(nil); err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(env.w.Stop)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		env.w.PutFlags([]dtos.SplitDTO{benchFlag(int64(i + 1))}, nil, int64(i+1))
@@ -224,10 +236,10 @@ func BenchmarkWriteSegmentChunk(b *testing.B) {
 	}{{"1key", 1}, {"1000keys", 1000}} {
 		b.Run(tc.name, func(b *testing.B) {
 			env := newBenchEnv(b)
+			b.Cleanup(env.w.Stop)
 			if err := env.w.Start(nil); err != nil {
 				b.Fatal(err)
 			}
-			b.Cleanup(env.w.Stop)
 			adds := benchKeys(tc.keys)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -268,11 +280,18 @@ func BenchmarkResyncExampleProfile(b *testing.B) {
 			}
 		}
 	}()
+	stopSampling := sync.OnceFunc(func() {
+		close(stopSampler)
+		<-samplerDone
+	})
+	b.Cleanup(stopSampling)
 
 	var elapsed time.Duration
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
 		env := newBenchEnv(b)
+		stopWriter := sync.OnceFunc(env.w.Stop)
+		b.Cleanup(stopWriter)
 		b.StartTimer()
 		start := time.Now()
 		if err := env.w.Start(src); err != nil {
@@ -281,11 +300,10 @@ func BenchmarkResyncExampleProfile(b *testing.B) {
 		waitSegmentCursor(b, env, last.Name, last.ChangeNumber)
 		elapsed += time.Since(start)
 		b.StopTimer()
-		env.w.Stop()
+		stopWriter()
 		b.StartTimer()
 	}
-	close(stopSampler)
-	<-samplerDone
+	stopSampling()
 	b.ReportMetric(elapsed.Seconds()/float64(b.N), "resync_s")
 	b.ReportMetric(float64(totalKeys)*float64(b.N)/elapsed.Seconds(), "keys/s")
 	b.ReportMetric(baseMiB, "base_heap_MiB")
@@ -312,4 +330,24 @@ func TestBenchProfileGenerator(t *testing.T) {
 	assert.Equal(t, segments, segCount, "segment count")
 	assert.Equal(t, bigSegments, bigCount, "big segment count")
 	assert.Equal(t, bigSegments*keysPerBig, bigKeys, "total keys of big segments")
+}
+
+func TestBenchNamespaceIsUniqueAndCleaned(t *testing.T) {
+	requireRedis(t)
+	raw, err := redis.NewClient(&redis.UniversalOptions{Addrs: []string{benchRedisAddr()}})
+	require.NoError(t, err)
+
+	var leases []string
+	t.Run("two envs in one test", func(t *testing.T) {
+		first := newBenchEnv(t)
+		second := newBenchEnv(t)
+		assert.NotEqual(t, first.keys.Env(), second.keys.Env(), "each env gets its own namespace")
+		leases = append(leases, first.keys.Lease(), second.keys.Lease())
+		for _, lease := range leases {
+			assert.Equal(t, int64(1), raw.Exists(lease).Int(), "the env seeds its lease")
+		}
+	})
+	for _, lease := range leases {
+		assert.Equal(t, int64(0), raw.Exists(lease).Int(), "cleanup removes the namespace keys")
+	}
 }

@@ -9,10 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -434,37 +438,127 @@ func TestOfflineRedisBootReadOnly(t *testing.T) {
 	})
 }
 
-// TestOfflineRedisBootServesRealTill: offline never runs a first sync, so the till cap set from the committed cursor
-// must not stay. An item above the cursor is served with its own change number as the till.
-func TestOfflineRedisBootServesRealTill(t *testing.T) {
+// seedOfflineRaw writes the state of namespace with startSeedRedisFlags (one flag at cursor 3) and then the fields
+// write adds. It returns the fingerprint an offline config must name to read that state.
+func seedOfflineRaw(t *testing.T, namespace string, write func(ctx context.Context, raw *goredis.Client, keys redisstate.Keys)) string {
+	t.Helper()
 	seed := redisStateTestConfig(t)
-	seed.Storage.Redis.Namespace = "offlineabove"
+	seed.Storage.Redis.Namespace = namespace
 	keys := startSeedRedisFlags(t, seed)
-	fp := util.ConfigFingerprint(seed.Apikey, seed.FlagSpecVersion, seed.FlagSetsFilter)
-
-	above, err := json.Marshal(startTestFlag("aboveCursor", 5))
-	if err != nil {
-		t.Fatalf("marshal flag: %v", err)
-	}
 	raw := goredis.NewClient(&goredis.Options{Addr: "localhost:6379"})
-	defer func() { _ = raw.Close() }()
-	if err := raw.HSet(context.Background(), keys.FlagData(), "aboveCursor", string(above)).Err(); err != nil {
-		t.Fatalf("seed flag data: %v", err)
-	}
-	if err := raw.ZAdd(context.Background(), keys.FlagIndex(), goredis.Z{Score: 5, Member: "aboveCursor"}).Err(); err != nil {
-		t.Fatalf("seed flag index: %v", err)
-	}
+	t.Cleanup(func() { _ = raw.Close() })
+	write(context.Background(), raw, keys)
+	return util.ConfigFingerprint(seed.Apikey, seed.FlagSpecVersion, seed.FlagSetsFilter)
+}
 
-	boot, err := bootOffline(logging.NewLogger(nil), offlineRedisCfg(t, "offlineabove", fp))
-	if err != nil {
-		t.Fatalf("expected a boot from redis, got %v", err)
+// offlineSegmentFlag is an active flag at change number 3 whose condition references the given segments.
+func offlineSegmentFlag(name string, segments ...string) dtos.SplitDTO {
+	flag := startTestFlag(name, 3)
+	condition := dtos.ConditionDTO{MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND"}}
+	for _, segment := range segments {
+		condition.MatcherGroup.Matchers = append(condition.MatcherGroup.Matchers, dtos.MatcherDTO{
+			MatcherType:        "IN_SEGMENT",
+			UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: segment},
+		})
 	}
+	flag.Conditions = []dtos.ConditionDTO{condition}
+	return flag
+}
+
+// hsetJSON stores v as JSON in the hash key at field.
+func hsetJSON(t *testing.T, ctx context.Context, raw *goredis.Client, key, field string, v any) {
+	t.Helper()
+	encoded, err := json.Marshal(v)
+	require.NoError(t, err)
+	require.NoError(t, raw.HSet(ctx, key, field, string(encoded)).Err())
+}
+
+// TestOfflineRedisBootCapsTillAtCommittedCursor: offline never runs a first sync, so the till cap set from a committed
+// cursor stays for a group that has an item above its cursor. The till is served at the cursor for an incremental and
+// for a full request. A segment above its cursor is skipped by the redis read, so it has no cap and refuses export.
+func TestOfflineRedisBootCapsTillAtCommittedCursor(t *testing.T) {
+	logger := logging.NewLogger(nil)
+
+	t.Run("flag above the cursor", func(t *testing.T) {
+		fp := seedOfflineRaw(t, "offlineflag", func(ctx context.Context, raw *goredis.Client, keys redisstate.Keys) {
+			hsetJSON(t, ctx, raw, keys.FlagData(), "aboveCursor", startTestFlag("aboveCursor", 5))
+			require.NoError(t, raw.ZAdd(ctx, keys.FlagIndex(), goredis.Z{Score: 5, Member: "aboveCursor"}).Err())
+		})
+		boot, err := bootOffline(logger, offlineRedisCfg(t, "offlineflag", fp))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.True(t, boot.splitStorage.RestoreCapActive())
+		for _, since := range []int64{3, -1} {
+			changes, err := boot.splitStorage.ChangesSince(since, nil)
+			require.NoError(t, err)
+			assert.Equal(t, int64(3), changes.Till, "flag till at since %d", since)
+		}
+	})
+
+	t.Run("rule-based segment above the cursor", func(t *testing.T) {
+		fp := seedOfflineRaw(t, "offlinerbs", func(ctx context.Context, raw *goredis.Client, keys redisstate.Keys) {
+			rb := dtos.RuleBasedSegmentDTO{Name: "rbAbove", ChangeNumber: 5, Status: "ACTIVE", TrafficTypeName: "user"}
+			hsetJSON(t, ctx, raw, keys.RuleBasedSegmentData(), "rbAbove", rb)
+			require.NoError(t, raw.ZAdd(ctx, keys.RuleBasedSegmentIndex(), goredis.Z{Score: 5, Member: "rbAbove"}).Err())
+			require.NoError(t, raw.HSet(ctx, keys.Meta(), keys.RuleBasedSegmentCursorField(), "3").Err())
+		})
+		boot, err := bootOffline(logger, offlineRedisCfg(t, "offlinerbs", fp))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		assert.True(t, boot.ruleBasedStorage.RestoreCapActive())
+		for _, since := range []int64{3, -1} {
+			changes, err := boot.ruleBasedStorage.ChangesSince(since)
+			require.NoError(t, err)
+			assert.Equal(t, int64(3), changes.Till, "rule-based segment till at since %d", since)
+		}
+	})
+
+	t.Run("segment above the cursor is skipped and refuses export", func(t *testing.T) {
+		fp := seedOfflineRaw(t, "offlineseg", func(ctx context.Context, raw *goredis.Client, keys redisstate.Keys) {
+			hsetJSON(t, ctx, raw, keys.FlagData(), "startFlag", offlineSegmentFlag("startFlag", "segAbove"))
+			require.NoError(t, raw.HSet(ctx, keys.Meta(), keys.SegmentCursorField("segAbove"), "3").Err())
+			require.NoError(t, raw.ZAdd(ctx, keys.SegmentActive("segAbove"), goredis.Z{Score: 5, Member: "k1"}).Err())
+		})
+		boot, err := bootOffline(logger, offlineRedisCfg(t, "offlineseg", fp))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+		require.NotNil(t, boot.state)
+		assert.Equal(t, []string{"segAbove"}, boot.state.SkippedSegments)
+		assert.False(t, boot.segmentStorage.RestoreCapActive())
+		assert.True(t, snapshotExportGuard(boot.splitStorage, boot.ruleBasedStorage, boot.segmentStorage, boot.exportDebt)())
+	})
+}
+
+// TestOfflineRedisBootAllowsExportWhenNothingAboveCursor: when no restored group holds an item above its committed
+// cursor, no till cap is kept and the snapshot export is allowed.
+func TestOfflineRedisBootAllowsExportWhenNothingAboveCursor(t *testing.T) {
+	fp := seedOfflineRedis(t, "offlineclean")
+	boot, err := bootOffline(logging.NewLogger(nil), offlineRedisCfg(t, "offlineclean", fp))
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = boot.dbInstance.Discard() })
-	changes, err := boot.splitStorage.ChangesSince(3, nil)
-	if err != nil {
-		t.Fatalf("ChangesSince: %v", err)
-	}
-	assert.Equal(t, int64(5), changes.Till, "the offline till must not stay capped at the cursor")
+	assert.False(t, boot.splitStorage.RestoreCapActive())
+	assert.False(t, boot.ruleBasedStorage.RestoreCapActive())
+	assert.False(t, boot.segmentStorage.RestoreCapActive())
+	assert.False(t, snapshotExportGuard(boot.splitStorage, boot.ruleBasedStorage, boot.segmentStorage, boot.exportDebt)())
+}
+
+// TestOfflineSkippedSegmentsWarnWithoutCloudRefetch: an offline boot that skips a segment names it in the warning and
+// does not claim a cloud refetch, because offline never runs a sync.
+func TestOfflineSkippedSegmentsWarnWithoutCloudRefetch(t *testing.T) {
+	fp := seedOfflineRaw(t, "offlineheld", func(ctx context.Context, raw *goredis.Client, keys redisstate.Keys) {
+		hsetJSON(t, ctx, raw, keys.FlagData(), "startFlag", offlineSegmentFlag("startFlag", "held"))
+		require.NoError(t, raw.HSet(ctx, keys.Meta(), keys.SegmentCursorField("held"), "-1").Err())
+	})
+	logger := &mockLogger{}
+	boot, err := bootOffline(logger, offlineRedisCfg(t, "offlineheld", fp))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = boot.dbInstance.Discard() })
+	require.NotNil(t, boot.state)
+	require.Equal(t, []string{"held"}, boot.state.SkippedSegments)
+
+	warnings := strings.Join(logger.warnings, "\n")
+	assert.Contains(t, warnings, "held", "the warning names the skipped segment")
+	assert.NotContains(t, warnings, "cloud", "offline never refetches from the cloud")
 }
 
 // offlineReadCommands are the only commands the offline boot read may issue.
@@ -688,13 +782,13 @@ func TestOfflineStaticMonitorsReportHealthy(t *testing.T) {
 
 func TestOfflineWarnsWhenSnapshotReferencesLargeSegments(t *testing.T) {
 	logger := &mockLogger{}
-	warnOfflineLargeSegments(logger, nil)
-	warnOfflineLargeSegments(logger, set.NewSet())
+	warnLargeSegments(logger, "offline mode: the snapshot", nil, "")
+	warnLargeSegments(logger, "offline mode: the snapshot", set.NewSet(), "")
 	if len(logger.warnings) != 0 {
 		t.Fatalf("no warning expected without large segments, got %v", logger.warnings)
 	}
 
-	warnOfflineLargeSegments(logger, set.NewSet("seg_a", "seg_b"))
+	warnLargeSegments(logger, "offline mode: the snapshot", set.NewSet("seg_a", "seg_b"), "Flags that use them return the default treatment.")
 	if len(logger.warnings) != 1 {
 		t.Fatalf("expected exactly one warning, got %v", logger.warnings)
 	}
@@ -705,6 +799,47 @@ func TestOfflineWarnsWhenSnapshotReferencesLargeSegments(t *testing.T) {
 	if !strings.Contains(msg, "default treatment") {
 		t.Errorf("warning should say flags return the default treatment: %q", msg)
 	}
+}
+
+func TestOfflineWarnsWhenOnlyRBSReferencesLargeSegment(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "payload.db")
+	db, err := persistent.NewBoltWrapper(dbPath, nil)
+	require.NoError(t, err)
+	flag := startTestFlag("largeFlag", 3)
+	flag.Conditions = []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND", Matchers: []dtos.MatcherDTO{{
+		MatcherType:             "IN_LARGE_SEGMENT",
+		UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "ls_flag"},
+	}}}}}
+	persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).Update([]dtos.SplitDTO{flag}, nil, 3)
+	rbs := dtos.RuleBasedSegmentDTO{Name: "largeRBS", Status: "ACTIVE", ChangeNumber: 3, Conditions: []dtos.RuleBasedConditionDTO{
+		{MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND", Matchers: []dtos.MatcherDTO{
+			{MatcherType: "IN_LARGE_SEGMENT", UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "ls_flag"}},
+			{MatcherType: "IN_LARGE_SEGMENT", UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "ls_rbs"}},
+		}}},
+	}}
+	require.NoError(t, persistent.NewRBChangesCollection(db, logging.NewLogger(nil)).UpdateWithError([]dtos.RuleBasedSegmentDTO{rbs}, nil, 3))
+	require.NoError(t, db.Discard())
+	payload, err := os.ReadFile(dbPath)
+	require.NoError(t, err)
+
+	cfg := startTestConfig(t, closedCloudURL(t), "")
+	cfg.Offline = true
+	cfg.Apikey = ""
+	cfg.Storage.Redis.Enabled = false
+	cfg.Initialization.Snapshot = writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Checksum:        snapshot.PayloadChecksum(payload),
+		FlagSpecVersion: cfg.FlagSpecVersion,
+	}, payload)
+	overridesPath := filepath.Join(t.TempDir(), "overrides.json")
+	require.NoError(t, os.WriteFile(overridesPath, []byte("{"), 0o600))
+	cfg.Initialization.OverridesFile = overridesPath
+	logger := &startTestLogger{}
+
+	require.Error(t, start(logger, cfg), "the invalid overrides file stops Start after the boot warnings")
+	assert.True(t, logger.has("ls_flag"), "the flag-referenced large segment must be warned about\nlogs:\n%s", logger.dump())
+	assert.True(t, logger.has("ls_rbs"), "the RBS-only large segment must be warned about\nlogs:\n%s", logger.dump())
 }
 
 // A partial offline redis restore must report the segments it skipped, without touching the cloud or the lease.
@@ -773,4 +908,270 @@ func TestOfflineRedisBootReportsSkippedSegments(t *testing.T) {
 		t.Fatalf("offline Start returned unexpectedly: %v", err)
 	default:
 	}
+}
+
+// writeSkippedRecordSnapshot writes a snapshot whose bucket holds one record that does not decode, and returns the path.
+// The snapshot hash matches cfg, so the online boot reaches the record check.
+func writeSkippedRecordSnapshot(t *testing.T, cfg *pconf.Main, bucket string, flagCN ...int64) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "payload.db")
+	db, err := persistent.NewBoltWrapper(dbPath, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucket))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("garbage"), []byte("not a gob record"))
+	}))
+	for _, cn := range flagCN {
+		persistent.NewSplitChangesCollection(db, logging.NewLogger(nil)).Update([]dtos.SplitDTO{startTestFlag("snapFlag", cn)}, nil, cn)
+	}
+	require.NoError(t, db.Discard())
+	payload, err := os.ReadFile(dbPath)
+	require.NoError(t, err)
+	hash := util.HashAPIKey(cfg.Apikey + cfg.FlagSpecVersion + strings.Join(cfg.FlagSetsFilter, "::"))
+	return writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Hash:            strconv.Itoa(int(hash)),
+		Checksum:        snapshot.PayloadChecksum(payload),
+		FlagSpecVersion: cfg.FlagSpecVersion,
+	}, payload)
+}
+
+// startRefused runs Start and fails the test if it does not return an error within a few seconds, so an accepted
+// snapshot reports a failure instead of serving forever.
+func startRefused(t *testing.T, cfg *pconf.Main) error {
+	t.Helper()
+	done := startInBackground(&mockLogger{}, cfg)
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start accepted the snapshot instead of refusing it")
+		return nil
+	}
+}
+
+func TestSnapshotEligibilityRejectsUndecodableEntities(t *testing.T) {
+	for _, bucket := range []string{"SPLIT_CHANGES_COLLECTION", "RULE_BASED_SEGMENTS_CHANGES_COLLECTION"} {
+		t.Run("offline "+bucket, func(t *testing.T) {
+			cfg := &pconf.Main{Offline: true, FlagSpecVersion: "1.3"}
+			cfg.Admin.Host = "127.0.0.1"
+			cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, bucket)
+
+			err := startRefused(t, cfg)
+			assertInvalidConfiguration(t, err)
+			assert.Contains(t, err.Error(), "undecodable")
+		})
+		t.Run("online "+bucket, func(t *testing.T) {
+			cfg := &pconf.Main{Apikey: "dummy-apikey-for-eligibility", FlagSpecVersion: "1.3"}
+			cfg.Admin.Host = "127.0.0.1"
+			cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, bucket)
+
+			err := startRefused(t, cfg)
+			assertInvalidConfiguration(t, err)
+			assert.Contains(t, err.Error(), "undecodable")
+		})
+	}
+}
+
+func TestSnapshotEligibilityKeepsSkippedSegmentsRecoverable(t *testing.T) {
+	cfg := &pconf.Main{Apikey: "dummy-apikey-for-eligibility", FlagSpecVersion: "1.3"}
+	snap, err := snapshot.DecodeFromFile(writeSkippedRecordSnapshot(t, cfg, "SEGMENT_CHANGES_COLLECTION"))
+	require.NoError(t, err)
+	payload, err := snap.Data()
+	require.NoError(t, err)
+
+	skipped, err := checkSnapshotEligibility(payload, logging.NewLogger(nil))
+	require.NoError(t, err, "an undecodable segment must not make the snapshot ineligible online")
+	assert.Equal(t, 1, skipped)
+}
+
+func TestSnapshotEligibilityTempCopyFailuresAreRefused(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload []byte
+		tmpdir  func(*testing.T) string
+	}{
+		{
+			name:    "write",
+			payload: []byte("snapshot payload"),
+			tmpdir: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "missing", "tmp")
+			},
+		},
+		{
+			name:    "open",
+			payload: []byte("not a bolt database"),
+			tmpdir:  func(t *testing.T) string { return t.TempDir() },
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", test.tmpdir(t))
+			skipped, err := checkSnapshotEligibility(test.payload, logging.NewLogger(nil))
+			require.Error(t, err, "a failed eligibility copy must not silently accept the snapshot")
+			var initErr *common.InitializationError
+			require.ErrorAs(t, err, &initErr)
+			assert.Equal(t, common.ExitErrorDB, initErr.ExitCode(), "temporary snapshot I/O failures keep the DB exit code")
+			assert.Zero(t, skipped)
+		})
+	}
+}
+
+func TestSnapshotEligibilityLogsTempRemoveFailure(t *testing.T) {
+	cfg := &pconf.Main{Apikey: "[redacted]]", FlagSpecVersion: "1.3"}
+	snap, err := snapshot.DecodeFromFile(writeSkippedRecordSnapshot(t, cfg, "SEGMENT_CHANGES_COLLECTION"))
+	require.NoError(t, err)
+	payload, err := snap.Data()
+	require.NoError(t, err)
+
+	originalRemove := removeSnapshotFile
+	removeSnapshotFile = func(string) error { return errors.New("remove denied") }
+	t.Cleanup(func() { removeSnapshotFile = originalRemove })
+
+	logger := &mockLogger{}
+	skipped, err := checkSnapshotEligibility(payload, logger)
+	require.NoError(t, err)
+	assert.Equal(t, 1, skipped)
+	assert.True(t, strings.Contains(strings.Join(logger.warnings, "\n"), "remove denied"), "temporary file removal failure not logged: %v", logger.warnings)
+}
+
+func TestOfflineSnapshotRejectsSkippedSegments(t *testing.T) {
+	cfg := &pconf.Main{Offline: true, FlagSpecVersion: "1.3"}
+	cfg.Admin.Host = "127.0.0.1"
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "SEGMENT_CHANGES_COLLECTION")
+
+	err := startRefused(t, cfg)
+	assertInvalidConfiguration(t, err)
+	assert.Contains(t, err.Error(), "segments")
+}
+
+func TestOfflineDoubleFailurePreservesDBExitAndBothErrors(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing", "tmp"))
+	cfg := offlineRedisCfg(t, "offline-double-failure", "fingerprint")
+	cfg.FlagSpecVersion = "1.3"
+	cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+
+	_, err := bootOffline(&mockLogger{}, cfg)
+	code, ok := exitCodeOf(err)
+	require.True(t, ok, "expected an initialization error, got %v", err)
+	assert.Equal(t, common.ExitErrorDB, code)
+	assert.ErrorContains(t, err, "snapshot file: initialization error: error writing temporary snapshot file:")
+	assert.ErrorContains(t, err, "redis state: initialization error: error instantiating boltdb:")
+}
+
+func TestStartOfflineReadOnlyDirectoryUsesDBExit(t *testing.T) {
+	startRequireRedis(t)
+	readOnly := t.TempDir()
+	require.NoError(t, os.Chmod(readOnly, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o700) })
+	t.Setenv("TMPDIR", readOnly)
+
+	cfg := startTestConfig(t, closedCloudURL(t), startTestPrefix(t))
+	cfg.Offline = true
+	cfg.Apikey = ""
+	cfg.Initialization.Snapshot = writeOfflinePersistentSnapshot(t, cfg.FlagSpecVersion)
+	cfg.Storage.Redis.OfflineFingerprint = util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
+	logger := &startTestLogger{}
+
+	startErr := start(logger, cfg)
+	assertStartExit(t, startErr, common.ExitErrorDB, logger)
+	assert.ErrorContains(t, startErr, "error writing temporary snapshot file:")
+	assert.ErrorContains(t, startErr, "redis state: initialization error: error instantiating boltdb:")
+}
+
+func TestOfflineGeneratedPayloadDiscardAndMoveOwnership(t *testing.T) {
+	cfg := &pconf.Main{Offline: true, FlagSpecVersion: "1.3"}
+	cfg.Initialization.Snapshot = writeOfflineBoltSnapshot(t, cfg.FlagSpecVersion)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	payloads := filepath.Join(tmp, "split.proxy.*.data")
+
+	discarded, err := bootOffline(&mockLogger{}, cfg)
+	require.NoError(t, err)
+	matches, err := filepath.Glob(payloads)
+	require.NoError(t, err)
+	require.Len(t, matches, 1, "generated payload should be the boot database")
+	require.NoError(t, discarded.dbInstance.Discard())
+	matches, err = filepath.Glob(payloads)
+	require.NoError(t, err)
+	assert.Empty(t, matches, "Discard must remove the generated payload")
+
+	moved, err := bootOffline(&mockLogger{}, cfg)
+	require.NoError(t, err)
+	destination := filepath.Join(t.TempDir(), "proxy.db")
+	require.NoError(t, moved.dbInstance.MoveTo(destination))
+	require.NoError(t, moved.dbInstance.Discard())
+	assert.FileExists(t, destination, "Discard after a successful MoveTo must keep the published database")
+	matches, err = filepath.Glob(payloads)
+	require.NoError(t, err)
+	assert.Empty(t, matches, "MoveTo must remove the generated payload")
+}
+
+func TestOfflineTempOpenRemoveFailureLogged(t *testing.T) {
+	cfg := &pconf.Main{Offline: true, FlagSpecVersion: "1.3"}
+	cfg.Admin.Host = "127.0.0.1"
+	cfg.Admin.Port = 0
+	payload := []byte("not a bolt database")
+	cfg.Initialization.Snapshot = writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Checksum:        snapshot.PayloadChecksum(payload),
+		FlagSpecVersion: cfg.FlagSpecVersion,
+	}, payload)
+	originalRemove := removeSnapshotFile
+	removeSnapshotFile = func(string) error { return errors.New("remove denied") }
+	t.Cleanup(func() { removeSnapshotFile = originalRemove })
+
+	logger := &mockLogger{}
+	err := Start(logger, cfg)
+	initErr, ok := err.(*common.InitializationError)
+	require.True(t, ok, "expected an initialization error, got %T: %v", err, err)
+	assert.Equal(t, common.ExitErrorDB, initErr.ExitCode())
+	assert.True(t, strings.Contains(strings.Join(logger.warnings, "\n"), "remove denied"), "removal failure not logged: %v", logger.warnings)
+}
+
+func TestCheckOfflineRecordsRefusesUnreadableCollection(t *testing.T) {
+	logger := &mockLogger{}
+	newDB := func(t *testing.T, closed bool) *persistent.BoltDBWrapper {
+		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		if closed {
+			require.NoError(t, dbw.Discard())
+			return dbw
+		}
+		t.Cleanup(func() { _ = dbw.Discard() })
+		return dbw
+	}
+	tests := []struct {
+		name         string
+		unreadable   string
+		expectErrors []string
+	}{
+		{name: "flags", unreadable: "flags", expectErrors: []string{"feature flags"}},
+		{name: "rule-based segments", unreadable: "rbs", expectErrors: []string{"rule-based segments"}},
+		{name: "segments", unreadable: "segments", expectErrors: []string{"segments"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			splits := storage.NewProxySplitStorage(newDB(t, test.unreadable == "flags"), logger, commonsflagsets.NewFlagSetFilter(nil), true)
+			rbs := storage.NewProxyRuleBasedSegmentsStorage(newDB(t, test.unreadable == "rbs"), logger, true)
+			segs := storage.NewProxySegmentStorage(newDB(t, test.unreadable == "segments"), logger, true)
+			err := checkOfflineRecords(splits, rbs, segs)
+			require.Error(t, err, "an unreadable collection must refuse offline")
+			for _, expected := range test.expectErrors {
+				assert.Contains(t, err.Error(), expected)
+			}
+		})
+	}
+
+	t.Run("missing buckets are accepted", func(t *testing.T) {
+		splits := storage.NewProxySplitStorage(newDB(t, false), logger, commonsflagsets.NewFlagSetFilter(nil), true)
+		rbs := storage.NewProxyRuleBasedSegmentsStorage(newDB(t, false), logger, true)
+		segs := storage.NewProxySegmentStorage(newDB(t, false), logger, true)
+		assert.NoError(t, checkOfflineRecords(splits, rbs, segs))
+	})
 }

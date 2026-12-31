@@ -308,6 +308,31 @@ func TestRealRedis_RepairedSegmentIsNotTrusted(t *testing.T) {
 	assert.Equal(t, int64(6), state.SegmentCursors["s2"])
 }
 
+// TestRealRedis_SegmentAboveCursorIsSkipped seeds a committed segment at cursor 5, then adds an active and a removed
+// entry at score 9 directly in Redis, as a writer landing after the cursor was read would. Every boot must skip the
+// segment with the above-cursor reason and never deliver it.
+func TestRealRedis_SegmentAboveCursorIsSkipped(t *testing.T) {
+	e := newRealRedisEnv(t)
+	e.writer.PutFlags([]dtos.SplitDTO{rdFlagWithSegments("f1", 5, "s1")}, nil, 5)
+	e.writer.PutSegment("s1", []string{"a"}, []string{"b"}, 5)
+	e.drain(t)
+	e.writer.Stop()
+
+	keys, err := NewKeys(e.readCli.Prefix(), "realredis-key", "")
+	require.NoError(t, err)
+	raw := goredis.NewClient(&goredis.Options{Addr: "localhost:6379", DialTimeout: time.Second})
+	defer func() { _ = raw.Close() }()
+	require.NoError(t, raw.ZAdd(context.Background(), keys.SegmentActive("s1"), goredis.Z{Score: 9, Member: "c"}).Err())
+	require.NoError(t, raw.ZAdd(context.Background(), keys.SegmentTombstones("s1"), goredis.Z{Score: 9, Member: "d"}).Err())
+
+	state, segs := e.readAll(t)
+	require.Equal(t, BootValid, state.Status, state.Reason)
+	assert.Equal(t, []string{"s1"}, state.SkippedSegments)
+	assert.Contains(t, state.SkipReasons["s1"], "entries above cursor")
+	assert.NotContains(t, segs, "s1", "a segment with entries above its cursor must not be delivered")
+	assert.NotContains(t, state.SegmentCursors, "s1")
+}
+
 // A LIVE torn segment read. A writer rewrites a 100k-member segment generation after generation while readers boot
 // the same namespace. Needs Redis on localhost:6379 (requireRedis skips without it). The window is 4 s to keep the package fast.
 //
@@ -360,13 +385,11 @@ func s8Expected(c, g int) (score int64, active bool) {
 
 type s8Outcome struct {
 	consistent  int64 // delivered, exactly the committed state E(C)
-	inFlightMix int64 // delivered, with keys in the C+1 in-flight state (inside the documented contract)
-	tornSkipped int64 // reader reported the segment skipped with a torn reason
+	tornSkipped int64 // reader reported the segment skipped with a torn reason, or an entry above its cursor
 	otherSkip   int64
 	notValid    int64
 	readErrors  int64
 	violations  int64
-	maxMixed    int64
 }
 
 func s8Verify(seg SegmentState, cursor int64, out *s8Outcome, samples *[]string, mu *sync.Mutex) {
@@ -375,17 +398,11 @@ func s8Verify(seg SegmentState, cursor int64, out *s8Outcome, samples *[]string,
 		score  int64
 		active bool
 	}
-	var base, flip [s8Cohorts]exp
-	var flipOK [s8Cohorts]bool
+	var base [s8Cohorts]exp
 	for c := 0; c < s8Cohorts; c++ {
 		s, a := s8Expected(c, C)
 		base[c] = exp{s, a}
-		if C+1 >= 2 && (C+1)%s8Cohorts == c {
-			flipOK[c] = true
-			flip[c] = exp{int64(C + 1), !a}
-		}
 	}
-	mixed := int64(0)
 	bad := 0
 	note := func(msg string) {
 		bad++
@@ -414,38 +431,21 @@ func s8Verify(seg SegmentState, cursor int64, out *s8Outcome, samples *[]string,
 			got = exp{rs, false}
 			seen++
 		default:
-			if flipOK[c] {
-				mixed++ // lost by an in-flight move: the documented N/N+1 mix, repaired by replaying C+1
-				continue
-			}
-			note(fmt.Sprintf("C=%d key %s absent from both sets and not touched by the in-flight change", C, k))
+			note(fmt.Sprintf("C=%d key %s absent from both sets", C, k))
 			continue
 		}
-		switch {
-		case got == base[c]:
-		case flipOK[c] && got == flip[c]:
-			mixed++
-		default:
-			note(fmt.Sprintf("C=%d key %s got %+v, committed %+v, in-flight %+v (flip possible %v)", C, k, got, base[c], flip[c], flipOK[c]))
+		if got != base[c] {
+			note(fmt.Sprintf("C=%d key %s got %+v, committed %+v", C, k, got, base[c]))
 		}
 	}
 	if len(seg.Active)+len(seg.Removed) > seen {
 		note(fmt.Sprintf("C=%d segment holds %d keys outside the universe", C, len(seg.Active)+len(seg.Removed)-seen))
 	}
-	switch {
-	case bad > 0:
+	if bad > 0 {
 		atomic.AddInt64(&out.violations, 1)
-	case mixed > 0:
-		atomic.AddInt64(&out.inFlightMix, 1)
-		for {
-			old := atomic.LoadInt64(&out.maxMixed)
-			if mixed <= old || atomic.CompareAndSwapInt64(&out.maxMixed, old, mixed) {
-				break
-			}
-		}
-	default:
-		atomic.AddInt64(&out.consistent, 1)
+		return
 	}
+	atomic.AddInt64(&out.consistent, 1)
 }
 
 func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
@@ -540,7 +540,7 @@ func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
 						smu.Unlock()
 					case got == nil:
 						reason := state.SkipReasons[s8Segment]
-						if strings.Contains(reason, "while it was read") {
+						if strings.Contains(reason, "while it was read") || strings.Contains(reason, "entries above cursor") {
 							atomic.AddInt64(&out.tornSkipped, 1)
 						} else {
 							atomic.AddInt64(&out.otherSkip, 1)
@@ -572,9 +572,9 @@ func TestLiveTornSegmentReadKeepsContract(t *testing.T) {
 	var fmu sync.Mutex
 	s8Verify(segs[s8Segment], segs[s8Segment].ChangeNumber, &final, &fs, &fmu)
 
-	t.Logf("S8 elapsed=%s generations=%d boots=%d consistent=%d in_flight_mix(allowed)=%d torn_skipped=%d other_skip=%d not_valid=%d read_errors=%d violations=%d panics=%d max_mixed_keys=%d",
-		elapsed.Round(time.Millisecond), gens.Load(), boots.Load(), out.consistent, out.inFlightMix, out.tornSkipped, out.otherSkip, out.notValid, out.readErrors, out.violations, panics.Load(), out.maxMixed)
-	t.Logf("final quiescent boot: cursor=%d consistent=%d mix=%d violations=%d writer status=%+v", segs[s8Segment].ChangeNumber, final.consistent, final.inFlightMix, final.violations, e.writer.Status())
+	t.Logf("S8 elapsed=%s generations=%d boots=%d consistent=%d torn_skipped=%d other_skip=%d not_valid=%d read_errors=%d violations=%d panics=%d",
+		elapsed.Round(time.Millisecond), gens.Load(), boots.Load(), out.consistent, out.tornSkipped, out.otherSkip, out.notValid, out.readErrors, out.violations, panics.Load())
+	t.Logf("final quiescent boot: cursor=%d consistent=%d violations=%d writer status=%+v", segs[s8Segment].ChangeNumber, final.consistent, final.violations, e.writer.Status())
 	for _, s := range samples {
 		t.Log("sample:", s)
 	}

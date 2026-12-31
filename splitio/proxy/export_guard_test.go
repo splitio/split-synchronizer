@@ -12,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
+
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 	"github.com/splitio/split-synchronizer/v5/splitio/admin"
 	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage"
+	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +47,7 @@ func TestSnapshotExportGuardWiredThroughAdminOptions(t *testing.T) {
 			SplitStorage:   splits,
 			SegmentStorage: segments,
 		},
-		SnapshotExportGuard: snapshotExportGuard(splits, rbs, segments),
+		SnapshotExportGuard: snapshotExportGuard(splits, rbs, segments, &exportDebtState{}),
 	})
 	require.NoError(t, err)
 
@@ -101,13 +105,71 @@ func TestSnapshotExportGuardChecksEveryStorage(t *testing.T) {
 			splits := &storage.ProxySplitStorageImpl{}
 			rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
 			segments := &storage.ProxySegmentStorageImpl{}
-			guard := snapshotExportGuard(splits, rbs, segments)
+			guard := snapshotExportGuard(splits, rbs, segments, &exportDebtState{})
 			test.activate(splits, rbs, segments)
 			require.True(t, guard(), "an independently active cap must refuse export")
 			test.lift(splits, rbs, segments)
 			assert.False(t, guard(), "lifting the only active cap must allow export")
 		})
 	}
+}
+
+func TestSnapshotExportGuardRejectsSkippedRecordsUntilRecovery(t *testing.T) {
+	logger := &bootTestLogger{}
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	require.NoError(t, dbw.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte("SEGMENT_CHANGES_COLLECTION"))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("garbage"), []byte("not a gob record"))
+	}))
+	splits := &storage.ProxySplitStorageImpl{}
+	rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
+	segments := storage.NewProxySegmentStorage(dbw, logger, true)
+	_, skipped := segments.RestoreStats()
+	require.Equal(t, 1, skipped, "the preload must count the undecodable segment")
+
+	debt := &exportDebtState{}
+	debt.owed.Store(true)
+	guard := snapshotExportGuard(splits, rbs, segments, debt)
+	report := newBootReport(BootDecision{Source: BootSourceSnapshotFile}, true, time.Now(), splits, rbs, segments)
+	require.Equal(t, 1, report.SkippedSegments)
+
+	assert.True(t, guard(), "a skipped record must refuse export before the first sync")
+	liftRestoreState(logger, splits, rbs, segments, debt)
+	decodeErrorsAfterLift := logger.countContaining("error", "decode error:")
+	assert.True(t, guard(), "a record that is still undecodable after the first sync must keep export refused")
+	assert.True(t, guard(), "the next export request must still refuse")
+	assert.Equal(t, decodeErrorsAfterLift, logger.countContaining("error", "decode error:"), "refused requests must reuse the settled scan instead of decoding and logging every bad record again")
+
+	require.Error(t, segments.Update("garbage", set.NewSet("k1"), set.NewSet(), 5), "the first update drops the unreadable record")
+	require.NoError(t, segments.Update("garbage", set.NewSet("k1"), set.NewSet(), 5))
+	assert.False(t, guard(), "export must open on the next request once the segment records decode again, without another lift")
+	assert.False(t, guard(), "export stays open after the debt is cleared")
+	_, skippedAfter := segments.RestoreStats()
+	assert.Equal(t, 1, skippedAfter, "lifting must not erase the preload skip count")
+	assert.Equal(t, 1, report.SkippedSegments, "the latched boot report keeps its skip count")
+}
+
+func TestSnapshotExportGuardRefusesDebtBeforeFirstSyncEvenWhenClean(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	splits := &storage.ProxySplitStorageImpl{}
+	rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
+	segments := storage.NewProxySegmentStorage(dbw, logger, true)
+	_, cleanSkipped := segments.RestoreStats()
+	require.Zero(t, cleanSkipped)
+
+	debt := &exportDebtState{}
+	debt.owed.Store(true)
+	guard := snapshotExportGuard(splits, rbs, segments, debt)
+	assert.True(t, guard(), "owed debt must refuse export before the first sync even when Bolt holds no undecodable record")
+	assert.True(t, guard(), "owed debt must keep refusing export before the first sync")
+	liftRestoreState(logger, splits, rbs, segments, debt)
+	assert.False(t, guard(), "the first sync with clean Bolt must clear the debt")
 }
 
 func TestWarmBootRefusesExportUntilFirstSync(t *testing.T) {

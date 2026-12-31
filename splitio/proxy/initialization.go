@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/admin"
@@ -52,6 +53,11 @@ func Start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 // afterRestoreHook is a test seam, nil in production. It is called after the Redis cursors are applied and before
 // the Redis state writer is set up.
 var afterRestoreHook func(*storage.ProxySplitStorageImpl)
+
+// newImpressionListener builds the impression listener. Tests replace it to observe the listener lifecycle.
+var newImpressionListener = func(endpoint string, queueSize int) (impressionlistener.ImpressionBulkListener, error) {
+	return impressionlistener.NewImpressionBulkListener(endpoint, queueSize, nil)
+}
 
 // redisClusterRequested mirrors the choice made by common.ParseRedisOptions: Sentinel wins over cluster mode, and the
 // cluster nodes setting is ignored unless cluster mode is on.
@@ -98,6 +104,9 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	// with no skipped segment). The preload depends on it. The retry of a
 	// failed first cloud sync uses firstSyncMayRetry, which also accepts a Redis restore with skipped segments.
 	var haveLocalState = false
+	// exportDebt is owed while a skipped segment is not yet recovered. Only a successful first sync, or a later export
+	// request, that finds no undecodable segment record clears it.
+	exportDebt := &exportDebtState{}
 	if cfg.Storage.Redis.Enabled {
 		// Validate before binding so a bad setting is reported without a port conflict masking it.
 		if err = validateRedisStateSettings(&cfg.Storage.Redis); err != nil {
@@ -148,6 +157,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	snapFile := cfg.Initialization.Snapshot
 	var snapPayload []byte
 	var snapErr error
+	var snapSegSkipped int
 	snapUsable := false
 	if snapFile != "" {
 		snapPayload, snapErr = loadBootSnapshot(cfg)
@@ -178,6 +188,28 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		snapUsable = false
 		snapErr = peek.err
 	}
+	if boot.Source == BootSourceSnapshotFile && snapUsable {
+		// Checked only once the snapshot is the chosen source, so a redis decision never reads the file.
+		snapSegSkipped, snapErr = checkSnapshotEligibility(snapPayload, logger)
+		snapUsable = snapErr == nil
+		if snapErr != nil && redisRead {
+			// Only this reason has a usable Redis state to retry. Other reasons already proved Redis unusable.
+			if boot.Reason == reasonRedisNotNewer {
+				logger.Warning(fmt.Sprintf("snapshot file is not usable, trying the redis state: %v", snapErr))
+				// A full read that regressed to the snapshot cursor already filled the first sink. Start the rerun empty.
+				discardBootDB()
+				dbInstance, err = persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+				if err != nil {
+					return common.NewInitError(fmt.Errorf("error instantiating boltdb: %w", err), common.ExitErrorDB)
+				}
+				splitStorage, ruleBasedStorage, segmentStorage = newProxyStorages(dbInstance, logger, cfg, false)
+				sink = storage.NewRedisRestoreSink(splitStorage, ruleBasedStorage, segmentStorage)
+				if boot, err = resolveRedisBootInto(cfg, logger, newBootReadClient, sink); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if boot.Source == BootSourceSnapshotFile && !snapUsable {
 		// A configured but missing, ignored or unopenable snapshot file restores nothing: the effective source is cold, for
 		// the boot log, the boot admin and the report alike.
@@ -197,10 +229,19 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if boot.Source == BootSourceRedis {
 		// Redis wins over an unusable snapshot file, or over a usable one when its flags.till is newer.
 		haveLocalState = redisBootIsLocalState(boot)
+		exportDebt.owed.Store(boot.State != nil && len(boot.State.SkippedSegments) > 0)
 	} else if snapFile != "" {
 		if snapErr != nil {
 			if !errors.Is(snapErr, errSnapshotConfigMismatch) || redisRead {
-				return common.NewInitError(snapErr, common.ExitInvalidConfiguration)
+				exitCode := common.ExitInvalidConfiguration
+				var snapshotInitErr *common.InitializationError
+				if errors.As(snapErr, &snapshotInitErr) {
+					exitCode = snapshotInitErr.ExitCode()
+				}
+				if redisRead {
+					snapErr = fmt.Errorf("%w; redis state not usable: %s", snapErr, boot.Reason)
+				}
+				return common.NewInitError(snapErr, exitCode)
 			}
 			logger.Warning("snapshot cfg (apikey, version, flagsets) does not match the provided one. Ignoring snapshot and starting with empty storage.")
 		}
@@ -215,6 +256,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 				peek.path = dbpath
 			}
 			haveLocalState = true
+			exportDebt.owed.Store(snapSegSkipped > 0)
 			logger.Debug("Database created from snapshot at", dbpath)
 		}
 	}
@@ -256,6 +298,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err := applyRedisCursors(boot, splitStorage, ruleBasedStorage, segmentStorage); err != nil {
 		return err
 	}
+	warnWarmRestoreLargeSegments(logger, boot, splitStorage, ruleBasedStorage)
 	if cfg.Storage.Persistent.Filename != "" {
 		dbInstance.SetLogger(logger)
 		if err := dbInstance.MoveTo(cfg.Storage.Persistent.Filename); err != nil {
@@ -384,7 +427,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	initialRetry, err = startBGSync(syncManager, mstatus, firstSyncMayRetry(haveLocalState, boot), func() {
 		bootAdminServer.health.completeInitialSync(func() {
 			bootReport.MarkInitialSyncComplete()
-			liftRestoreTillCaps(splitStorage, ruleBasedStorage, segmentStorage)
+			liftRestoreState(logger, splitStorage, ruleBasedStorage, segmentStorage, exportDebt)
 			logger.Info("Synchronizer tasks started")
 			// Opens the writer gate. In lease mode the writer's own Start resync runs against the populated source, because the
 			// gate opens before any acquire, so no second resync is scheduled (D11).
@@ -462,7 +505,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 		FlagSetsFilter:    cfg.FlagSetsFilter,
 		Hash:              strconv.Itoa(int(hash)),
 
-		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage),
+		SnapshotExportGuard: onlineSnapshotExportGuard(splitStorage, ruleBasedStorage, segmentStorage, exportDebt),
 	})
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
@@ -501,11 +544,12 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 
 	if ilcfg := cfg.Integrations.ImpressionListener; ilcfg.Endpoint != "" {
 		var err error
-		proxyOptions.ImpressionListener, err = impressionlistener.NewImpressionBulkListener(ilcfg.Endpoint, int(ilcfg.QueueSize), nil)
+		proxyOptions.ImpressionListener, err = newImpressionListener(ilcfg.Endpoint, int(ilcfg.QueueSize))
 		if err != nil {
 			return common.NewInitError(fmt.Errorf("error instantiating impression listener: %w", err), common.ExitTaskInitialization)
 		}
 		proxyOptions.ImpressionListener.Start()
+		defer stopImpressionListener(logger, proxyOptions.ImpressionListener)
 	}
 
 	proxyAPI := New(proxyOptions)
@@ -536,8 +580,7 @@ func start(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}()
 	select {
 	case <-shutdownDone:
-		_ = proxyAPI.Close()
-		<-sdkServeResult
+		closeSDKOnShutdown(logger, proxyAPI, sdkServeResult)
 		return nil
 	case serveErr := <-sdkServeResult:
 		bootAdminServer.health.stop()
@@ -553,6 +596,13 @@ var (
 	errRetrying      = errors.New("error but snapshot available")
 	errUnrecoverable = errors.New("error and no snapshot available")
 )
+
+// stopImpressionListener stops the listener without waiting for its in-flight post, which has no HTTP client timeout.
+func stopImpressionListener(logger logging.LoggerInterface, l impressionlistener.ImpressionBulkListener) {
+	if err := l.Stop(false); err != nil && !errors.Is(err, impressionlistener.ErrNotRunning) {
+		logger.Error(fmt.Sprintf("stopping the impression listener: %v", err))
+	}
+}
 
 // maskedSecret replaces non-empty credentials in the config served by the admin API.
 const maskedSecret = "********"
@@ -636,6 +686,17 @@ type snapshotPeek struct {
 }
 
 var removeSnapshotFile = os.Remove
+
+// closeSDKOnShutdown closes the SDK server after a normal shutdown and logs a close or serve failure. A server stopped by
+// Close reports http.ErrServerClosed, which is not a failure.
+func closeSDKOnShutdown(logger logging.LoggerInterface, api interface{ Close() error }, sdkServeResult <-chan error) {
+	if err := api.Close(); err != nil {
+		logger.Error(fmt.Sprintf("error closing the proxy SDK server on shutdown: %v", err))
+	}
+	if err := <-sdkServeResult; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error(fmt.Sprintf("proxy SDK server failed on shutdown: %v", err))
+	}
+}
 
 // changeNumber writes the payload to a temporary file and returns the snapshot's highest flag change number. A write
 // failure is an init error (exit ErrorDB); a file that cannot be opened is remembered in err and returned.
@@ -905,14 +966,111 @@ func getServicesCountersConfig(advanced conf.AdvancedConfig) []hcServicesCounter
 	return append(cfgs, telemetryConfig, authConfig, apiConfig, eventsConfig, streamingConfig)
 }
 
-// onlineSnapshotExportGuard refuses a snapshot export while any restore cap is active. Every cap is installed before
-// the admin server starts, so only lifting can change the answer afterwards.
+// exportDebtState tracks the skipped segments a snapshot export must wait for. owed is set at preload. synced is set by
+// the first successful sync; until then owed always refuses, since a Redis restore skip is not in Bolt to re-read.
+type exportDebtState struct {
+	owed   atomic.Bool
+	synced atomic.Bool
+}
+
+// settle re-reads the stored segments and clears the debt once none is undecodable. It returns how many are, and the
+// read error if the segments could not be read.
+func (d *exportDebtState) settle(segs *storage.ProxySegmentStorageImpl) (int, error) {
+	skipped, err := segs.UndecodableRecords()
+	if err == nil && skipped == 0 {
+		d.owed.Store(false)
+	}
+	return skipped, err
+}
+
+// onlineSnapshotExportGuard refuses a snapshot export while any restore cap is active or a skipped segment is owed. Every
+// cap is installed before the admin server starts, so only lifting can change the answer afterwards. After the first
+// sync each export request re-reads the stored segments while the debt is owed.
 func onlineSnapshotExportGuard(
 	splitStorage *storage.ProxySplitStorageImpl,
 	ruleBasedStorage *storage.ProxyRuleBasedSegmentsStorageImpl,
 	segmentStorage *storage.ProxySegmentStorageImpl,
+	exportDebt *exportDebtState,
 ) func() bool {
 	return func() bool {
-		return splitStorage.RestoreCapActive() || ruleBasedStorage.RestoreCapActive() || segmentStorage.RestoreCapActive()
+		if splitStorage.RestoreCapActive() || ruleBasedStorage.RestoreCapActive() || segmentStorage.RestoreCapActive() {
+			return true
+		}
+		if !exportDebt.owed.Load() {
+			return false
+		}
+		if !exportDebt.synced.Load() {
+			return true
+		}
+		skipped, err := exportDebt.settle(segmentStorage)
+		return err != nil || skipped > 0
 	}
+}
+
+// liftRestoreState runs the successful first-sync lift: it lifts the restore caps, and clears the export debt once no
+// stored segment record is undecodable. The boot report and the storage skip counts are latched at preload and stay as
+// they were.
+func liftRestoreState(logger logging.LoggerInterface, splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl, exportDebt *exportDebtState) {
+	liftRestoreTillCaps(splits, rbs, segs)
+	exportDebt.synced.Store(true)
+	if !exportDebt.owed.Load() {
+		return
+	}
+	skipped, err := exportDebt.settle(segs)
+	if err != nil {
+		logger.Warning(fmt.Sprintf("snapshot export stays unavailable, the stored segments could not be read: %v", err))
+		return
+	}
+	if skipped > 0 {
+		logger.Warning(fmt.Sprintf("snapshot export stays unavailable, %d stored segments are still undecodable", skipped))
+	}
+}
+
+// flagRecordsError refuses a snapshot whose flags or rule-based segments hold undecodable records. Such a snapshot is not
+// eligible, online or offline.
+func flagRecordsError(flags, rbs int) error {
+	if flags > 0 || rbs > 0 {
+		return fmt.Errorf("snapshot is not eligible: %d undecodable feature flags and %d undecodable rule-based segments", flags, rbs)
+	}
+	return nil
+}
+
+// checkSnapshotEligibility reads a snapshot payload the way the preload does and returns its undecodable segments. An
+// undecodable flag or rule-based segment makes the snapshot ineligible. The first sync recovers the segments, so they
+// are not an error here. The payload is written to a temporary copy that is removed before return. A copy that cannot
+// be written or opened makes the snapshot ineligible, since its flag/RBS refusal and segment export debt are unknown.
+func checkSnapshotEligibility(payload []byte, logger logging.LoggerInterface) (int, error) {
+	dbpath, err := snapshot.WritePayloadToTmpFile(payload)
+	if err != nil {
+		return 0, common.NewInitError(fmt.Errorf("error writing temporary snapshot eligibility copy: %w", err), common.ExitErrorDB)
+	}
+	defer func() {
+		if rerr := removeSnapshotFile(dbpath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			logger.Warning(fmt.Sprintf("error removing the temporary snapshot file %s: %v", dbpath, rerr))
+		}
+	}()
+	db, err := persistent.NewBoltWrapper(dbpath, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	if err != nil {
+		return 0, common.NewInitError(fmt.Errorf("error opening temporary snapshot eligibility copy: %w", err), common.ExitErrorDB)
+	}
+	defer func() {
+		if cerr := db.Discard(); cerr != nil {
+			logger.Warning(fmt.Sprintf("error closing the snapshot database after the eligibility check: %v", cerr))
+		}
+	}()
+
+	// A missing bucket holds no records, so it is not an error.
+	_, flags, err := persistent.NewSplitChangesCollection(db, logger).FetchAllWithStats()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		return 0, fmt.Errorf("error reading snapshot flags: %w", err)
+	}
+	_, rbs, err := persistent.NewRBChangesCollection(db, logger).FetchAllWithStats()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		return 0, fmt.Errorf("error reading snapshot rule-based segments: %w", err)
+	}
+	_, segments, err := persistent.NewSegmentChangesCollection(db, logger).FetchAllWithStats()
+	if err != nil && !errors.Is(err, persistent.ErrorBucketNotFound) {
+		return 0, fmt.Errorf("error reading snapshot segments: %w", err)
+	}
+	return segments, flagRecordsError(flags, rbs)
 }

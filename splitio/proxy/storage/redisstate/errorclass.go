@@ -10,6 +10,24 @@ import (
 // errorClassUnknown is the fixed admin class used when no narrower classification is safe.
 const errorClassUnknown = "unknown"
 
+// errorClassLostWrite is the fixed class of an acknowledged write that Redis later lost. It is not a Redis error reply.
+const errorClassLostWrite = "lost-write"
+
+// Error codes the proxy reports in its Redis state. The admin endpoint maps each one to fixed text.
+const (
+	ErrorCodeRedisUnavailable    = "redis-unavailable"
+	ErrorCodeLeaseAcquireFailed  = "lease-acquire-failed"
+	ErrorCodeRedisReadOnly       = "redis-read-only"
+	ErrorCodeEnvironmentMismatch = "environment-mismatch"
+	ErrorCodeWriterStartFailed   = "writer-start-failed"
+	ErrorCodeWriterUnhealthy     = "writer-unhealthy"
+	ErrorCodeLeaseSelfFenced     = "lease-self-fenced"
+	ErrorCodeLeaseLost           = "lease-lost"
+	ErrorCodeLeaseRenewFailed    = "lease-renew-failed"
+	ErrorCodeWriterStopped       = "writer-stopped"
+	ErrorCodeRoleLoopStopped     = "role-loop-stopped"
+)
+
 // errorClassOf maps an error to the fixed, admin-safe classes exposed in Status.
 func errorClassOf(err error) string {
 	if err == nil {

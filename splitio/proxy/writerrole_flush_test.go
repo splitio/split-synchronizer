@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,6 +423,174 @@ func TestFullFlushStartsNewTermAndRestoresState(t *testing.T) {
 	require.Equal(t, 2, fullFlushTermCount(logger))
 	require.True(t, n.isWriter())
 	require.True(t, n.sup.Status().Healthy)
+	healthy, message := n.sup.DependencyHealth()
+	require.True(t, healthy, message)
+	status := second.Status()
+	require.True(t, status.Healthy)
+	require.Zero(t, status.PendingChanges)
+	require.Positive(t, status.LastSuccessUnixMs)
+}
+
+// heldFlagClient holds the first flag write made after armed. The hold is inside the Redis Eval call, after the write
+// is queued and accepted by the live writer and before FLUSHALL can run.
+type heldFlagClient struct {
+	*redis.PrefixedRedisClient
+	armed   *atomic.Bool
+	held    *atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *heldFlagClient) Eval(script string, keys []string, args ...interface{}) error {
+	if script == redisstate.FlagScript && c.armed.Load() && c.held.CompareAndSwap(false, true) {
+		c.entered <- struct{}{}
+		<-c.release
+	}
+	return c.PrefixedRedisClient.Eval(script, keys, args...)
+}
+
+// TestFullFlushWithInFlightWrite holds a flag write across a full flush. The write is queued on the live writer and
+// its Redis Eval is held. FLUSHALL runs while it is held, then the Eval is released. The next term must restore the
+// write from the storage.
+func TestFullFlushWithInFlightWrite(t *testing.T) {
+	srv := startFullFlushRedis(t)
+	cfg := redisStateTestConfig(t)
+	cfg.Storage.Redis.Connection.Host = "127.0.0.1"
+	cfg.Storage.Redis.Connection.Port = srv.port
+	cfg.Storage.Redis.Connection.Pass = srv.password
+	cfg.Storage.Redis.Connection.Prefix = "t-held-write-" + strconv.Itoa(srv.port)
+	cfg.Storage.Redis.Connection.MaxRetries = -1
+	cfg.Storage.Redis.LeaseTtlMs = 1000
+	cfg.Storage.Redis.WriteBackoffMaxMs = 200
+
+	_, splits, rbs, segments := newRedisStateTestStorages(t)
+	splits.Update([]dtos.SplitDTO{{Name: "flush_flag", ChangeNumber: 10, Status: "ACTIVE"}}, nil, 10)
+	require.NoError(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "flush_rbs", ChangeNumber: 20, Status: "ACTIVE"}}, nil, 20))
+	require.NoError(t, segments.Update("flush_segment", set.NewSet("key1"), set.NewSet(), 30))
+	logger := &startTestLogger{}
+
+	opts, err := common.ParseRedisOptions(&cfg.Storage.Redis.Connection)
+	require.NoError(t, err)
+	client, err := newRedisStateClient(opts, logger)
+	require.NoError(t, err)
+	keys, err := redisstate.NewKeys(client.Prefix(), cfg.Apikey, cfg.Storage.Redis.Namespace)
+	require.NoError(t, err)
+	fingerprint := util.ConfigFingerprint(cfg.Apikey, cfg.FlagSpecVersion, cfg.FlagSetsFilter)
+	lease, err := redisstate.NewLeaseClient(opts)
+	require.NoError(t, err)
+
+	var armed, held atomic.Bool
+	gateEntered := make(chan struct{}, 1)
+	gateRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(gateRelease) }) }
+
+	n := &twoSupervisorNode{}
+	n.sup = newRedisStateSupervisor(cfg, logger, splits, rbs, segments, newSourceGate(true), roleDeps{
+		clock: realClock{},
+		lease: lease,
+		newClient: func() (*redis.PrefixedRedisClient, error) {
+			return newRedisStateClient(opts, logger)
+		},
+		newWriter: func(c *redis.PrefixedRedisClient, k redisstate.Keys, fp string, o redisstate.Options) (roleWriter, error) {
+			wc := scoreClient{configClient: configClient{Client: &heldFlagClient{PrefixedRedisClient: c, armed: &armed, held: &held, entered: gateEntered, release: gateRelease}, ConfigReader: lease}, ScoreReader: lease}
+			w, err := redisstate.NewWriter(wc, k, fp, o, logger)
+			if err != nil {
+				return nil, err
+			}
+			cw := &countingWriter{roleWriter: w, owner: o.Owner, token: o.Token, reads: &n.reads}
+			n.mu.Lock()
+			n.writers = append(n.writers, cw)
+			n.mu.Unlock()
+			return cw, nil
+		},
+	})
+	go n.sup.run()
+	stopTimeout := time.Duration(cfg.Storage.Redis.StopTimeoutMs)*time.Millisecond + 2*time.Second
+	t.Cleanup(func() { stopFullFlushSupervisor(t, n.sup, stopTimeout) })
+	t.Cleanup(releaseGate)
+
+	var lastStateErr error
+	stateReady := fullFlushStateReady(srv.admin, keys, fingerprint, &lastStateErr)
+	stateDiagnostic := func() string {
+		if lastStateErr == nil {
+			return "last state check: no result"
+		}
+		return fmt.Sprintf("last state check: %v", lastStateErr)
+	}
+	var first *countingWriter
+	waitForFullFlushCondition(t, n, logger, "complete initial state", func() bool {
+		first = n.lastWriter()
+		if first == nil || first.starts.Load() != 1 || !n.isWriter() || fullFlushTermCount(logger) != 1 || !stateReady() {
+			return false
+		}
+		status := first.Status()
+		healthy, _ := n.sup.DependencyHealth()
+		return status.Healthy && status.PendingChanges == 0 && status.LastSuccessUnixMs > 0 && n.sup.Status().Healthy && healthy
+	}, stateDiagnostic)
+	require.NotNil(t, first)
+
+	heldFlag := dtos.SplitDTO{Name: "held_flag", ChangeNumber: 10, Status: "ACTIVE"}
+	before := first.Status()
+	armed.Store(true)
+	splits.Update([]dtos.SplitDTO{heldFlag}, nil, 10)
+	first.PutFlags([]dtos.SplitDTO{heldFlag}, nil, 10)
+	after := first.Status()
+	require.Equal(t, before.RefusedChanges, after.RefusedChanges, "the held write is accepted by the live writer")
+	require.Equal(t, before.RejectedChanges, after.RejectedChanges, "the held write is not rejected")
+	require.Equal(t, before.DroppedChanges, after.DroppedChanges, "the held write is not dropped")
+
+	select {
+	case <-gateEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held flag write did not reach its Redis call")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err = srv.admin.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+		p.FlushAll(ctx)
+		return nil
+	})
+	cancel()
+	require.NoError(t, err)
+	releaseGate()
+	waitForFullFlushCondition(t, n, logger, "the held write to finish after release", func() bool {
+		return first.Status().DroppedChanges == before.DroppedChanges+1
+	}, nil)
+	released := first.Status()
+	require.Equal(t, before.RefusedChanges, released.RefusedChanges, "the held write is not refused")
+	require.Equal(t, before.RejectedChanges, released.RejectedChanges, "the held write is not rejected")
+	require.Contains(t, released.LastError, "PROXY_FENCED", "the held write runs after its lease is lost and is fenced")
+
+	var second *countingWriter
+	waitForFullFlushCondition(t, n, logger, "a second term with the held write restored", func() bool {
+		if fullFlushTermCount(logger) != 2 {
+			return false
+		}
+		second = n.lastWriter()
+		if second == nil || second == first || !n.isWriter() || !stateReady() {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		flagJSON, err := srv.admin.HGet(ctx, keys.FlagData(), heldFlag.Name).Result()
+		if err != nil {
+			return false
+		}
+		var restored dtos.SplitDTO
+		if err := json.Unmarshal([]byte(flagJSON), &restored); err != nil {
+			return false
+		}
+		status := second.Status()
+		healthy, _ := n.sup.DependencyHealth()
+		return restored.ChangeNumber == heldFlag.ChangeNumber && second.starts.Load() == 1 && status.Healthy && status.PendingChanges == 0 && status.LastSuccessUnixMs > 0 && n.sup.Status().Healthy && healthy
+	}, stateDiagnostic)
+
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	require.NoError(t, checkFullFlushState(ctx, srv.admin, keys, fingerprint))
+	cancel()
+	require.Equal(t, 2, fullFlushTermCount(logger))
+	require.True(t, n.isWriter())
 	healthy, message := n.sup.DependencyHealth()
 	require.True(t, healthy, message)
 	status := second.Status()

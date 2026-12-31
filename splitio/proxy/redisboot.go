@@ -14,6 +14,7 @@ import (
 
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/flagsets"
+	"github.com/splitio/go-toolkit/v5/datastructures/set"
 	"github.com/splitio/go-toolkit/v5/logging"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -359,8 +360,12 @@ func decideFromState(cfg *pconf.Main, logger logging.LoggerInterface, state redi
 			return fallbackBootDecision(cfg, &state, "redis state holds no entities"), nil
 		}
 		if len(state.SkippedSegments) > 0 {
-			logger.Warning(fmt.Sprintf("%d segments were not restored from redis and will be refetched from the cloud: %s",
-				len(state.SkippedSegments), skippedSummary(state)))
+			fate := "will be refetched from the cloud"
+			if cfg.Offline {
+				fate = "are not fetched, offline mode runs no sync"
+			}
+			logger.Warning(fmt.Sprintf("%d segments were not restored from redis and %s: %s",
+				len(state.SkippedSegments), fate, skippedSummary(state)))
 		}
 		logger.Info(fmt.Sprintf("starting from redis state (%d segments, %d flags, %d rule-based segments)",
 			state.SegmentCount, len(state.Flags), len(state.RuleBasedSegments)))
@@ -418,12 +423,47 @@ func applyRedisCursors(boot BootDecision, splits *storage.ProxySplitStorageImpl,
 	return nil
 }
 
+// liftSettledRestoreCaps lifts the till caps of the groups with no item above their committed cursor. Offline calls it
+// after applyRedisCursors, because no first sync will lift the caps. A group with such an item keeps its cap.
+func liftSettledRestoreCaps(boot BootDecision, splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) error {
+	if boot.Source != BootSourceRedis || boot.State == nil {
+		return nil
+	}
+	if err := storage.ReleaseSettledCaps(*boot.State, splits, rbs, segs); err != nil {
+		return common.NewInitError(fmt.Errorf("error releasing settled redis state caps: %w", err), common.ExitRedisInitializationFailed)
+	}
+	return nil
+}
+
 // liftRestoreTillCaps lifts the till caps ApplyCommittedCursors set. Call it once the first sync has succeeded: the
 // sync has then redelivered everything above the committed cursors, so the real till can be served.
 func liftRestoreTillCaps(splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl, segs *storage.ProxySegmentStorageImpl) {
 	splits.LiftServedTillCap()
 	rbs.LiftServedTillCap()
 	segs.LiftServedTillCaps()
+}
+
+// warnWarmRestoreLargeSegments tells the operator which large segments a redis warm restore references. Large-segment keys
+// are not stored in redis, so flags that use them return the default treatment until the large-segment sync fetches them.
+// Names that only rule-based segments reference get their own line, because the large-segment sync follows feature flags.
+// It does nothing for a boot that did not restore from redis.
+func warnWarmRestoreLargeSegments(logger logging.LoggerInterface, boot BootDecision, splits *storage.ProxySplitStorageImpl, rbs *storage.ProxyRuleBasedSegmentsStorageImpl) {
+	if boot.Source != BootSourceRedis {
+		return
+	}
+	flagNames := splits.LargeSegmentNames()
+	warnLargeSegments(logger, "warm restore: the redis state", flagNames, "Flags that use them return the default treatment until the large-segment sync fetches them.")
+	warnLargeSegments(logger, "warm restore: a rule-based segment in the redis state", largeSegmentsReferencedOnlyByRBS(flagNames, rbs), "The large-segment sync only fetches names that feature flags reference.")
+}
+
+func largeSegmentsReferencedOnlyByRBS(flagNames *set.ThreadUnsafeSet, rbs *storage.ProxyRuleBasedSegmentsStorageImpl) *set.ThreadUnsafeSet {
+	rbsOnly := set.NewSet()
+	for _, name := range rbs.LargeSegments().List() {
+		if !flagNames.Has(name) {
+			rbsOnly.Add(name)
+		}
+	}
+	return rbsOnly
 }
 
 // maxLoggedSkipped caps how many skipped segments are named in one log line.
@@ -528,6 +568,13 @@ func (b *bootAdmin) setPhase(phase string) {
 	}
 }
 
+// writeBootHealth writes one health body. A failed write means the client has gone, so it is logged and not retried.
+func writeBootHealth(logger logging.LoggerInterface, w http.ResponseWriter, body interface{}) {
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		logger.Warning(fmt.Sprintf("boot admin health response was not written: %v", err))
+	}
+}
+
 // startBootAdmin binds the admin address synchronously after cheap startup validation.
 func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin, error) {
 	tlsConfig, err := util.TLSConfigForServer(&cfg.Admin.TLS)
@@ -561,22 +608,22 @@ func startBootAdmin(cfg *pconf.Main, logger logging.LoggerInterface) (*bootAdmin
 			}
 			body["redis"] = redis
 		}
-		_ = json.NewEncoder(w).Encode(body)
+		writeBootHealth(logger, w, body)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health/liveness", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"live": true})
+		writeBootHealth(logger, w, map[string]bool{"live": true})
 	})
 	mux.HandleFunc("GET /health/readiness", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ready": false})
+		writeBootHealth(logger, w, map[string]bool{"ready": false})
 	})
 	mux.HandleFunc("GET /health/application", appHealth)
 	mux.HandleFunc("GET /health/dependencies", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(hcServices.HealthDto{Status: "degraded", Items: []hcServices.ItemDto{}})
+		writeBootHealth(logger, w, hcServices.HealthDto{Status: "degraded", Items: []hcServices.ItemDto{}})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, bootAdminUnavailable, http.StatusServiceUnavailable)

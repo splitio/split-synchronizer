@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -433,11 +434,12 @@ func (f *fakeLease) closeCount() int {
 
 // writerScript holds the Reset script shared by every fakeWriter of a supervisor.
 type writerScript struct {
-	mu        sync.Mutex
-	resetErrs []error
-	resets    int
-	hold      *gate
-	startErrs []error
+	mu         sync.Mutex
+	resetErrs  []error
+	resets     int
+	hold       *gate
+	startErrs  []error
+	panicStart atomic.Bool // the next Start panics, then the flag clears
 }
 
 // failStart makes the next Start calls on any fakeWriter of this script return errs in order.
@@ -448,6 +450,9 @@ func (s *writerScript) failStart(errs ...error) {
 }
 
 func (s *writerScript) nextStart() error {
+	if s.panicStart.CompareAndSwap(true, false) {
+		panic("injected start panic")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.startErrs) > 0 {
@@ -518,6 +523,9 @@ type fakeWriter struct {
 	unhealthy   atomic.Bool
 	mismatch    atomic.Bool
 	abortGate   atomic.Pointer[gate]
+	panicStatus atomic.Bool // the next Status call panics, then the flag clears
+	panicStop   atomic.Bool
+	panicAbort  atomic.Bool
 
 	mu          sync.Mutex
 	startSource redisstate.Source
@@ -540,6 +548,9 @@ func (w *fakeWriter) Start(source redisstate.Source) error {
 
 func (w *fakeWriter) Stop() {
 	w.stopCalls.Add(1)
+	if w.panicStop.Load() {
+		panic("injected stop panic")
+	}
 	w.mu.Lock()
 	g := w.stopGate
 	w.mu.Unlock()
@@ -552,6 +563,9 @@ func (w *fakeWriter) BeginAbort() { w.beginAborts.Add(1) }
 
 func (w *fakeWriter) Abort() {
 	w.aborts.Add(1)
+	if w.panicAbort.Load() {
+		panic("injected abort panic")
+	}
 	if g := w.abortGate.Load(); g != nil {
 		<-g.ch
 	}
@@ -561,6 +575,9 @@ func (w *fakeWriter) Abort() {
 func (w *fakeWriter) Reset() error { return w.script.nextReset() }
 func (w *fakeWriter) Dead() bool   { return w.dead.Load() }
 func (w *fakeWriter) Status() redisstate.Status {
+	if w.panicStatus.CompareAndSwap(true, false) {
+		panic("injected status panic")
+	}
 	if w.unhealthy.Load() {
 		return redisstate.Status{LastError: "redis down", EnvironmentMismatch: w.mismatch.Load()}
 	}
@@ -1507,6 +1524,36 @@ func TestSelfFenceRefusesWriterActivityWhileReleaseBlocks(t *testing.T) {
 	hung.open()
 }
 
+func TestSelfFenceRefusesCapturedWriterWhileReleaseBlocks(t *testing.T) {
+	h := newRoleHarness(t, false, true)
+	h.awaitStarted(1)
+	w := h.writerAt(0)
+	splits := h.sup.splits
+	flag := func(cn int64) []dtos.SplitDTO {
+		return []dtos.SplitDTO{{Name: fmt.Sprintf("flag-%d", cn), ChangeNumber: cn, Status: "ACTIVE"}}
+	}
+	splits.Update(flag(1), nil, 1)
+	require.Equal(t, int32(1), w.puts.Load(), "the captured facade reaches the writer before the fence")
+
+	abort := w.blockAbort()
+	hung := h.lease.blockNextRenew()
+	release := h.lease.blockNextRelease()
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.renewCount() == 1 }, "Renew in flight")
+	h.clock.Advance(2 * time.Second)
+	eventually(t, func() bool { return h.lease.releaseEntryCount() == 1 }, "watcher Release blocked")
+
+	assert.NotZero(t, w.beginAborts.Load(), "the captured writer's admission is closed before the blocking Release")
+	assert.Nil(t, h.active())
+	splits.Update(flag(2), nil, 2)
+	assert.Equal(t, int32(1), w.puts.Load(), "a facade captured before the fence is detached, so its later update is refused while Release is blocked")
+	eventually(t, func() bool { return w.aborts.Load() == 1 }, "the worker join runs while Release is blocked")
+
+	abort.open()
+	release.open()
+	hung.open()
+}
+
 func TestSetActiveWiresFacadesOnlyWhileUnfenced(t *testing.T) {
 	flag := func(cn int64) []dtos.SplitDTO {
 		return []dtos.SplitDTO{{Name: fmt.Sprintf("flag-%d", cn), ChangeNumber: cn, Status: "ACTIVE"}}
@@ -1785,6 +1832,87 @@ func TestWriterRolePanicStepsDownFully(t *testing.T) {
 	}
 }
 
+// TestWriterRoleContainsAuxiliaryPanics: a panic in each auxiliary step of a term (watch, start, the self-fence Abort and
+// the shutdown drain) is logged with its stack, publishes a stopped writer and still lets the completion signals close.
+func TestWriterRoleContainsAuxiliaryPanics(t *testing.T) {
+	checkStopped := func(t *testing.T, h *roleHarness, reason string) {
+		t.Helper()
+		assert.Contains(t, h.sup.Status().LastError, reason)
+		assert.Contains(t, h.logs.String(), "stopped by a panic")
+		assert.Contains(t, h.logs.String(), "goroutine ")
+		healthy, msg := h.sup.DependencyHealth()
+		assert.False(t, healthy)
+		assert.Equal(t, healthReasonStopped, msg)
+	}
+	awaitStop := func(t *testing.T, h *roleHarness) {
+		t.Helper()
+		stopped := make(chan struct{})
+		go func() {
+			h.sup.Stop()
+			close(stopped)
+		}()
+		awaitSignal(t, stopped, "supervisor stopped after the panic")
+		awaitSignal(t, h.sup.done, "role loop exited after the panic")
+	}
+
+	t.Run("watch", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		w.panicStatus.Store(true) // publishWriterStopped reads Status, so the watcher panics at the fence
+		renew := h.lease.blockNextRenew()
+		h.clock.Advance(5 * time.Second)
+		eventually(t, func() bool { return strings.Contains(h.sup.Status().LastError, "self-fence watcher stopped") }, "watcher panic published")
+		checkStopped(t, h, "self-fence watcher stopped: injected status panic")
+		renew.open()
+		// The term steps down like a self-fence: the writer is aborted once and the lease released before Stop returns.
+		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "lease released after the watcher panic")
+		assert.Equal(t, int32(1), w.aborts.Load())
+		assert.Equal(t, int64(1), h.lease.releaseCalls()[0].token)
+		awaitStop(t, h)
+	})
+
+	t.Run("start", func(t *testing.T) {
+		h := newRoleHarness(t, false, false)
+		h.script.panicStart.Store(true)
+		h.gate.open()
+		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "lease released after the start panic")
+		assert.Equal(t, int32(1), h.writerAt(0).aborts.Load())
+		checkStopped(t, h, "writer start stopped: injected start panic")
+		awaitStop(t, h)
+	})
+
+	t.Run("abort", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		w.panicAbort.Store(true)
+		renew := h.lease.blockNextRenew()
+		h.clock.Advance(5 * time.Second) // the deadline passes, the watcher fences and its Abort panics
+		eventually(t, func() bool { return w.aborts.Load() == 1 }, "self-fence abort called")
+		// The fence published first, so its reason stays; the Abort panic is logged with its stack.
+		checkStopped(t, h, "lease deadline passed, writer aborted")
+		assert.Contains(t, h.logs.String(), "self-fence abort stopped by a panic: injected abort panic")
+		renew.open()
+		awaitStop(t, h)
+	})
+
+	t.Run("drain", func(t *testing.T) {
+		h := newRoleHarness(t, false, true)
+		h.awaitStarted(1)
+		w := h.writerAt(0)
+		w.panicStop.Store(true)
+		stopped := make(chan struct{})
+		go func() {
+			h.sup.Stop()
+			close(stopped)
+		}()
+		eventually(t, func() bool { return len(h.lease.releaseCalls()) == 1 }, "lease released after the drain panic")
+		awaitSignal(t, stopped, "supervisor stopped after the drain panic")
+		checkStopped(t, h, "shutdown drain stopped: injected stop panic")
+	})
+}
+
 func TestWriterRoleStepsDownWhenWriterDies(t *testing.T) {
 	h := newRoleHarness(t, false, true)
 	h.awaitStarted(1)
@@ -1946,6 +2074,88 @@ func TestProductionWriterReadsMaxmemoryPolicy(t *testing.T) {
 
 	st := w.(*redisstate.Writer).Status()
 	assert.NotEmpty(t, st.MaxmemoryPolicy, "the policy of the test Redis is known")
+}
+
+// flagsOnlySource lists one flag at a change number. It is the local state of a resync in the wiring test.
+type flagsOnlySource struct {
+	emptyRedisStateSource
+	flags []dtos.SplitDTO
+	cn    int64
+}
+
+func (s flagsOnlySource) Flags() ([]dtos.SplitDTO, int64, error) { return s.flags, s.cn, nil }
+
+// errorLogger keeps the error lines, so a test can check what the writer reported.
+type errorLogger struct {
+	logging.LoggerInterface
+	mtx    sync.Mutex
+	errors []string
+}
+
+func (l *errorLogger) Error(msg ...interface{}) {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	l.errors = append(l.errors, fmt.Sprint(msg...))
+}
+
+func (l *errorLogger) logged() []string {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	return append([]string(nil), l.errors...)
+}
+
+// The production factory hands the lease client to the writer as ZSCORE too, so a resync keeps a stored flag whose JSON
+// change number differs from its index score: no tombstone is written for it.
+func TestProductionWriterKeepsFlagWithJSONIndexMismatch(t *testing.T) {
+	startRequireRedis(t)
+	cfg := redisStateTestConfig(t)
+	cfg.Storage.Redis.Connection.Prefix = "t-idxmis-" + strings.ReplaceAll(t.Name(), "/", "-")
+	opts, err := common.ParseRedisOptions(&cfg.Storage.Redis.Connection)
+	require.NoError(t, err)
+	lease, err := redisstate.NewLeaseClient(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lease.Close() })
+	client, err := newRedisStateClient(opts, logging.NewLogger(nil))
+	require.NoError(t, err)
+	keys, err := redisstate.NewKeys(client.Prefix(), cfg.Apikey, cfg.Storage.Redis.Namespace)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	admin := goredis.NewClient(&goredis.Options{Addr: "localhost:6379"})
+	t.Cleanup(func() { _ = admin.Close() })
+	purge := func() {
+		iter := admin.Scan(ctx, 0, cfg.Storage.Redis.Connection.Prefix+"*", 100).Iterator()
+		for iter.Next(ctx) {
+			admin.Del(ctx, iter.Val())
+		}
+	}
+	purge()
+	t.Cleanup(purge)
+
+	const fp = "fp-index-mismatch"
+	token, err := lease.Acquire(ctx, keys, "owner", fp, time.Minute, true, false)
+	require.NoError(t, err)
+	require.NoError(t, admin.HSet(ctx, keys.FlagData(), "b", `{"name":"b","changeNumber":5,"status":"ACTIVE"}`).Err())
+	require.NoError(t, admin.ZAdd(ctx, keys.FlagIndex(), goredis.Z{Score: 7, Member: "b"}).Err())
+
+	wopts := redisstate.DefaultOptions()
+	wopts.Owner, wopts.Token = "owner", token
+	logger := &errorLogger{LoggerInterface: logging.NewLogger(nil)}
+	w, err := productionWriterFactory(logger, lease)(client, keys, fp, wopts)
+	require.NoError(t, err)
+	src := flagsOnlySource{flags: []dtos.SplitDTO{{Name: "a", ChangeNumber: 7, Status: "ACTIVE"}}, cn: 7}
+	require.NoError(t, w.Start(src))
+	t.Cleanup(w.Stop)
+
+	waitForCondition(t, "the listed flag is written", func() bool {
+		return admin.HExists(ctx, keys.FlagData(), "a").Val()
+	})
+	score, err := admin.ZScore(ctx, keys.FlagIndex(), "b").Result()
+	require.NoError(t, err, "b is not tombstoned by a mismatched index score")
+	assert.Equal(t, float64(7), score)
+	assert.True(t, slices.ContainsFunc(logger.logged(), func(m string) bool {
+		return strings.Contains(m, `stored flag "b"`) && strings.Contains(m, "index score")
+	}), "the skip of b is logged by name")
 }
 
 // TestTwoSupervisorsOneRedisSingleWriter is the in-process stand-in for two proxies on one Redis: two supervisors with

@@ -14,6 +14,7 @@ import (
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestSegmentStorage(t *testing.T) {
@@ -85,6 +86,10 @@ type mockMySegmentsCache struct {
 }
 
 func (m *mockMySegmentsCache) Update(name string, toAdd *set.ThreadUnsafeSet, toRemove *set.ThreadUnsafeSet) error {
+	return m.updateErr
+}
+
+func (m *mockMySegmentsCache) Replace(name string, keys *set.ThreadUnsafeSet) error {
 	return m.updateErr
 }
 
@@ -387,4 +392,34 @@ func TestSegmentWriterAttachedAfterStartupIsRaceFree(t *testing.T) {
 
 	assert.Nil(t, ss.Update("seg", set.NewSet("k1"), set.NewSet(), 501))
 	assert.Greater(t, w.calls.Load(), int64(0), "updates after the attach reach the writer")
+}
+
+func TestFullSegmentRefetchReplacesOptimizedMembership(t *testing.T) {
+	logger := logging.NewLogger(nil)
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	assert.Nil(t, err)
+	disk := persistent.NewSegmentChangesCollection(dbw, logger)
+	ss := &ProxySegmentStorageImpl{
+		logger:         logger,
+		db:             disk,
+		mysegments:     optimized.NewMySegmentsCache(),
+		nameCountCache: observability.NewActiveSegmentTracker(10),
+	}
+	assert.Nil(t, ss.Update("seg", set.NewSet("old", "a"), set.NewSet(), 3))
+	assert.Nil(t, ss.Update("other", set.NewSet("a"), set.NewSet(), 3))
+
+	// the stored record cannot be decoded: the next update drops it and resets the change number
+	assert.Nil(t, dbw.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("SEGMENT_CHANGES_COLLECTION")).Put([]byte("seg"), []byte("not a gob"))
+	}))
+	err = ss.Update("seg", set.NewSet("b"), set.NewSet(), 4)
+	assert.NotNil(t, err)
+
+	// the full snapshot after the reset replaces the stale membership
+	assert.Nil(t, ss.Update("seg", set.NewSet("a", "b"), set.NewSet(), 4))
+
+	assert.Equal(t, []string{}, ss.mysegments.SegmentsForUser("old"), "a key missing from the snapshot must leave the segment")
+	assert.ElementsMatch(t, []string{"seg", "other"}, ss.mysegments.SegmentsForUser("a"), "other segments are kept")
+	assert.Equal(t, []string{"seg"}, ss.mysegments.SegmentsForUser("b"))
+	assert.Equal(t, 2, ss.NamesAndCount()["seg"])
 }

@@ -68,6 +68,41 @@ func ApplyCommittedCursors(
 	return nil
 }
 
+// ReleaseSettledCaps lifts the till cap of every group of a BootValid state that has no item above its committed cursor.
+// A group with such an item keeps its cap. Offline runs no first sync to lift the caps, so it calls this after
+// ApplyCommittedCursors. Negative cursors and state.SkippedSegments have no cap and are skipped.
+func ReleaseSettledCaps(
+	state redisstate.BootState,
+	splits *ProxySplitStorageImpl,
+	rbs *ProxyRuleBasedSegmentsStorageImpl,
+	segs *ProxySegmentStorageImpl,
+) error {
+	if state.Status != redisstate.BootValid {
+		return nil
+	}
+	if state.FlagCursor >= 0 && len(splits.historic.GetUpdatedSince(state.FlagCursor, nil)) == 0 {
+		splits.tillCap.liftKey("")
+	}
+	if state.RuleBasedSegmentCursor > 0 && len(rbs.historic.GetUpdatedSince(state.RuleBasedSegmentCursor)) == 0 {
+		rbs.tillCap.liftKey("")
+	}
+
+	skipped := skippedSet(state.SkippedSegments)
+	for name, cn := range state.SegmentCursors {
+		if cn < 0 || skipped.Has(name) {
+			continue
+		}
+		above, err := segs.hasKeysAbove(name, cn)
+		if err != nil {
+			return fmt.Errorf("error reading segment %s above its cursor: %w", name, err)
+		}
+		if !above {
+			segs.tillCap.liftKey(name)
+		}
+	}
+	return nil
+}
+
 // anchorFlagsStartingPoint makes cn the oldest change number answered incrementally. History below the cursor is
 // incomplete after a restore (the writer purges flag and rule-based segment removal tombstones; segment tombstones are kept), so keeping the lowest restored cn would let a
 // stale SDK miss a purged removal. It assigns rather than keeps the minimum; later changes are redelivered by sync.

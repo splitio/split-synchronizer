@@ -23,6 +23,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
+	commonsflagsets "github.com/splitio/go-split-commons/v10/flagsets"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -65,6 +66,17 @@ func (l *bootTestLogger) has(level, substr string) bool {
 		}
 	}
 	return false
+}
+
+// countContaining returns how many entries carry level and contain substr.
+func (l *bootTestLogger) countContaining(level, substr string) int {
+	n := 0
+	for _, e := range l.entries {
+		if e.level == level && strings.Contains(e.msg, substr) {
+			n++
+		}
+	}
+	return n
 }
 
 // count returns how many entries carry level.
@@ -1368,8 +1380,11 @@ func TestStartRedisAppearsAfterStartMirrorsState(t *testing.T) {
 	if err := json.Unmarshal([]byte(flagJSON), &stored); err != nil || stored.Name != "startFlag" || stored.ChangeNumber != 3 {
 		t.Errorf("stored flag = %q (err %v), want startFlag at changeNumber 3", flagJSON, err)
 	}
-	if idx, err := raw.HGet(ctx, keys.FlagIndex(), "startFlag").Result(); err != nil && raw.Exists(ctx, keys.FlagIndex()).Val() == 0 {
-		t.Errorf("flag index key %q does not exist (%v %v)", keys.FlagIndex(), idx, err)
+	score, err := raw.ZScore(ctx, keys.FlagIndex(), "startFlag").Result()
+	if err != nil {
+		t.Errorf("flag index %q has no startFlag entry: %v", keys.FlagIndex(), err)
+	} else if score != 3 {
+		t.Errorf("flag index score for startFlag = %v, want 3", score)
 	}
 
 	// The status turns healthy.
@@ -2416,4 +2431,45 @@ func TestBootDiscardsCandidateWhenFinalMetaReadFails(t *testing.T) {
 	assert.False(t, decision.Restore.Known)
 	assert.Zero(t, decision.Restore.Flags+decision.Restore.RuleBasedSegments+decision.Restore.Segments)
 	assert.Equal(t, 1, client.closes)
+}
+
+// A warm restore from redis warns about the large segments its flags reference, without the offline wording.
+func TestOnlineWarmRestoreWarnsAboutLargeSegments(t *testing.T) {
+	db, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Discard() })
+	splits := storage.NewProxySplitStorage(db, logging.NewLogger(nil), commonsflagsets.NewFlagSetFilter(nil), false)
+	flag := startTestFlag("largeFlag", 3)
+	flag.Conditions = []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND", Matchers: []dtos.MatcherDTO{{
+		MatcherType:             "IN_LARGE_SEGMENT",
+		UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "ls_a"},
+	}}}}}
+	splits.Update([]dtos.SplitDTO{flag}, nil, 3)
+
+	rbs := storage.NewProxyRuleBasedSegmentsStorage(db, logging.NewLogger(nil), false)
+
+	logger := &mockLogger{}
+	warnWarmRestoreLargeSegments(logger, BootDecision{Source: BootSourceRedis}, splits, rbs)
+	require.Len(t, logger.warnings, 1)
+	msg := logger.warnings[0]
+	assert.Contains(t, msg, "ls_a")
+	assert.Contains(t, msg, "the redis state")
+	assert.Contains(t, msg, "default treatment until the large-segment sync fetches them")
+	assert.NotContains(t, msg, "snapshot")
+	assert.NotContains(t, msg, "offline")
+
+	cold := &mockLogger{}
+	warnWarmRestoreLargeSegments(cold, BootDecision{Source: BootSourceCold}, splits, rbs)
+	assert.Empty(t, cold.warnings, "no warning when the boot did not restore from redis")
+
+	require.NoError(t, rbs.Update([]dtos.RuleBasedSegmentDTO{{Name: "rb", Status: "ACTIVE", ChangeNumber: 3, Conditions: []dtos.RuleBasedConditionDTO{
+		{MatcherGroup: dtos.MatcherGroupDTO{Combiner: "AND", Matchers: []dtos.MatcherDTO{
+			{MatcherType: "IN_LARGE_SEGMENT", UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "ls_a"}},
+			{MatcherType: "IN_LARGE_SEGMENT", UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "ls_rb"}},
+		}}},
+	}}}, nil, 3))
+	both := &mockLogger{}
+	warnWarmRestoreLargeSegments(both, BootDecision{Source: BootSourceRedis}, splits, rbs)
+	require.Len(t, both.warnings, 2)
+	assert.Contains(t, both.warnings[1], "[ls_rb]", "only the names no feature flag references")
 }
