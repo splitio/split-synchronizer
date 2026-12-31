@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	adminCommon "github.com/splitio/split-synchronizer/v5/splitio/admin/common"
 )
 
 func TestImportFailureSurvivesSuccessfulFollowUpRefresh(t *testing.T) {
@@ -272,4 +274,50 @@ func TestMultiEnvironmentRuntimeOperationValidation(t *testing.T) {
 func TestMultiEnvironmentRuntimeNilHealth(t *testing.T) {
 	var runtime *MultiEnvironmentRuntime
 	require.Nil(t, runtime.Health())
+}
+
+func TestCellAdminAdapterReportsHealthAndScopedSnapshot(t *testing.T) {
+	ctx := context.Background()
+	runtime, _ := newRefreshRuntime(t)
+	require.NoError(t, runtime.refreshCell(ctx, "cell-a"))
+
+	health := runtime.CellHealth()
+	require.Len(t, health, len(runtime.order))
+	require.Equal(t, "cell-a", health[0].Cell)
+	require.True(t, health[0].Ready)
+	require.True(t, health[0].Serving)
+	require.Contains(t, health[0].LastSuccess, cellClassFlags)
+
+	serving := servingGeneration(t, runtime, "cell-a")
+	source, err := runtime.CellSnapshot(ctx, "cell-a")
+	require.NoError(t, err)
+	require.NotNil(t, source.Snapshotter)
+	require.Equal(t, "cell-a", source.Cell.CellID)
+	require.Equal(t, serving.Identity.EnvironmentID, source.Cell.EnvironmentID)
+	require.Equal(t, uint64(serving.Identity.Number), source.Cell.Generation)
+	require.Equal(t, serving.FlagSets, source.Cell.FlagSets)
+	require.Equal(t, serving.Cursors[cellFlagsStore], source.Cell.Cursors.Splits)
+	require.Equal(t, serving.Cursors[cellSegmentCursorPrefix+"startSeg"], source.Cell.Cursors.Segments["startSeg"])
+	require.NoError(t, source.Release())
+
+	_, err = runtime.CellSnapshot(ctx, "CELL-A")
+	require.ErrorIs(t, err, ErrUnknownCellReference)
+	require.ErrorIs(t, err, adminCommon.ErrUnknownCell)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = runtime.CellSnapshot(cancelled, "cell-a")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestReleaseAfterFailureReportsReleaseError(t *testing.T) {
+	releaseErr := errors.New("store cleanup broke")
+
+	err := releaseAfterFailure(context.Canceled, func() error { return releaseErr })
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, adminCommon.ErrSnapshotRelease)
+	require.ErrorIs(t, err, releaseErr)
+
+	err = releaseAfterFailure(context.Canceled, func() error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, adminCommon.ErrSnapshotRelease)
 }

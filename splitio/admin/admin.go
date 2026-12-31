@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net/http"
@@ -47,6 +48,10 @@ type Options struct {
 	SnapshotFlagSpec string
 	// FlagSetsFilter is the flag sets filter the proxy runs with, used to compute snapshot content ids.
 	FlagSetsFilter []string
+	// CellHealthProvider enables cell health on the existing authenticated admin group.
+	CellHealthProvider adminCommon.CellHealthProvider
+	// CellSnapshotProvider enables selected-cell exports on the admin group, only when admin basic auth is configured.
+	CellSnapshotProvider adminCommon.CellSnapshotProvider
 }
 
 type AdminServer struct {
@@ -74,7 +79,8 @@ func NewServer(options *Options) (*AdminServer, error) {
 	admin := router.Group(baseAdminPath)
 	info := router.Group(baseInfoPath)
 	shutdown := router.Group(baseShutdownPath)
-	if options.Username != "" && options.Password != "" {
+	authEnabled := options.Username != "" && options.Password != ""
+	if authEnabled {
 		admin = router.Group(baseAdminPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
 		info = router.Group(baseInfoPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
 		shutdown = router.Group(baseShutdownPath, gin.BasicAuth(gin.Accounts{options.Username: options.Password}))
@@ -111,6 +117,9 @@ func NewServer(options *Options) (*AdminServer, error) {
 		healthcheckController.WithBootReport(options.Storages.BootReport)
 	}
 	healthcheckController.Register(router)
+	if options.CellHealthProvider != nil {
+		healthcheckController.WithCellHealthProvider(options.CellHealthProvider).RegisterCellHealth(admin)
+	}
 
 	infoController := controllers.NewInfoController(options.Proxy, options.Runtime, options.FullConfig)
 	infoController.Register(info)
@@ -121,13 +130,24 @@ func NewServer(options *Options) (*AdminServer, error) {
 	}
 	observabilityController.Register(admin)
 
-	if options.Snapshotter != nil {
+	if options.Snapshotter != nil || options.CellSnapshotProvider != nil {
 		snapshotFlagSpec := options.SnapshotFlagSpec
 		if snapshotFlagSpec == "" {
 			snapshotFlagSpec = options.FlagSpecVersion
 		}
 		snapshotController := controllers.NewSnapshotController(options.Logger, options.Snapshotter, options.Hash, snapshotFlagSpec, options.FlagSetsFilter)
 		snapshotController.Register(admin)
+		if options.CellSnapshotProvider != nil {
+			// A cell export can read every cell, so unlike the legacy /snapshot it is never served without admin auth.
+			if !authEnabled {
+				if options.Logger != nil {
+					options.Logger.Warning("Cell snapshot export is disabled: set both admin-username and admin-password to enable it.")
+				}
+			} else {
+				snapshotController.WithCellSnapshotProvider(options.CellSnapshotProvider)
+				snapshotController.RegisterCellSnapshots(admin)
+			}
+		}
 	}
 
 	return &AdminServer{
@@ -139,6 +159,14 @@ func NewServer(options *Options) (*AdminServer, error) {
 			IdleTimeout:       60 * time.Second,
 		},
 	}, nil
+}
+
+// Shutdown closes admin intake and drains active requests within the caller's process deadline.
+func (a *AdminServer) Shutdown(ctx context.Context) error {
+	if a == nil || a.server == nil {
+		return nil
+	}
+	return a.server.Shutdown(ctx)
 }
 
 func (a *AdminServer) Start() error {

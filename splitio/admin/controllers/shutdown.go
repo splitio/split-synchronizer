@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"net/http"
+	"strconv"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"github.com/splitio/split-synchronizer/v5/splitio/common"
@@ -14,7 +16,8 @@ const (
 
 // ShutdownController bundles handlers that can shut down the synchronizer app
 type ShutdownController struct {
-	runtime common.Runtime
+	runtime  common.Runtime
+	graceful atomic.Bool
 }
 
 // NewShutdownController instantiates a shutdown request handling controller
@@ -30,18 +33,30 @@ func (c *ShutdownController) Register(router gin.IRouter) {
 func (c *ShutdownController) stopProcess(ctx *gin.Context) {
 	stopType := ctx.Param("stopType")
 	var toReturn string
+	var graceful bool
 
 	switch stopType {
 	case forcedShutdown:
 		toReturn = stopType
 		c.runtime.Kill()
 	case gracefulShutdown:
-		c.runtime.Shutdown()
+		if !c.graceful.CompareAndSwap(false, true) {
+			ctx.String(http.StatusOK, "Shutdown already in progress")
+			return
+		}
+		graceful = true
 	default:
 		ctx.String(http.StatusBadRequest, "Invalid sign type: %s", toReturn)
 		return
 	}
 
-	ctx.String(http.StatusOK, "%s: %s", "Signal has been sent", toReturn)
+	body := "Signal has been sent: " + toReturn
+	ctx.Header("Content-Length", strconv.Itoa(len(body)))
+	ctx.String(http.StatusOK, "%s", body)
+	if graceful {
+		// The whole response is sent first: the process may exit as soon as Shutdown completes.
+		ctx.Writer.Flush()
+		go c.runtime.Shutdown()
+	}
 
 }
