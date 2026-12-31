@@ -59,7 +59,7 @@ func (r *MultiEnvironmentRuntime) CellSnapshot(ctx context.Context, reference st
 	if err != nil {
 		return adminCommon.CellSnapshotSource{}, err
 	}
-	pin, err := cell.generations.Pin()
+	pin, err := pinUnlessFenced(cell.generations, &r.fenced)
 	if err != nil {
 		return adminCommon.CellSnapshotSource{}, fmt.Errorf("cell %q snapshot is unavailable: %w", reference, err)
 	}

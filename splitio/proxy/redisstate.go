@@ -54,27 +54,43 @@ func goRedisAttempts(maxRetries int) int {
 	}
 }
 
-// stopRedisState stops the Redis writer on shutdown. Stop runs in its own goroutine so that a writer stuck on Redis
-// cannot block the process exit. It returns false when Stop did not return within timeout.
+// newRedisStateStopper starts Stop at most once and returns the first terminal result to every caller. The wait ends
+// after bound or at the caller's deadline, whichever comes first, so a later cleanup cannot start a second wait. Stop
+// runs in its own goroutine so that a writer stuck on Redis cannot block the process exit.
+func newRedisStateStopper(writer interface{ Stop() }, logger logging.LoggerInterface, bound time.Duration) func(context.Context) error {
+	var once sync.Once
+	var result error
+	return func(ctx context.Context) error {
+		once.Do(func() {
+			if writer == nil {
+				return
+			}
+			waitFor := bound
+			if deadline, ok := ctx.Deadline(); ok {
+				waitFor = max(0, min(waitFor, time.Until(deadline).Round(time.Millisecond)))
+			}
+			ctx, cancel := context.WithTimeout(ctx, bound)
+			defer cancel()
+			logger.Info("stopping redis writer, waiting for the queue to drain")
+			done := make(chan struct{})
+			go func() {
+				writer.Stop()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				result = ctx.Err()
+				logger.Warning(fmt.Sprintf("redis state writer did not stop within %s, continuing shutdown; lease release was not confirmed, so a takeover may have to wait for the lease TTL", waitFor))
+			}
+		})
+		return result
+	}
+}
+
+// stopRedisState stops the Redis writer once, waiting at most timeout. It returns false when Stop did not return.
 func stopRedisState(writer interface{ Stop() }, logger logging.LoggerInterface, timeout time.Duration) bool {
-	if writer == nil {
-		return true
-	}
-	logger.Info("stopping redis writer, waiting for the queue to drain")
-	done := make(chan struct{})
-	go func() {
-		writer.Stop()
-		close(done)
-	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		logger.Warning(fmt.Sprintf("redis state writer did not stop within %s, continuing shutdown; lease release was not confirmed, so a takeover may have to wait for the lease TTL", timeout))
-		return false
-	}
+	return newRedisStateStopper(writer, logger, timeout)(context.Background()) == nil
 }
 
 // Upper bounds for the remaining settings. Chunk size, purge batch and stop timeout use redisstate.Max* so they

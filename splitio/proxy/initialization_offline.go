@@ -271,7 +271,6 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	if err != nil {
 		return common.NewInitError(fmt.Errorf("error starting admin server: %w", err), common.ExitAdminError)
 	}
-	go adminServer.Start()
 
 	tlsConfig, err := util.TLSConfigForServer(&cfg.Server.TLS)
 	if err != nil {
@@ -308,6 +307,12 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 	}
 	applyOuterPreAuthConfig(proxyOptions, &cfg.Server)
 	proxyAPI := New(proxyOptions)
+	coordinator := &shutdownCoordinator{
+		intake: []func(context.Context) error{proxyAPI.Shutdown, adminServer.Shutdown},
+		logger: logger,
+	}
+	rtm.RegisterShutdownHooks(coordinator.stopIntake, coordinator.drain)
+	go adminServer.Start()
 	go proxyAPI.Start()
 
 	rtm.RegisterShutdownHandler()
@@ -319,6 +324,18 @@ func startOffline(logger logging.LoggerInterface, cfg *pconf.Main) error {
 // right after the decode and before the payload is read, written, opened or served, so a snapshot of another cell,
 // environment, spec or flag-set filter leaves the serving and durable state untouched. Diagnostics carry no paths.
 func (c *cellRuntime) restoreSnapshot(ctx context.Context, snapshotPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.beforeRestoreWait != nil {
+		c.beforeRestoreWait()
+	}
+	select {
+	case c.restoreSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-c.restoreSlot }()
 	snap, err := snapshot.DecodeFromFile(snapshotPath)
 	if err != nil {
 		return c.refreshFailure("snapshot decode", errors.New("snapshot cannot be decoded"))

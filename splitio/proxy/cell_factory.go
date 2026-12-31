@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pconf "github.com/splitio/split-synchronizer/v5/splitio/proxy/conf"
@@ -42,30 +43,33 @@ type CellInitializationStatus struct {
 }
 
 type cellGenerationSource struct {
+	fenced      *atomic.Bool // the owning runtime's shutdown fence; nil for a source without a runtime
 	generations *GenerationSet
 	fetcher     service.SplitFetcher
 	strict      bool
 }
 
 type cellRuntime struct {
-	coordinator    cellRefreshCoordinator
-	owner          *MultiEnvironmentRuntime
-	entry          *CellEntry
-	advanced       conf.AdvancedConfig
-	upstream       *api.SplitAPI
-	generations    *GenerationSet
-	source         *cellGenerationSource
-	credentials    *middleware.CredentialRegistry
-	fetchAdmission *FetchAdmission
-	logger         logging.LoggerInterface
-	flagSets       []string
-	specVersion    string
-	now            func() time.Time
-	health         cellHealthState
-	flight         SerialFetchFlight
-	maxFlight      time.Duration
-	commit         cellCommitFunc
-	pending        *cellPendingCommit
+	coordinator       cellRefreshCoordinator
+	owner             *MultiEnvironmentRuntime
+	restoreSlot       chan struct{} // holds one token while a restore runs, so a queued one can still be cancelled
+	beforeRestoreWait func()        // test hook, nil outside tests: runs just before a restore asks for the slot
+	entry             *CellEntry
+	advanced          conf.AdvancedConfig
+	upstream          *api.SplitAPI
+	generations       *GenerationSet
+	source            *cellGenerationSource
+	credentials       *middleware.CredentialRegistry
+	fetchAdmission    *FetchAdmission
+	logger            logging.LoggerInterface
+	flagSets          []string
+	specVersion       string
+	now               func() time.Time
+	health            cellHealthState
+	flight            SerialFetchFlight
+	maxFlight         time.Duration
+	commit            cellCommitFunc
+	pending           *cellPendingCommit
 
 	status CellInitializationStatus
 }
@@ -88,6 +92,11 @@ type MultiEnvironmentRuntime struct {
 	workerCancel context.CancelFunc
 	workers      sync.WaitGroup
 	workerCount  int
+	shutdownDone chan struct{}
+	shutdownErr  error
+	abandoned    bool        // a caller stopped waiting before the cell cleanup finished
+	fenced       atomic.Bool // set once at shutdown; refuses new pins before any store is closed
+	logger       logging.LoggerInterface
 }
 
 // NewMultiEnvironmentRuntime constructs all cell dependencies atomically. Any
@@ -199,6 +208,7 @@ func newMultiEnvironmentRuntime(
 	}
 
 	logger := newCellLogger(loggerOptions)
+	runtime.logger = logger
 	metadata := util.GetMetadata(cfg.IPAddressEnabled, true)
 	for i := range cells {
 		cellConfig := &cells[i]
@@ -234,11 +244,12 @@ func newMultiEnvironmentRuntime(
 			maxFlight:      defaultCellFlightDeadline,
 			commit:         commitCellCandidate,
 			status:         CellInitializationStatus{CellReference: cellConfig.Reference},
+			restoreSlot:    make(chan struct{}, 1),
 		}
 		runtime.cells[cellConfig.Reference] = cell
 		runtime.order = append(runtime.order, cellConfig.Reference)
 		cell.upstream = newSplitAPI(cellConfig.UpstreamAPIKey, advanced, logger, metadata)
-		cell.source = &cellGenerationSource{generations: cell.generations, fetcher: cell.upstream.SplitFetcher, strict: cfg.FlagSetStrictMatching}
+		cell.source = &cellGenerationSource{generations: cell.generations, fenced: &runtime.fenced, fetcher: cell.upstream.SplitFetcher, strict: cfg.FlagSetStrictMatching}
 	}
 	return runtime, "", nil
 }
@@ -298,42 +309,8 @@ func (r *MultiEnvironmentRuntime) resolve(reference string) (*cellRuntime, error
 	return cell, nil
 }
 
-// Close releases every constructed cell in reverse construction order. Real
-// Bolt paths are closed, never deleted, and diagnostics retain only cell names.
+// Close releases every constructed cell and preserves the legacy unbounded cleanup path.
+// Real Bolt paths are closed, never deleted, and diagnostics retain only cell names.
 func (r *MultiEnvironmentRuntime) Close() error {
-	if r == nil {
-		return nil
-	}
-	r.lifecycleMu.Lock()
-	if r.closed {
-		r.lifecycleMu.Unlock()
-		return nil
-	}
-	r.closed = true
-	if r.workerCancel != nil {
-		r.workerCancel()
-	}
-	if r.cancel != nil {
-		r.cancel()
-	}
-	r.lifecycleMu.Unlock()
-	r.workers.Wait()
-
-	var errs []error
-	for i := len(r.order) - 1; i >= 0; i-- {
-		reference := r.order[i]
-		cell := r.cells[reference]
-		if cell == nil {
-			continue
-		}
-		if err := cell.dropPending(); err != nil {
-			errs = append(errs, fmt.Errorf("cell %q pending discard failed: %w", reference, err))
-		}
-		if cell.generations != nil {
-			if err := cell.generations.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("cell %q generation close failed", reference))
-			}
-		}
-	}
-	return errors.Join(errs...)
+	return r.Shutdown(context.Background())
 }
