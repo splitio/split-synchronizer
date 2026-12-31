@@ -423,3 +423,46 @@ func TestFullSegmentRefetchReplacesOptimizedMembership(t *testing.T) {
 	assert.Equal(t, []string{"seg"}, ss.mysegments.SegmentsForUser("b"))
 	assert.Equal(t, 2, ss.NamesAndCount()["seg"])
 }
+
+func TestUndecodableRecordsCachesUntilSegmentUpdate(t *testing.T) {
+	psm := &mocks.SegmentChangesCollectionMock{}
+	psm.On("FetchAllWithStats").Return([]persistent.SegmentChangesItem{}, 3, nil).Once()
+	psm.On("FetchAllWithStats").Return([]persistent.SegmentChangesItem{}, 1, nil).Once()
+	psm.On("ChangeNumber", "seg").Return(int64(1))
+	psm.On("Update", "seg", mock.Anything, mock.Anything, int64(2)).Return(nil)
+	ss := &ProxySegmentStorageImpl{
+		logger:         logging.NewLogger(nil),
+		db:             psm,
+		mysegments:     optimized.NewMySegmentsCache(),
+		nameCountCache: observability.NewActiveSegmentTracker(10),
+	}
+
+	skipped, err := ss.UndecodableRecords()
+	assert.NoError(t, err)
+	assert.Equal(t, 3, skipped)
+	skipped, err = ss.UndecodableRecords()
+	assert.NoError(t, err)
+	assert.Equal(t, 3, skipped)
+	psm.AssertNumberOfCalls(t, "FetchAllWithStats", 1)
+
+	assert.NoError(t, ss.Update("seg", set.NewSet("key"), set.NewSet(), 2))
+	skipped, err = ss.UndecodableRecords()
+	assert.NoError(t, err)
+	assert.Equal(t, 1, skipped, "an update invalidates the previous scan")
+	psm.AssertNumberOfCalls(t, "FetchAllWithStats", 2)
+	psm.AssertExpectations(t)
+}
+
+func TestUndecodableRecordsTreatsMissingBucketAsEmpty(t *testing.T) {
+	psm := &mocks.SegmentChangesCollectionMock{}
+	psm.On("FetchAllWithStats").Return([]persistent.SegmentChangesItem{}, 0, persistent.ErrorBucketNotFound).Once()
+	ss := &ProxySegmentStorageImpl{db: psm}
+
+	skipped, err := ss.UndecodableRecords()
+	assert.NoError(t, err)
+	assert.Zero(t, skipped)
+	skipped, err = ss.UndecodableRecords()
+	assert.NoError(t, err)
+	assert.Zero(t, skipped)
+	psm.AssertNumberOfCalls(t, "FetchAllWithStats", 1)
+}

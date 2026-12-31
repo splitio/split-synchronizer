@@ -7,7 +7,10 @@ func (noScores) ZScores(string, []string) (map[string]float64, error) { return n
 
 // withScores returns client as NewWriter requires it, keeping its optional ConfigReader
 func withScores(client Client) Client {
-	if client == nil || readsScores(client) {
+	if client == nil {
+		return client
+	}
+	if _, ok := client.(ScoreReader); ok {
 		return client
 	}
 	if config, ok := client.(ConfigReader); ok {

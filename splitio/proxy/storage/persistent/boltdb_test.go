@@ -920,3 +920,51 @@ func TestNewGeneratedBoltWrapperRemovesTheFileItCannotOpen(t *testing.T) {
 		t.Errorf("generated file must be removed, stat error = %v", err)
 	}
 }
+
+func TestNewGeneratedBoltWrapperReportsCleanupFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.db")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("create invalid generated path: %v", err)
+	}
+	blocker := filepath.Join(path, "blocker")
+	if err := os.WriteFile(blocker, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("prevent directory removal: %v", err)
+	}
+
+	_, err := NewGeneratedBoltWrapper(path)
+
+	if err == nil || !strings.Contains(err.Error(), "also failed to remove") {
+		t.Fatalf("NewGeneratedBoltWrapper error = %v, want cleanup failure context", err)
+	}
+	if _, statErr := os.Stat(blocker); statErr != nil {
+		t.Errorf("cleanup failure fixture was removed: %v", statErr)
+	}
+}
+
+func TestNewGeneratedBoltWrapperDiscardRemovesGeneratedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.db")
+	db, err := NewGeneratedBoltWrapper(path)
+	if err != nil {
+		t.Fatalf("NewGeneratedBoltWrapper: %v", err)
+	}
+	if !db.temp {
+		t.Fatal("generated database must be owned by Discard")
+	}
+	if err := db.Discard(); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("generated file remains after Discard: %v", err)
+	}
+}
+
+func TestSaveAllAsReturnsBucketCreationError(t *testing.T) {
+	db := newMoveTestWrapper(t)
+	coll := &BoltDBCollectionWrapper{db: db, name: "", logger: logging.NewLogger(nil)}
+
+	err := coll.SaveAllAs(nil)
+
+	if !errors.Is(err, bolt.ErrBucketNameRequired) {
+		t.Fatalf("SaveAllAs error = %v, want bolt.ErrBucketNameRequired", err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1021,6 +1022,25 @@ func TestSnapshotEligibilityTempCopyFailuresAreRefused(t *testing.T) {
 	}
 }
 
+func TestStartSnapshotEligibilityOpenFailurePreservesDBExit(t *testing.T) {
+	cfg := startTestConfig(t, closedCloudURL(t), "")
+	cfg.Storage.Redis.Enabled = false
+	payload := []byte("not a bolt database")
+	hash := util.HashAPIKey(cfg.Apikey + cfg.FlagSpecVersion + strings.Join(cfg.FlagSetsFilter, "::"))
+	cfg.Initialization.Snapshot = writeTestSnapshot(t, snapshot.Metadata{
+		Version:         1,
+		Storage:         snapshot.StorageBoltDB,
+		Hash:            strconv.Itoa(int(hash)),
+		Checksum:        snapshot.PayloadChecksum(payload),
+		FlagSpecVersion: cfg.FlagSpecVersion,
+	}, payload)
+
+	logger := &startTestLogger{}
+	err := start(logger, cfg)
+	assertStartExit(t, err, common.ExitErrorDB, logger)
+	assert.ErrorContains(t, err, "error opening temporary snapshot eligibility copy")
+}
+
 func TestSnapshotEligibilityLogsTempRemoveFailure(t *testing.T) {
 	cfg := &pconf.Main{Apikey: "[redacted]]", FlagSpecVersion: "1.3"}
 	snap, err := snapshot.DecodeFromFile(writeSkippedRecordSnapshot(t, cfg, "SEGMENT_CHANGES_COLLECTION"))
@@ -1037,6 +1057,55 @@ func TestSnapshotEligibilityLogsTempRemoveFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, skipped)
 	assert.True(t, strings.Contains(strings.Join(logger.warnings, "\n"), "remove denied"), "temporary file removal failure not logged: %v", logger.warnings)
+}
+
+type rejectedSnapshotCleanupLogger struct {
+	mockLogger
+	tmpDir    string
+	triggered bool
+	setupErr  error
+}
+
+// Error turns the generated payload path into a non-empty directory after the segment decode failure. The open Bolt
+// handle stays valid on Unix, but Discard cannot remove the path and must log that cleanup failure.
+func (l *rejectedSnapshotCleanupLogger) Error(msg ...interface{}) {
+	if l.triggered || !strings.Contains(fmt.Sprint(msg...), "decode error") {
+		return
+	}
+	l.triggered = true
+	matches, err := filepath.Glob(filepath.Join(l.tmpDir, "split.proxy.*.data"))
+	if err == nil && len(matches) != 1 {
+		err = fmt.Errorf("generated payload count = %d, want 1", len(matches))
+	}
+	if err != nil {
+		l.setupErr = err
+		return
+	}
+	path := matches[0]
+	if err = os.Rename(path, path+".open"); err == nil {
+		err = os.Mkdir(path, 0o700)
+	}
+	if err == nil {
+		err = os.WriteFile(filepath.Join(path, "prevent-removal"), nil, 0o600)
+	}
+	l.setupErr = err
+}
+
+func TestOfflineRejectedSnapshotLogsDiscardFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming an open Bolt file is not supported on Windows")
+	}
+	cfg := &pconf.Main{Offline: true, FlagSpecVersion: "1.3"}
+	cfg.Initialization.Snapshot = writeSkippedRecordSnapshot(t, cfg, "SEGMENT_CHANGES_COLLECTION")
+	logger := &rejectedSnapshotCleanupLogger{tmpDir: t.TempDir()}
+	t.Setenv("TMPDIR", logger.tmpDir)
+
+	_, err := bootOfflineSnapshot(logger, cfg)
+
+	assertInvalidConfiguration(t, err)
+	require.True(t, logger.triggered, "the corrupt segment must trigger the filesystem failure setup")
+	require.NoError(t, logger.setupErr)
+	assert.Contains(t, strings.Join(logger.warnings, "\n"), "error discarding the rejected snapshot database")
 }
 
 func TestOfflineSnapshotRejectsSkippedSegments(t *testing.T) {

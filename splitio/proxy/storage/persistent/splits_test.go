@@ -113,6 +113,19 @@ func TestCollectionWritesReturnEncodeErrors(t *testing.T) {
 		item.SetID(1)
 		assert.Error(t, coll.Update(item))
 	})
+	t.Run("SaveAllAs rolls back the batch", func(t *testing.T) {
+		require.NoError(t, coll.SaveAs([]byte("before"), ChangesItem{Name: "before"}))
+		err := coll.SaveAllAs([]KeyedItem{
+			{Key: []byte("good"), Item: ChangesItem{Name: "good"}},
+			{Key: []byte("bad"), Item: &unencodable{}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `item "bad"`)
+		_, err = coll.FetchBy([]byte("good"))
+		assert.ErrorIs(t, err, ErrorKeyNotFound, "an earlier item in the failed batch must roll back")
+		_, err = coll.FetchBy([]byte("before"))
+		assert.NoError(t, err, "records committed before the batch remain intact")
+	})
 }
 
 func TestSplitPersistentStorage(t *testing.T) {
@@ -181,6 +194,24 @@ func (f *saveFailCollection) SaveAllAs(items []KeyedItem) error {
 }
 
 func (f *saveFailCollection) Logger() logging.LoggerInterface { return f.logger }
+
+type fetchFailCollection struct {
+	CollectionWrapper
+	err error
+}
+
+func (f *fetchFailCollection) FetchAll() ([][]byte, error) { return nil, f.err }
+
+func TestSplitFetchAllWithStatsPropagatesReadFailure(t *testing.T) {
+	readErr := errors.New("fetch failed")
+	c := &SplitChangesCollection{collection: &fetchFailCollection{err: readErr}}
+
+	items, skipped, err := c.FetchAllWithStats()
+
+	assert.ErrorIs(t, err, readErr)
+	assert.Nil(t, items)
+	assert.Zero(t, skipped)
+}
 
 func TestSplitChangesCollectionCursorAdvancesOnlyWhenSaved(t *testing.T) {
 	logger := logging.NewLogger(nil)

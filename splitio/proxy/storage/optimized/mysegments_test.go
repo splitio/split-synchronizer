@@ -2,6 +2,7 @@ package optimized
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -172,4 +173,28 @@ func TestMySegmentsReplaceConcurrentReadersSeeWholeGeneration(t *testing.T) {
 	}
 	close(done)
 	readers.Wait()
+}
+
+func TestMySegmentsReplaceReportsInvalidKeysAndAppliesValidMembership(t *testing.T) {
+	storage := NewMySegmentsCache()
+	if err := storage.Update("one", set.NewSet("old"), set.NewSet()); err != nil {
+		t.Fatalf("seed segment one: %v", err)
+	}
+	if err := storage.Update("two", set.NewSet("old"), set.NewSet()); err != nil {
+		t.Fatalf("seed segment two: %v", err)
+	}
+
+	err := storage.Replace("one", set.NewSet("new", 42))
+	if err == nil || !strings.Contains(err.Error(), "int::42") {
+		t.Fatalf("Replace error = %v, want the invalid key type and value", err)
+	}
+	if segments := storage.SegmentsForUser("new"); len(segments) != 1 || segments[0] != "one" {
+		t.Errorf("valid keys in the replacement must be applied, got %v", segments)
+	}
+	if segments := storage.SegmentsForUser("old"); len(segments) != 1 || segments[0] != "two" {
+		t.Errorf("replacement must remove only segment one from old keys, got %v", segments)
+	}
+	if count := storage.KeyCount(); count != 2 {
+		t.Errorf("invalid input must not create a membership, key count = %d, want 2", count)
+	}
 }

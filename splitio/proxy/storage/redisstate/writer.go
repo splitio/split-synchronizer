@@ -467,19 +467,15 @@ type Writer struct {
 	purgeDue     bool
 }
 
-func readsScores(client Client) bool {
-	_, ok := client.(ScoreReader)
-	return ok
-}
-
 // NewWriter validates opts (all > 0, else an error wrapping ErrInvalidOptions) and builds a Writer. It does not touch Redis.
 // The writer assumes a single-master Redis (standalone or Sentinel-managed master, both accepted by common/redis.go):
 // the client does not prefix the Eval KEYS in cluster mode, so cluster deployments are unsupported for now.
 func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logger logging.LoggerInterface) (*Writer, error) {
+	scores, ok := client.(ScoreReader)
 	switch {
 	case client == nil:
 		return nil, fmt.Errorf("%w: client is required", ErrInvalidOptions)
-	case !readsScores(client):
+	case !ok:
 		return nil, fmt.Errorf("%w: client must read sorted set scores", ErrInvalidOptions)
 	case logger == nil:
 		return nil, fmt.Errorf("%w: logger is required", ErrInvalidOptions)
@@ -507,7 +503,7 @@ func NewWriter(client Client, keys Keys, fingerprint string, opts Options, logge
 
 	w := &Writer{
 		client:      client,
-		scores:      client.(ScoreReader), // checked above
+		scores:      scores,
 		keys:        keys,
 		fingerprint: fingerprint,
 		opts:        opts,

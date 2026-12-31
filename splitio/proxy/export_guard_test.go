@@ -265,6 +265,25 @@ func TestWarmBootRefusesExportUntilFirstSync(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond, "the real admin route did not return a non-empty snapshot after the first sync")
 }
 
+func TestLiftRestoreStateKeepsExportDebtOnSegmentReadFailure(t *testing.T) {
+	logger := &bootTestLogger{}
+	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+	require.NoError(t, err)
+	splits := &storage.ProxySplitStorageImpl{}
+	rbs := &storage.ProxyRuleBasedSegmentsStorageImpl{}
+	segments := storage.NewProxySegmentStorage(dbw, logger, true)
+	require.NoError(t, dbw.Discard())
+	debt := &exportDebtState{}
+	debt.owed.Store(true)
+
+	liftRestoreState(logger, splits, rbs, segments, debt)
+
+	assert.True(t, debt.synced.Load(), "the first sync completed even though the export-debt scan failed")
+	assert.True(t, debt.owed.Load(), "a failed scan must not clear export debt")
+	assert.True(t, logger.has("warning", "snapshot export stays unavailable, the stored segments could not be read"), "the failed scan must explain why export is unavailable")
+	assert.True(t, snapshotExportGuard(logger, splits, rbs, segments, debt)(), "export must remain refused after the failed first-sync settle")
+}
+
 func TestSnapshotExportGuardLogsSegmentReadFailure(t *testing.T) {
 	logger := &bootTestLogger{}
 	dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)

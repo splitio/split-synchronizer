@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	goredis "github.com/redis/go-redis/v9"
 	config "github.com/splitio/go-split-commons/v10/conf"
 )
 
@@ -453,4 +454,23 @@ func TestLeaseAcquireRejectsCorruptFenceBeforeWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLeaseZScoresOmitsMissingMembersAndReportsWrongType(t *testing.T) {
+	lc, keys := newLeaseTestEnv(t)
+	ctx := context.Background()
+	key := keys.FlagIndex()
+	require.NoError(t, lc.client.ZAdd(ctx, key, goredis.Z{Member: "present", Score: 7}).Err())
+
+	scores, err := lc.ZScores(key, []string{"present", "missing"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"present": 7}, scores)
+
+	wrongType := keys.RuleBasedSegmentIndex()
+	require.NoError(t, lc.client.Set(ctx, wrongType, "not-a-sorted-set", 0).Err())
+	scores, err = lc.ZScores(wrongType, []string{"member"})
+	require.Error(t, err)
+	assert.Nil(t, scores)
+	assert.ErrorContains(t, err, "zscore "+wrongType)
+	assert.ErrorContains(t, err, "WRONGTYPE")
 }

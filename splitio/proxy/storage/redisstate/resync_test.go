@@ -2056,3 +2056,41 @@ func TestNewWriterRequiresScoreReader(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidOptions)
 	assert.ErrorContains(t, err, "sorted set scores")
 }
+
+func TestResyncRuleBasedSegmentIndexScoreReadErrorFailsPass(t *testing.T) {
+	e := newScriptEnv(t)
+	require.NoError(t, e.rbs(wtFingerprint, 7,
+		ent{"b", 7, false, `{"name":"b","changeNumber":5,"status":"ACTIVE"}`}))
+	opts := wtOptions()
+	opts.BackoffMaxWait = time.Millisecond
+	w, err := NewWriter(scoredClient{Client: e.client, ScoreReader: failingScores{}}, e.keys, wtFingerprint, opts, &wtLogger{})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+	src := &wtSource{rbs: []dtos.RuleBasedSegmentDTO{{Name: "a", ChangeNumber: 5, Status: "ACTIVE"}}, rbsCn: 7}
+
+	err = w.resync(src)
+
+	require.ErrorContains(t, err, "reading rule-based segment index scores")
+	rk := e.keys.RuleBasedSegmentScriptKeys()
+	assert.Contains(t, e.dump()[rk[2]].Scores, "b", "nothing is written when the score read fails")
+}
+
+type countingScores struct{ calls int }
+
+func (c *countingScores) ZScores(string, []string) (map[string]float64, error) {
+	c.calls++
+	return nil, nil
+}
+
+func TestIndexScoresSkipsRedisWhileReadOnlyGateIsActive(t *testing.T) {
+	e := newWtEnv(t, wtOptions())
+	scores := &countingScores{}
+	e.w.scores = scores
+	require.ErrorIs(t, e.w.enterReadOnly("test", errors.New("READONLY replica")), errReadOnly)
+
+	_, err := e.w.indexScores(e.w.keys.FlagIndex(), []string{"flag"})
+
+	require.ErrorIs(t, err, errDropped)
+	require.ErrorIs(t, err, errReadOnly)
+	assert.Zero(t, scores.calls, "the active READONLY gate prevents another Redis call")
+}

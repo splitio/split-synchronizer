@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent"
+	storagemocks "github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/persistent/mocks"
 	"github.com/splitio/split-synchronizer/v5/splitio/proxy/storage/redisstate"
 
 	"github.com/splitio/go-split-commons/v10/dtos"
@@ -1093,4 +1094,50 @@ func TestRestoreCapAppliesToSinceMinusOne(t *testing.T) {
 	rbs, err := st.rbs.ChangesSince(-1)
 	require.NoError(t, err)
 	assert.Equal(t, int64(5), rbs.Till, "full rule-based segment payload is capped at the cursor")
+}
+
+func TestReleaseSettledCapsIgnoresNonValidState(t *testing.T) {
+	require.NoError(t, ReleaseSettledCaps(redisstate.BootState{}, nil, nil, nil))
+}
+
+func TestReleaseSettledCapsLiftsSettledGroupsAndSkipsExcludedSegments(t *testing.T) {
+	st := newRestoreStores(t)
+	state := redisstate.BootState{
+		Status:                 redisstate.BootValid,
+		FlagCursor:             5,
+		RuleBasedSegmentCursor: 5,
+		SegmentCursors:         map[string]int64{"missing": 4, "negative": -1, "skipped": 3},
+		SkippedSegments:        []string{"skipped"},
+	}
+	require.NoError(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+	assert.True(t, st.splits.RestoreCapActive())
+	assert.True(t, st.rbs.RestoreCapActive())
+	assert.True(t, st.segs.RestoreCapActive())
+
+	require.NoError(t, ReleaseSettledCaps(state, st.splits, st.rbs, st.segs))
+
+	assert.False(t, st.splits.RestoreCapActive(), "no flag is above the committed cursor")
+	assert.False(t, st.rbs.RestoreCapActive(), "no rule-based segment is above the committed cursor")
+	assert.False(t, st.segs.RestoreCapActive(), "an absent segment has no keys above its cursor")
+}
+
+func TestReleaseSettledCapsReturnsSegmentReadErrorWithoutLiftingCap(t *testing.T) {
+	st := newRestoreStores(t)
+	state := redisstate.BootState{
+		Status:         redisstate.BootValid,
+		FlagCursor:     -1,
+		SegmentCursors: map[string]int64{"seg": 5},
+	}
+	require.NoError(t, ApplyCommittedCursors(state, st.splits, st.rbs, st.segs))
+	readErr := errors.New("segment read failed")
+	psm := &storagemocks.SegmentChangesCollectionMock{}
+	psm.On("Fetch", "seg").Return((*persistent.SegmentChangesItem)(nil), readErr).Once()
+	st.segs.db = psm
+
+	err := ReleaseSettledCaps(state, st.splits, st.rbs, st.segs)
+
+	require.ErrorIs(t, err, readErr)
+	assert.ErrorContains(t, err, "error reading segment seg above its cursor")
+	assert.True(t, st.segs.RestoreCapActive(), "a failed read must not certify the segment as settled")
+	psm.AssertExpectations(t)
 }

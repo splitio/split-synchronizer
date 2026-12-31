@@ -506,6 +506,27 @@ func TestCursorFailuresAreInitErrors(t *testing.T) {
 	})
 }
 
+func TestLiftSettledRestoreCapsNoopAndReadFailure(t *testing.T) {
+	t.Run("non redis boot does not touch storages", func(t *testing.T) {
+		require.NoError(t, liftSettledRestoreCaps(BootDecision{Source: BootSourceCold}, nil, nil, nil))
+		require.NoError(t, liftSettledRestoreCaps(BootDecision{Source: BootSourceRedis}, nil, nil, nil))
+	})
+
+	t.Run("segment read failure is an initialization error", func(t *testing.T) {
+		dbw, err := persistent.NewBoltWrapper(persistent.BoltInMemoryMode, nil)
+		require.NoError(t, err)
+		segments := storage.NewProxySegmentStorage(dbw, logging.NewLogger(nil), true)
+		require.NoError(t, dbw.Discard())
+		state := redisstate.BootState{Status: redisstate.BootValid, FlagCursor: -1, SegmentCursors: map[string]int64{"s1": 3}}
+
+		err = liftSettledRestoreCaps(BootDecision{Source: BootSourceRedis, State: &state}, nil, nil, segments)
+
+		requireBootExitCode(t, err, common.ExitRedisInitializationFailed)
+		assert.ErrorContains(t, err, "error releasing settled redis state caps")
+		assert.ErrorContains(t, err, "error reading segment s1 above its cursor")
+	})
+}
+
 // bootPopulatedClient serves a full Redis state from memory. Sorted sets are flat member, score pairs.
 type bootPopulatedClient struct {
 	hashes       map[string]map[string]string
