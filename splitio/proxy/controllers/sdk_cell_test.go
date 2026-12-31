@@ -1310,6 +1310,17 @@ type fixedPrefixErrorWriter struct {
 	beforeError func()
 }
 
+// gatedHeaderWriter holds a request at its first header access.
+type gatedHeaderWriter struct {
+	*httptest.ResponseRecorder
+	gate <-chan struct{}
+}
+
+func (w *gatedHeaderWriter) Header() http.Header {
+	<-w.gate
+	return w.ResponseRecorder.Header()
+}
+
 type panicAfterWriteWriter struct {
 	*httptest.ResponseRecorder
 }
@@ -1796,12 +1807,70 @@ func TestConcurrentResponseCloneAdmission(t *testing.T) {
 		assertControllerAdmissionIdle(t, fixture, runtime)
 	})
 
+	for _, test := range []struct {
+		name       string
+		writer     func() http.ResponseWriter
+		wantLogged bool
+	}{
+		{name: "uncacheable_write_error", writer: func() http.ResponseWriter {
+			return newFixedPrefixErrorWriter(errors.New("uncacheable write failed"))
+		}, wantLogged: true},
+		{name: "uncacheable_panic_after_write", writer: func() http.ResponseWriter {
+			return &panicAfterWriteWriter{ResponseRecorder: httptest.NewRecorder()}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := newControllerIdentityRuntime(t)
+			runtime.exitProbe = make(chan controllerExitProbe, 1)
+			logger := &recordingLogger{}
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, leaderCharge, logger)
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+			request.Header.Set("Accept-Encoding", "gzip;q=0")
+			fixture.router.ServeHTTP(test.writer(), request)
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			if want := captureCharge + overheadCharge; probe.charged != want {
+				t.Errorf("uncacheable failed write charge = %d, want C+O %d after return-copy rollback", probe.charged, want)
+			}
+			if logged := logger.contains("generation response write failed"); logged != test.wantLogged {
+				t.Errorf("write failure logged = %v, want %v", logged, test.wantLogged)
+			}
+			assertControllerAdmissionIdle(t, fixture, runtime)
+		})
+	}
+
+	for _, test := range []struct {
+		name  string
+		limit int64
+	}{
+		{name: "uncacheable_copy_refusal", limit: captureCharge + cloneCharge - 1},
+		{name: "uncacheable_overhead_refusal", limit: captureCharge + cloneCharge + overheadCharge - 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := newControllerIdentityRuntime(t)
+			runtime.exitProbe = make(chan controllerExitProbe, 1)
+			fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, test.limit, logging.NewLogger(nil))
+			request := cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a")
+			request.Header.Set("Accept-Encoding", "gzip;q=0")
+			response := httptest.NewRecorder()
+			fixture.router.ServeHTTP(response, request)
+			if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 || response.Header().Get("Retry-After") != "1" {
+				t.Errorf("uncacheable refusal = status %d, body %d, Retry-After %q", response.Code, response.Body.Len(), response.Header().Get("Retry-After"))
+			}
+			probe := awaitControllerExitProbe(t, runtime.exitProbe)
+			if probe.charged != captureCharge {
+				t.Errorf("uncacheable refusal charge = %d, want capture only %d", probe.charged, captureCharge)
+			}
+			assertControllerAdmissionIdle(t, fixture, runtime)
+		})
+	}
+
 	t.Run("rollback_error_recorded", func(t *testing.T) {
 		runtime := newControllerIdentityRuntime(t)
 		runtime.exitProbe = make(chan controllerExitProbe, 1)
 		var permit *middleware.CellPermit
 		runtime.onPermit = func(acquired *middleware.CellPermit) { permit = acquired }
-		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, cloneCharge, logging.NewLogger(nil))
+		logger := &recordingLogger{}
+		fixture := newCellRouterFixtureWithOptions(t, map[string]*testCellRuntime{"cell-a": runtime}, 1, cloneCharge, logger)
 		seedControllerResponse(t, runtime, retained.Key, retained)
 		writeErr := errors.New("rollback probe write failed")
 		writer := newFixedPrefixErrorWriter(writeErr)
@@ -1822,6 +1891,9 @@ func TestConcurrentResponseCloneAdmission(t *testing.T) {
 		}
 		if probe.charged != 0 {
 			t.Errorf("rollback failure charge = %d, want externally refunded zero", probe.charged)
+		}
+		if !logger.contains("generation response charge rollback failed") {
+			t.Error("rollback failure was not logged")
 		}
 		assertControllerAdmissionIdle(t, fixture, runtime)
 	})
@@ -1903,10 +1975,14 @@ func TestConcurrentResponseCloneAdmission(t *testing.T) {
 		leaderDone := serveCellRequestAsync(fixture.router, leaderWriter, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
 		awaitCellSignal(t, readStarted, "captured leader storage read")
 		waiterResponse := httptest.NewRecorder()
-		waiterDone := serveCellRequestAsync(fixture.router, waiterResponse, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
+		waiterGate := make(chan struct{})
+		releaseWaiter := cellReleaseOnCleanup(t, waiterGate)
+		waiterDone := serveCellRequestAsync(fixture.router, &gatedHeaderWriter{ResponseRecorder: waiterResponse, gate: waiterGate}, cellRequest(http.MethodGet, "/api/splitChanges?since=-1", "sdk-a"))
 		require.Eventually(t, func() bool { return fixture.coalescer.Stats().Waiters == 1 }, 2*time.Second, time.Millisecond)
 		releaseRead()
 		awaitCellSignal(t, leaderWriter.started, "held leader response write")
+		// The flight finishes before the leader charges O, so hold the waiter until the leader is writing.
+		releaseWaiter()
 		awaitCellRequest(t, waiterDone)
 		if waiterResponse.Code != http.StatusServiceUnavailable || waiterResponse.Body.Len() != 0 || waiterResponse.Header().Get("Retry-After") != "1" {
 			t.Errorf("waiter refusal = status %d, body %d, Retry-After %q", waiterResponse.Code, waiterResponse.Body.Len(), waiterResponse.Header().Get("Retry-After"))

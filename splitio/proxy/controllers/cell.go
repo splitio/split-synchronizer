@@ -176,11 +176,14 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 			}
 			if err := permit.Rollback(returnCopyCharge); err != nil {
 				_ = ctx.Error(err) // Record the rollback failure without changing the response.
+				logger.Error("generation response charge rollback failed ", requestLogContext(ctx), ": ", err)
 			}
 		}()
 		writeResponse := func(response caching.GenerationResponse, charge int64) {
 			if err := finishGenerationWrite(ctx, response, charge); err != nil {
 				_ = ctx.Error(err) // Surface the write error to post-handler observers.
+				// Debug level: a client that disconnects mid-response is expected.
+				logger.Debug("generation response write failed ", requestLogContext(ctx), ": ", err)
 				return
 			}
 			writeSucceeded = true
@@ -258,7 +261,12 @@ func CacheGenerationResponses(coalescer *caching.Coalescer, logger logging.Logge
 		}
 		var charge int64
 		if !cacheable {
-			charge = caching.RetainedGenerationResponseSize(response) + additionalCharge
+			// Charge the copy as a return copy so that a failed write refunds it.
+			if err := chargeReturnCopy(caching.RetainedGenerationResponseSize(response)); err != nil {
+				serveGenerationError(ctx, err, logger)
+				return
+			}
+			charge = additionalCharge
 		} else if captured && leader {
 			// Capture already charged the body bytes; only the non-body retained overhead remains.
 			charge = additionalCharge
